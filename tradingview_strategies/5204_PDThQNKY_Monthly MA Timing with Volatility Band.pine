@@ -1,0 +1,258 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © fly_coolbot
+
+//@version=6
+// ====================================================================================================
+//  Monthly MA Timing with Volatility Band
+//  Based on the 10-month moving average rule from Mebane Faber,
+//  "A Quantitative Approach to Tactical Asset Allocation" (2007).
+// ====================================================================================================
+//  Signal (evaluated at the close of the last trading day of each month):
+//    Monthly MA  = simple average of the last N month-end closes (current month included)
+//    Monthly vol = sample standard deviation of the last M monthly log returns
+//    Upper/lower = MA × (1 ± k·σ). With the band disabled this is the original Faber rule.
+//    Flat and month-end close > upper band  → buy
+//    Long and month-end close < lower band  → sell, hold cash
+//    Close between the bands                → keep the current state (fewer whipsaws near the MA)
+//  Execution: the order is placed at the signal close and filled at the next session's open.
+//    Month-end detection: the next weekday (next calendar day for crypto) falls in a new month.
+//    If the last trading day is an unexpected holiday, the first bar of the new month re-evaluates
+//    using the previous month-end close, and the order fills at the following open.
+//  Alerts: create an alert with "alert() function calls only".
+//  Usage: daily chart.
+// ====================================================================================================
+// margin_long=0 disables the margin check: quantity is sized at the signal close and filled at the
+// next open, so a gap up can make the order slightly exceed equity; this should not trigger a margin call.
+strategy("Monthly MA Timing with Volatility Band", shorttitle="Monthly MA Timing", overlay=true,
+         initial_capital=100000,
+         default_qty_type=strategy.percent_of_equity, default_qty_value=100,
+         commission_type=strategy.commission.percent, commission_value=0.05,
+         slippage=2,
+         process_orders_on_close=false,
+         margin_long=0)
+
+// ============================================================
+// Inputs: signal
+// ============================================================
+g_sig      = "Signal"
+ma_months  = input.int(10,     "Monthly MA length (months)", minval=2, maxval=24, group=g_sig)
+use_band   = input.bool(true,  "Use volatility band",        group=g_sig,
+    tooltip="Off: buy when the month-end close is above the MA, sell when below (original Faber rule).\nOn: the close must break MA × (1 ± k·σ) to switch.")
+band_k     = input.float(0.25, "Band multiplier k",          minval=0, maxval=2, step=0.05, group=g_sig,
+    tooltip="Upper/lower band = MA × (1 ± k × monthly volatility).\nExample: monthly vol 8%, k = 0.25 → ±2%.\nThe band widens automatically for more volatile assets.")
+vol_months = input.int(12,     "Volatility window (months)", minval=3, maxval=60, group=g_sig,
+    tooltip="Standard deviation of the last M monthly log returns; needs M + 1 month-end closes.")
+use_time_window = input.bool(false, "Limit trading to a date range", group=g_sig,
+    tooltip="When on, trades are only taken between the start and end dates.\nThe MA and volatility still need enough monthly history before the start date.")
+window_start    = input.time(timestamp("2010-01-01"), "Start date", group=g_sig)
+window_end      = input.time(timestamp("2099-12-31"), "End date",   group=g_sig)
+
+// ============================================================
+// Inputs: display and alerts
+// ============================================================
+g_ui       = "Display"
+show_ma    = input.bool(true, "Show monthly MA", group=g_ui)
+show_band  = input.bool(true, "Show band",       group=g_ui)
+show_table = input.bool(true, "Show status table", group=g_ui)
+
+g_alert        = "Alerts"
+notify_monthly = input.bool(false, "Send a status alert every month", group=g_alert,
+    tooltip="Also send an alert in months without a trade (stay long / stay in cash).")
+
+if not timeframe.isdaily
+    runtime.error("Please use a daily chart: month-ends are detected on daily bars and orders fill at the next open.")
+
+// ============================================================
+// Helpers
+// ============================================================
+
+// @function Push a value and keep only the last n elements
+push_capped(array<float> arr, float v, int n) =>
+    array.push(arr, v)
+    if array.size(arr) > n
+        array.shift(arr)
+
+// @function Mean of the last n elements, na if not enough data
+tail_avg(array<float> arr, int n) =>
+    sz = array.size(arr)
+    float r = na
+    if sz >= n
+        float s = 0.0
+        for i = sz - n to sz - 1
+            s += array.get(arr, i)
+        r := s / n
+    r
+
+// @function Sample std of the last n monthly log returns (needs n + 1 closes), na if not enough data
+tail_logret_std(array<float> arr, int n) =>
+    sz = array.size(arr)
+    float r = na
+    if n >= 2 and sz >= n + 1
+        float m = 0.0
+        for i = sz - n to sz - 1
+            m += math.log(array.get(arr, i) / array.get(arr, i - 1))
+        m := m / n
+        float v = 0.0
+        for i = sz - n to sz - 1
+            d = math.log(array.get(arr, i) / array.get(arr, i - 1)) - m
+            v += d * d
+        r := math.sqrt(v / (n - 1))
+    r
+
+fmt_pct(float v) =>
+    na(v) ? "—" : (v >= 0 ? "+" : "") + str.tostring(v, "#.#") + "%"
+
+// ============================================================
+// Month-end detection
+// ============================================================
+tz        = syminfo.timezone
+is_crypto = syminfo.type == "crypto"
+in_time_window = not use_time_window or (time >= window_start and time <= window_end)
+
+// If the next weekday (next calendar day for crypto) is in a new month, today is the last trading day.
+// This never fires early; it can only miss a month-end that falls before a holiday (handled below).
+next_day_ms  = time + (not is_crypto and dayofweek(time, tz) == dayofweek.friday ? 3 : 1) * 86400000
+is_month_end = month(next_day_ms, tz) != month(time, tz)
+new_month    = timeframe.change("1M") and bar_index > 0
+
+cur_month_id  = year(time, tz) * 12 + month(time, tz)
+prev_month_id = bar_index > 0 ? year(time[1], tz) * 12 + month(time[1], tz) : -1
+
+var array<float> month_closes = array.new<float>()
+var int last_month_id = -1   // last month already recorded
+keep_n = math.max(ma_months, vol_months + 1)
+
+// Last trading day: record today's close. Missed month-end: record the previous close on the first bar of the new month.
+bool  sig_bar  = false
+bool  sig_late = false
+float sig_close_now = na
+int   sig_time_now  = na
+if is_month_end and last_month_id != cur_month_id
+    sig_bar       := true
+    sig_close_now := close
+    sig_time_now  := time
+    last_month_id := cur_month_id
+else if new_month and last_month_id != prev_month_id
+    sig_bar       := true
+    sig_late      := true
+    sig_close_now := close[1]
+    sig_time_now  := time[1]
+    last_month_id := prev_month_id
+
+// ============================================================
+// Signal (updated at month-end, held during the month)
+// ============================================================
+var float sig_close = na
+var int   sig_time  = na
+var float sig_ma    = na
+var float sig_sigma = na
+var float sig_upper = na
+var float sig_lower = na
+var bool  trend_up  = false   // hysteresis state: turns long above the upper band, flat below the lower band
+
+if sig_bar
+    push_capped(month_closes, sig_close_now, keep_n)
+    ma    = tail_avg(month_closes, ma_months)
+    sigma = use_band ? tail_logret_std(month_closes, vol_months) : 0.0
+    if not na(ma) and not na(sigma)
+        sig_close := sig_close_now
+        sig_time  := sig_time_now
+        sig_ma    := ma
+        sig_sigma := sigma
+        sig_upper := ma * (1 + band_k * sigma)
+        sig_lower := ma * (1 - band_k * sigma)
+        if not trend_up and sig_close > sig_upper
+            trend_up := true
+        else if trend_up and sig_close < sig_lower
+            trend_up := false
+
+// ============================================================
+// Orders and alerts
+// ============================================================
+has_pos = strategy.position_size > 0
+if sig_bar and not na(sig_ma) and in_time_window
+    string action = ""
+    if trend_up and not has_pos
+        strategy.entry("Long", strategy.long, comment="Above MA")
+        action := "BUY at next open"
+    else if not trend_up and has_pos
+        strategy.close("Long", comment="Below MA")
+        action := "SELL to cash at next open"
+    else if notify_monthly
+        action := trend_up ? "Stay long" : "Stay in cash"
+
+    if action != ""
+        band_txt = use_band ? "Upper " + str.tostring(sig_upper, format.mintick) + "  Lower " + str.tostring(sig_lower, format.mintick) +
+             " (monthly σ " + str.tostring(sig_sigma * 100, "#.#") + "%, k " + str.tostring(band_k) + ")\n" : ""
+        msg = "Monthly MA Timing " + syminfo.ticker + " " + str.format_time(sig_time, "yyyy-MM", tz) + (sig_late ? " (month-end holiday, late check)" : "") + "\n" +
+             "Action: " + action + "\n" +
+             "Month-end close " + str.tostring(sig_close, format.mintick) + "  " + str.tostring(ma_months) + "-month MA " + str.tostring(sig_ma, format.mintick) + "\n" +
+             band_txt
+        alert(msg, alert.freq_once_per_bar_close)
+
+// End of the date range: close the position so a segmented backtest doesn't carry it to the last bar
+if use_time_window and time > window_end and strategy.position_size > 0
+    strategy.close_all(comment="Range end")
+
+// ============================================================
+// Stats: buy & hold comparison, time in market
+// ============================================================
+var float bh_base    = na
+var float bh_last    = na
+var float bh_peak    = na
+var float bh_max_dd  = 0.0
+var int   win_bars   = 0
+var int   pos_bars   = 0
+if in_time_window
+    if na(bh_base)
+        bh_base := close
+        bh_peak := close
+    bh_last   := close
+    bh_peak   := math.max(bh_peak, close)
+    bh_max_dd := math.max(bh_max_dd, (bh_peak - close) / bh_peak * 100)
+    win_bars  += 1
+    if strategy.position_size > 0
+        pos_bars += 1
+
+// ============================================================
+// Plots
+// ============================================================
+plot(show_ma and not na(sig_ma) ? sig_ma : na, "Monthly MA", color=color.new(color.orange, 0), linewidth=2, style=plot.style_stepline)
+p_up = plot(show_band and use_band and not na(sig_upper) ? sig_upper : na, "Upper band", color=color.new(color.green, 40), style=plot.style_stepline)
+p_lo = plot(show_band and use_band and not na(sig_lower) ? sig_lower : na, "Lower band", color=color.new(color.red, 40), style=plot.style_stepline)
+fill(p_up, p_lo, color=color.new(color.orange, 90), title="Band fill")
+bgcolor(strategy.position_size > 0 ? color.new(color.green, 93) : na, title="In-position background")
+
+var table t = table.new(position.top_right, 2, 8, bgcolor=color.new(color.black, 75),
+     border_color=color.new(color.gray, 60), border_width=1)
+
+// Strategies calculate at bar close; during an open realtime bar islast is not reached, so also draw on islastconfirmedhistory
+if show_table and (barstate.islast or barstate.islastconfirmedhistory)
+    c_lab = color.silver
+    table.cell(t, 0, 0, "Signal month", text_color=c_lab, text_size=size.small)
+    table.cell(t, 1, 0, na(sig_time) ? "— (not enough months)" : str.format_time(sig_time, "yyyy-MM", tz),
+         text_color=color.white, text_size=size.small)
+    table.cell(t, 0, 1, "Month-end close / " + str.tostring(ma_months) + "M MA", text_color=c_lab, text_size=size.small)
+    table.cell(t, 1, 1, na(sig_ma) ? "—" : str.tostring(sig_close, format.mintick) + " / " + str.tostring(sig_ma, format.mintick) +
+         " (" + fmt_pct((sig_close / sig_ma - 1) * 100) + ")", text_color=sig_close > sig_ma ? color.green : color.red, text_size=size.small)
+    table.cell(t, 0, 2, "Upper / lower band", text_color=c_lab, text_size=size.small)
+    table.cell(t, 1, 2, not use_band ? "Off" : na(sig_upper) ? "—" : str.tostring(sig_upper, format.mintick) + " / " + str.tostring(sig_lower, format.mintick) +
+         "  σ " + str.tostring(sig_sigma * 100, "#.#") + "%", text_color=color.white, text_size=size.small)
+    // Distance from the current price to the band that would flip the state
+    edge     = trend_up ? sig_lower : sig_upper
+    edge_txt = na(edge) ? "" : "  to " + (trend_up ? "lower" : "upper") + " " + fmt_pct((edge / close - 1) * 100)
+    table.cell(t, 0, 3, "State", text_color=c_lab, text_size=size.small)
+    table.cell(t, 1, 3, (trend_up ? "Long" : "Cash") + edge_txt, text_color=trend_up ? color.green : color.red, text_size=size.small)
+    strat_ret = (strategy.equity / strategy.initial_capital - 1) * 100
+    bh_ret    = na(bh_base) ? na : (bh_last / bh_base - 1) * 100
+    table.cell(t, 0, 4, "Strategy / Buy & hold", text_color=c_lab, text_size=size.small)
+    table.cell(t, 1, 4, fmt_pct(strat_ret) + " / " + fmt_pct(bh_ret), text_color=strat_ret >= nz(bh_ret) ? color.green : color.orange, text_size=size.small)
+    table.cell(t, 0, 5, "Max drawdown strat / B&H", text_color=c_lab, text_size=size.small)
+    table.cell(t, 1, 5, "-" + str.tostring(strategy.max_drawdown_percent, "#.#") + "% / -" + str.tostring(bh_max_dd, "#.#") + "%",
+         text_color=color.white, text_size=size.small)
+    table.cell(t, 0, 6, "Trades / time in market", text_color=c_lab, text_size=size.small)
+    table.cell(t, 1, 6, str.tostring(strategy.closedtrades + strategy.opentrades) + " / " +
+         (win_bars > 0 ? str.tostring(float(pos_bars) / win_bars * 100, "#") + "%" : "—"), text_color=color.white, text_size=size.small)
+    table.cell(t, 0, 7, "Band", text_color=c_lab, text_size=size.small)
+    table.cell(t, 1, 7, use_band ? "k=" + str.tostring(band_k) + "  window " + str.tostring(vol_months) + "M" : "Off (original Faber)",
+         text_color=color.gray, text_size=size.small)

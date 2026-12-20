@@ -1,0 +1,219 @@
+//@version=6
+// ============================================================================
+//  EMA + RSI + MACD Confluence Strategy  (Pine Script v6)
+//  Author: Popsijun
+//  v1.2 — hybrid exit release
+//    • INITIAL stop/TP anchored to ATR captured AT ENTRY (risk sizing stays honest)
+//    • TRAILING stop uses LIVE ATR — widens with volatility expansion so winners
+//      can run in accelerating trends (restores v1.0 exit behaviour)
+//    • Sustainable default qty fallback (TradingView House Rules)
+// ----------------------------------------------------------------------------
+//  DESIGN PHILOSOPHY — role-based confluence, NOT a naive "3 signals agree" stack
+//    • EMA (fast/slow)  -> TREND REGIME. Longs only in uptrend, shorts only in
+//                          downtrend. This is the master filter.
+//    • MACD             -> ENTRY TRIGGER. Signal-line cross, but only taken in
+//                          the direction the EMA regime allows.
+//    • RSI              -> CONFIRMATION + GUARDRAIL. Must confirm momentum and
+//                          blocks entries that are chasing into OB/OS extremes.
+//    • ATR              -> RISK. Stop and take-profit scale to volatility, with
+//                          a configurable reward:risk and optional trailing stop.
+//
+//  Validated on 4H charts of liquid crypto majors (BTC / ETH / SOL). On lower
+//  timeframes (5m/15m), commission + slippage typically consume the edge — test
+//  costs carefully before trading below 1H. Ships with alerts so it can be
+//  traded (or webhook-automated) without watching the chart.
+//
+//  NON-REPAINTING: all logic uses closed-bar values on the chart timeframe and
+//  orders process on bar close (process_orders_on_close=true). No higher-TF
+//  request.security() lookahead. What you see in backtest is what you get live.
+// ============================================================================
+
+strategy(
+     title              = "EMA+RSI+MACD Confluence Strategy",
+     shorttitle         = "EMA-RSI-MACD",
+     overlay            = true,
+     pyramiding         = 0,
+     initial_capital    = 1000,
+     default_qty_type   = strategy.percent_of_equity,
+     default_qty_value  = 5,             // sustainable fallback only — every entry passes an explicit risk-based qty (see ORDERS)
+     commission_type    = strategy.commission.percent,
+     commission_value   = 0.05,          // ~ taker fee; adjust to your exchange
+     slippage           = 2,             // ticks; be realistic for your venue
+     process_orders_on_close = true,     // realistic + non-repainting fills
+     calc_on_every_tick      = false)
+
+// ============================================================================
+//  INPUTS
+// ============================================================================
+// --- Trade direction ---------------------------------------------------------
+grpDir      = "Direction"
+tradeMode   = input.string("Both", "Trade direction", options = ["Both", "Long only", "Short only"], group = grpDir)
+allowLong   = tradeMode == "Both" or tradeMode == "Long only"
+allowShort  = tradeMode == "Both" or tradeMode == "Short only"
+
+// --- EMA trend regime --------------------------------------------------------
+grpEma      = "Trend Regime (EMA)"
+emaFastLen  = input.int(21,  "Fast EMA length", minval = 1, group = grpEma)
+emaSlowLen  = input.int(50,  "Slow EMA length", minval = 1, group = grpEma)
+useSlopeFlt = input.bool(true, "Require slow EMA slope agreement", tooltip = "Extra filter: only long if slow EMA is rising, only short if falling.", group = grpEma)
+
+// --- MACD trigger ------------------------------------------------------------
+grpMacd     = "Trigger (MACD)"
+macdFast    = input.int(12, "MACD fast length", minval = 1, group = grpMacd)
+macdSlow    = input.int(26, "MACD slow length", minval = 1, group = grpMacd)
+macdSig     = input.int(9,  "MACD signal length", minval = 1, group = grpMacd)
+macdZeroFlt = input.bool(false, "Require MACD line on correct side of zero", tooltip = "Stricter: longs need MACD>0, shorts need MACD<0. Fewer, higher-quality signals.", group = grpMacd)
+
+// --- RSI confirmation + guardrail -------------------------------------------
+grpRsi      = "Confirmation (RSI)"
+rsiLen      = input.int(14, "RSI length", minval = 1, group = grpRsi)
+rsiMid      = input.float(50, "RSI midline", group = grpRsi)
+rsiOB       = input.float(70, "RSI overbought (block new longs above)", group = grpRsi)
+rsiOS       = input.float(30, "RSI oversold (block new shorts below)",  group = grpRsi)
+
+// --- Risk management (ATR) ---------------------------------------------------
+grpRisk     = "Risk (ATR)"
+atrLen      = input.int(14,   "ATR length", minval = 1, group = grpRisk)
+atrStopMult = input.float(1.5, "Stop = ATR ×", minval = 0.1, step = 0.1, tooltip = "Initial stop distance, using the ATR captured at entry — keeps the risk-per-trade sizing honest even if volatility expands mid-trade.", group = grpRisk)
+rrRatio     = input.float(2.0, "Reward:Risk (take-profit multiple)", minval = 0.1, step = 0.1, group = grpRisk)
+useTrail    = input.bool(true, "Use ATR trailing stop instead of fixed TP", group = grpRisk)
+trailMult   = input.float(2.0, "Trailing stop = ATR ×", minval = 0.1, step = 0.1, tooltip = "Distance AND activation threshold: the trail arms only after price moves this many ATRs in your favour; until then the fixed initial stop protects the trade. The trail uses LIVE ATR, so it widens when volatility expands — this lets winners run in accelerating trends.", group = grpRisk)
+
+// --- Position sizing (risk-based) --------------------------------------------
+grpSize     = "Position Sizing"
+riskPct     = input.float(1.0, "Risk per trade (% of equity)", minval = 0.1, step = 0.1, tooltip = "Each trade is sized so a full stop-out loses this % of current equity.", group = grpSize)
+maxLev      = input.float(1.0, "Max leverage (notional / equity cap)", minval = 0.1, step = 0.1, tooltip = "Hard cap on position notional vs equity. 1.0 = no leverage → prevents margin calls.", group = grpSize)
+
+// --- Higher-timeframe regime filter ------------------------------------------
+grpHtf      = "Higher-TF Regime Filter"
+useHtfFilt  = input.bool(true, "Enable higher-timeframe trend filter", tooltip = "Only take longs when the higher-TF trend is up, shorts when it is down. Biggest lever for turning a breakeven trend-follower into an edge.", group = grpHtf)
+htfRes      = input.timeframe("D", "Higher timeframe", tooltip = "Trend reference (e.g. D = daily). Should be well above the chart timeframe.", group = grpHtf)
+htfEmaLen   = input.int(50, "HTF EMA length", minval = 1, group = grpHtf)
+
+// --- Intraday session filter -------------------------------------------------
+grpSess     = "Session Filter (intraday)"
+useSession  = input.bool(false, "Restrict trading to a session window", group = grpSess)
+sess        = input.session("0000-2359", "Trading session (exchange time)", group = grpSess)
+closeEOD    = input.bool(false, "Force-close positions at session end", group = grpSess)
+
+// ============================================================================
+//  CALCULATIONS
+// ============================================================================
+emaFast = ta.ema(close, emaFastLen)
+emaSlow = ta.ema(close, emaSlowLen)
+
+[macdLine, signalLine, _hist] = ta.macd(close, macdFast, macdSlow, macdSig)
+
+rsi = ta.rsi(close, rsiLen)
+atr = ta.atr(atrLen)
+
+// --- Trend regime ------------------------------------------------------------
+slowRising  = emaSlow > emaSlow[1]
+slowFalling = emaSlow < emaSlow[1]
+upTrend   = emaFast > emaSlow and (not useSlopeFlt or slowRising)
+downTrend = emaFast < emaSlow and (not useSlopeFlt or slowFalling)
+
+// --- MACD trigger (confirmed cross) -----------------------------------------
+macdCrossUp   = ta.crossover(macdLine, signalLine)
+macdCrossDown = ta.crossunder(macdLine, signalLine)
+macdOkLong    = not macdZeroFlt or macdLine > 0
+macdOkShort   = not macdZeroFlt or macdLine < 0
+
+// --- RSI confirmation + guardrail -------------------------------------------
+rsiOkLong  = rsi > rsiMid and rsi < rsiOB     // momentum up, not overbought
+rsiOkShort = rsi < rsiMid and rsi > rsiOS     // momentum down, not oversold
+
+// --- Higher-timeframe regime -------------------------------------------------
+// Non-repainting: request the LAST CLOSED higher-TF bar (the [1] offset) with
+// lookahead OFF, so the daily trend used on a live bar can never change.
+htfEmaConf   = request.security(syminfo.tickerid, htfRes, ta.ema(close, htfEmaLen)[1], lookahead = barmerge.lookahead_off)
+htfCloseConf = request.security(syminfo.tickerid, htfRes, close[1],                    lookahead = barmerge.lookahead_off)
+htfBull    = htfCloseConf > htfEmaConf                 // higher-TF uptrend regime
+htfBear    = htfCloseConf < htfEmaConf                 // higher-TF downtrend regime
+htfLongOk  = not useHtfFilt or htfBull
+htfShortOk = not useHtfFilt or htfBear
+
+// --- Session gating ----------------------------------------------------------
+inSession = not useSession or not na(time(timeframe.period, sess))
+
+// ============================================================================
+//  ENTRY CONDITIONS
+// ============================================================================
+longSignal  = allowLong  and inSession and htfLongOk  and upTrend   and macdCrossUp   and macdOkLong  and rsiOkLong
+shortSignal = allowShort and inSession and htfShortOk and downTrend and macdCrossDown and macdOkShort and rsiOkShort
+
+// ============================================================================
+//  ORDERS
+// ============================================================================
+// --- Risk-based position size ------------------------------------------------
+// Size each trade so a full ATR stop-out loses exactly riskPct% of equity,
+// then hard-cap the notional at maxLev × equity so we never trigger a margin call.
+stopDist   = atr * atrStopMult                                   // stop distance in price
+riskCap    = strategy.equity * riskPct / 100.0                   // $ risked per trade
+qtyRisk    = stopDist > 0 ? riskCap / stopDist : 0.0             // units to risk that $
+qtyLevCap  = close > 0 ? maxLev * strategy.equity / close : 0.0  // units allowed by leverage cap
+tradeQty   = math.min(qtyRisk, qtyLevCap)                        // whichever is smaller
+
+// --- Entry-anchored ATR (INITIAL stop only) ----------------------------------
+// Capture ATR at entry so the initial stop distance matches what the risk-based
+// sizing assumed. The TRAIL deliberately uses live ATR instead (see exits).
+var float entryAtr = na
+
+// Reset the anchor once flat (before any same-bar re-entry can set it again).
+if strategy.position_size == 0 and strategy.position_size[1] != 0
+    entryAtr := na
+
+// Long entry
+if longSignal and tradeQty > 0
+    strategy.entry("Long", strategy.long, qty = tradeQty)
+    entryAtr := atr
+
+// Short entry
+if shortSignal and tradeQty > 0
+    strategy.entry("Short", strategy.short, qty = tradeQty)
+    entryAtr := atr
+
+// --- Exits: HYBRID -----------------------------------------------------------
+// Initial stop + fixed TP -> entry-anchored ATR (honest risk accounting).
+// Trailing stop           -> LIVE ATR (adapts to volatility, lets winners run).
+float stopAtr = na(entryAtr) ? atr : entryAtr
+
+longStop  = strategy.position_avg_price - stopAtr * atrStopMult
+longTP    = strategy.position_avg_price + stopAtr * atrStopMult * rrRatio
+shortStop = strategy.position_avg_price + stopAtr * atrStopMult
+shortTP   = strategy.position_avg_price - stopAtr * atrStopMult * rrRatio
+
+if strategy.position_size > 0
+    if useTrail
+        strategy.exit("Long Exit", from_entry = "Long", stop = longStop, trail_points = atr * trailMult / syminfo.mintick, trail_offset = atr * trailMult / syminfo.mintick)
+    else
+        strategy.exit("Long Exit", from_entry = "Long", stop = longStop, limit = longTP)
+
+if strategy.position_size < 0
+    if useTrail
+        strategy.exit("Short Exit", from_entry = "Short", stop = shortStop, trail_points = atr * trailMult / syminfo.mintick, trail_offset = atr * trailMult / syminfo.mintick)
+    else
+        strategy.exit("Short Exit", from_entry = "Short", stop = shortStop, limit = shortTP)
+
+// --- Optional: force-close at session end ------------------------------------
+sessionEnd = useSession and closeEOD and not inSession and inSession[1]
+if sessionEnd
+    strategy.close_all(comment = "Session end")
+
+// ============================================================================
+//  VISUALS
+// ============================================================================
+plot(emaFast, "Fast EMA", color = color.new(color.aqua, 0),  linewidth = 1)
+plot(emaSlow, "Slow EMA", color = color.new(color.orange, 0), linewidth = 2)
+plot(useHtfFilt ? htfEmaConf : na, "HTF EMA (regime)", color = color.new(color.purple, 0), linewidth = 2)
+
+bgcolor(upTrend ? color.new(color.green, 92) : downTrend ? color.new(color.red, 92) : na, title = "Trend regime")
+
+plotshape(longSignal,  title = "Long",  style = shape.triangleup,   location = location.belowbar, color = color.new(color.green, 0), size = size.tiny)
+plotshape(shortSignal, title = "Short", style = shape.triangledown, location = location.abovebar, color = color.new(color.red, 0),   size = size.tiny)
+
+// ============================================================================
+//  ALERTS  (fire on bar close -> matches non-repainting logic)
+// ============================================================================
+alertcondition(longSignal,  title = "Long Entry",  message = "LONG {{ticker}} @ {{close}} | EMA-RSI-MACD confluence")
+alertcondition(shortSignal, title = "Short Entry", message = "SHORT {{ticker}} @ {{close}} | EMA-RSI-MACD confluence")
