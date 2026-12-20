@@ -1,0 +1,318 @@
+//@version=6
+indicator(title="BioSwarm Imprinter™ MTF",
+     shorttitle="BioSwarm MTF", overlay=false, max_labels_count=200, precision=2)
+
+//======================================================================================
+// MTF-enabled BioSwarm with complete logic running on selected timeframe
+// All original features included: Debug panel, proper avgFit calculation, tooltips
+//======================================================================================
+//======================================================================================
+// What this does
+// - Swarm of agents split across horizon “bins” (dynamic lengths between lenMin..lenMax).
+// - For each bin, we compute:
+//     * RSI-like signal via custom Wilder RMA (variable length supported), no ta.rsi() needed.
+//     * Momentum signal via custom EMA slope/mean-reversion (variable length supported).
+// - Each agent votes (+1/-1/0) using a weighted blend of those bin signals.
+// - Fitness updates on bar close (learnGain/learnPain); consensus is 0–100.
+// - No request.security; no repaint; no conditional ta.* calls.
+//======================================================================================
+
+//-----------------------------------------------
+// MTF Input
+//-----------------------------------------------
+groupMTF     = "⏰ Multi-Timeframe"
+mtfEnabled   = input.bool(false, "Enable MTF", group=groupMTF)
+mtfTimeframe = input.timeframe("60", "Timeframe", group=groupMTF)
+
+//-----------------------------------------------
+// Inputs
+//-----------------------------------------------
+groupAgents  = "Agents & Learning"
+N_agents     = input.int(64,  "Agents (max 128)", minval=8, maxval=128, step=8, group=groupAgents)
+lenMin       = input.int(6,   "Min lookback",     minval=2,  maxval=200, group=groupAgents)
+lenMax       = input.int(30,  "Max lookback",     minval=3,  maxval=300, group=groupAgents)
+numBins      = input.int(16,  "Horizon bins",     minval=2, maxval=64, group=groupAgents,
+                 tooltip="Bins between Min..Max lengths. We compute custom RSI-like & EMA per bin.")
+learnGain    = input.float(1.05, "Fitness gain × (win)",  minval=1.0, maxval=2.0,  step=0.01, group=groupAgents)
+learnPain    = input.float(0.95, "Fitness decay × (loss)",minval=0.0, maxval=1.0,  step=0.01, group=groupAgents)
+fitFloor     = input.float(0.25, "Fitness floor", minval=0.01, maxval=10, group=groupAgents)
+fitCap       = input.float(4.00, "Fitness cap",   minval=0.1,  maxval=20, group=groupAgents)
+
+groupModel   = "Voting Model"
+wRSI         = input.float(0.70, "Weight RSI-like", minval=0, maxval=1, step=0.05, group=groupModel)
+wMOM         = input.float(0.30, "Weight Momentum", minval=0, maxval=1, step=0.05, group=groupModel)
+deadBand     = input.float(0.05, "Deadband (vote=0 if |score| < …)", minval=0, maxval=0.5, step=0.01, group=groupModel)
+consSmooth   = input.int(5, "Consensus smoothing (EMA)", minval=1, maxval=100, group=groupModel)
+
+groupSign    = "Levels & Signals"
+bullThr      = input.int(55, "Bullish threshold", minval=50, maxval=100, group=groupSign)
+bearThr      = input.int(45, "Bearish threshold", minval=0,  maxval=50,  group=groupSign)
+cooldownBars = input.int(5,  "Signal cooldown (bars)", minval=0, maxval=100, group=groupSign)
+
+groupUI      = "Visuals"
+showInfo     = input.bool(true,  "Show Info panel", group=groupUI)
+showDebug    = input.bool(false, "Show Debug panel", group=groupUI)
+theme        = input.string("Auto", "Theme", options=["Auto","Dark","Light"], group=groupUI)
+infoPosStr   = input.string("top_right", "Info position", 
+     options=["top_left","top_right","bottom_left","bottom_right"], group=groupUI)
+
+//-----------------------------------------------
+// Helpers
+//-----------------------------------------------
+f_pos(_s) =>
+    _s == "top_left" ? position.top_left :
+     _s == "top_right" ? position.top_right :
+      _s == "bottom_left" ? position.bottom_left : position.bottom_right
+
+f_clamp(_v, _lo, _hi) =>
+    math.max(_lo, math.min(_hi, _v))
+
+f_heat(_p) =>
+    p = f_clamp(_p, 0, 100)
+    mid = 50.0
+    r = 0, g = 0
+    if p <= mid
+        t = p / mid
+        r := 255
+        g := int(math.round(255.0 * t))
+    else
+        t = (p - mid) / mid
+        r := int(math.round(255.0 * (1.0 - t)))
+        g := 255
+    color.rgb(r, g, 0)
+
+isDark = theme == "Dark" or (theme == "Auto" and syminfo.type != "")
+txtCol = isDark ? color.white : color.black
+hdrBg  = isDark ? color.new(color.black, 70) : color.new(color.silver, 70)
+
+//-----------------------------------------------
+// Core BioSwarm Function
+//-----------------------------------------------
+f_swarm() =>
+    // Bins setup
+    int loLen = math.min(lenMin, lenMax)
+    int hiLen = math.max(lenMin, lenMax)
+    int span  = math.max(1, hiLen - loLen + 1)
+    int bins  = math.max(2, math.min(numBins, span))
+    
+    var int[] binLens = array.new_int()
+    if barstate.isfirst
+        array.clear(binLens)
+        if bins == 1
+            array.push(binLens, loLen)
+        else
+            for k = 0 to bins - 1
+                Lk = loLen + int(math.round((hiLen - loLen) * (k / math.max(1.0, (bins - 1.0)))))
+                Lk := math.max(2, Lk)
+                array.push(binLens, Lk)
+    
+    // State arrays
+    var float[] upBank   = array.new_float()
+    var float[] dnBank   = array.new_float()
+    var float[] emaBank  = array.new_float()
+    var float[] fitness  = array.new_float()
+    var int[]   vPrev    = array.new_int()
+    var int[]   vCurr    = array.new_int()
+    
+    if barstate.isfirst
+        for _ = 0 to bins - 1
+            array.push(upBank,  0.0)
+            array.push(dnBank,  0.0)
+            array.push(emaBank, na)
+        for i = 0 to N_agents - 1
+            array.push(fitness, 1.0)
+            array.push(vPrev,   0)
+            array.push(vCurr,   0)
+    
+    // Price change
+    chg    = close - nz(close[1])
+    posChg = math.max(chg, 0.0)
+    negChg = math.max(-chg, 0.0)
+    
+    // Update bins
+    for k = 0 to bins - 1
+        L = array.get(binLens, k)
+        aR = 1.0 / L
+        upPrev = array.get(upBank, k)
+        dnPrev = array.get(dnBank, k)
+        upNow  = aR * posChg + (1.0 - aR) * upPrev
+        dnNow  = aR * negChg + (1.0 - aR) * dnPrev
+        array.set(upBank, k, upNow)
+        array.set(dnBank, k, dnNow)
+        
+        aE     = 2.0 / (L + 1.0)
+        emaPrev= array.get(emaBank, k)
+        emaNow = na(emaPrev) ? close : aE * close + (1.0 - aE) * emaPrev
+        array.set(emaBank, k, emaNow)
+    
+    // Voting
+    float sumVotes = 0.0
+    float sumW     = 0.0
+    
+    for i = 0 to N_agents - 1
+        k      = i % bins
+        upNow  = array.get(upBank,  k)
+        dnNow  = array.get(dnBank,  k)
+        rs     = dnNow > 0 ? (upNow / dnNow) : 999.0
+        rsiLik = 100.0 - 100.0 / (1.0 + rs)
+        rDev   = (rsiLik - 50.0) / 50.0
+        
+        emaNow = array.get(emaBank, k)
+        momN   = na(emaNow) or emaNow == 0.0 ? 0.0 : (close - emaNow) / emaNow
+        
+        score  = f_clamp(wRSI * rDev + wMOM * momN, -5.0, 5.0)
+        vote   = score >  deadBand ?  1 : score < -deadBand ? -1 : 0
+        array.set(vCurr, i, vote)
+        
+        f = array.get(fitness, i)
+        sumVotes += vote * f
+        sumW     += f
+    
+    // Consensus
+    consRaw = sumW > 0 ? (50.0 + 50.0 * (sumVotes / sumW)) : 50.0
+    cons    = ta.ema(consRaw, consSmooth)
+    
+    // Learning
+    realDir = chg > 0 ? 1 : chg < 0 ? -1 : 0
+    if barstate.isconfirmed
+        for i = 0 to N_agents - 1
+            vp = array.get(vPrev, i)
+            if vp != 0
+                f = array.get(fitness, i)
+                f := (realDir * vp > 0) ? (f * learnGain) : (f * learnPain)
+                f := f_clamp(f, fitFloor, fitCap)
+                array.set(fitness, i, f)
+            array.set(vPrev, i, array.get(vCurr, i))
+    
+    // Calculate average fitness
+    float fitSum = 0.0
+    for i = 0 to N_agents - 1
+        fitSum += array.get(fitness, i)
+    avgFitVal = N_agents > 0 ? (fitSum / N_agents) : 1.0
+    
+    // Return multiple values
+    [cons, avgFitVal, consRaw, sumVotes, sumW, chg]
+
+//-----------------------------------------------
+// Execute on selected timeframe - CORRECT SYNTAX
+//-----------------------------------------------
+tfToUse = mtfEnabled ? mtfTimeframe : timeframe.period
+
+[cons, avgFit, consRaw, sumVotes, sumW, chg] = if mtfEnabled and tfToUse != timeframe.period
+    request.security(syminfo.tickerid, tfToUse, f_swarm(), 
+         barmerge.gaps_off, barmerge.lookahead_off)
+else
+    f_swarm()
+
+//-----------------------------------------------
+// Signals & Confidence
+//-----------------------------------------------
+bullish = cons >= bullThr
+bearish = cons <= bearThr
+
+consCh     = ta.change(cons)
+distScore  = f_clamp(math.abs(cons - 50.0) / 50.0, 0.0, 1.0)
+momAvg     = nz(ta.sma(math.abs(consCh), consSmooth), 1e-6)
+momScore   = f_clamp(math.abs(consCh) / (2.0 * momAvg), 0.0, 1.0)
+conf01     = f_clamp(0.7 * distScore + 0.3 * momScore, 0.0, 1.0)
+confidence = int(math.round(conf01 * 100.0))
+confCol    = f_heat(confidence)
+
+var int lastSigBar = na
+coolOK = na(lastSigBar) or (bar_index - lastSigBar >= cooldownBars)
+
+sigLong  = barstate.isconfirmed and bullish and coolOK
+sigShort = barstate.isconfirmed and bearish and coolOK
+
+if sigLong or sigShort
+    lastSigBar := bar_index
+
+//-----------------------------------------------
+// Visuals
+//-----------------------------------------------
+pCons = plot(cons, title="Consensus (0–100)", color=color.new(color.purple, 0), linewidth=2)
+pOB   = plot(bullThr, title="Bullish threshold", color=color.new(color.green, 0))
+pOS   = plot(bearThr, title="Bearish threshold", color=color.new(color.red, 0))
+fill(pCons, pOB, color.new(color.green, 90), title="Bull zone")
+fill(pCons, pOS, color.new(color.red, 90), title="Bear zone")
+
+plotshape(sigLong,  title="Consensus Long",  style=shape.triangleup,   location=location.bottom, 
+     color=color.lime, size=size.tiny, text="BUY")
+plotshape(sigShort, title="Consensus Short", style=shape.triangledown, location=location.top,    
+     color=color.red,  size=size.tiny, text="SELL")
+
+bgcolor(bullish ? color.new(color.lime, 92) : bearish ? color.new(color.red, 92) : na)
+bgcolor(mtfEnabled and tfToUse != timeframe.period ? color.new(color.blue, 95) : na, 
+     title="MTF Active")
+
+//-----------------------------------------------
+// Info Panel
+//-----------------------------------------------
+var table infoT = na
+if barstate.isfirst and showInfo
+    infoT := table.new(f_pos(infoPosStr), 3, 5, border_width=1)
+
+if barstate.islast and showInfo and not na(infoT)
+    table.cell(infoT, 0, 0, "BioSwarm MTF", text_color=txtCol, bgcolor=hdrBg, text_size=size.large)
+    
+    table.cell(infoT, 1, 0, "Timeframe", text_color=txtCol, bgcolor=hdrBg)
+    tfDisplay = mtfEnabled and tfToUse != timeframe.period ? tfToUse + " ⏰" : timeframe.period
+    tfColor = mtfEnabled and tfToUse != timeframe.period ? color.aqua : txtCol
+    table.cell(infoT, 2, 0, tfDisplay, text_color=tfColor)
+    
+    table.cell(infoT, 1, 1, "Consensus", text_color=txtCol, bgcolor=hdrBg)
+    table.cell(infoT, 2, 1, str.tostring(cons, "#.##"), text_color=txtCol)
+    
+    regTxt = bullish ? "Bullish" : bearish ? "Bearish" : "Neutral"
+    regCol = bullish ? color.lime : bearish ? color.red : color.orange
+    table.cell(infoT, 1, 2, "Regime", text_color=txtCol, bgcolor=hdrBg)
+    table.cell(infoT, 2, 2, regTxt, text_color=regCol)
+    
+    table.cell(infoT, 1, 3, "Agents / AvgFit", text_color=txtCol, bgcolor=hdrBg)
+    table.cell(infoT, 2, 3, str.tostring(N_agents) + " / " + str.tostring(avgFit, "#.##"), 
+         text_color=txtCol)
+    
+    table.cell(infoT, 1, 4, "Confidence", text_color=txtCol, bgcolor=hdrBg)
+    table.cell(infoT, 2, 4, str.tostring(confidence, "#") + "%", 
+         text_color=color.white, bgcolor=color.new(confCol, 60))
+
+//-----------------------------------------------
+// Debug panel
+//-----------------------------------------------
+var table dbgT = na
+if barstate.isfirst and showDebug
+    dbgT := table.new(position.bottom_left, 2, 6, border_width=1)
+
+if barstate.islast and showDebug and not na(dbgT)
+    table.cell(dbgT, 0, 0, "DEBUG", text_color=color.white, bgcolor=color.new(color.black, 70))
+    
+    table.cell(dbgT, 0, 1, "MTF Active", text_color=color.white)
+    table.cell(dbgT, 1, 1, str.tostring(mtfEnabled and tfToUse != timeframe.period), text_color=color.white)
+    
+    table.cell(dbgT, 0, 2, "sumVotes", text_color=color.white)
+    table.cell(dbgT, 1, 2, str.tostring(sumVotes, "#.###"), text_color=color.white)
+    
+    table.cell(dbgT, 0, 3, "sumW", text_color=color.white)
+    table.cell(dbgT, 1, 3, str.tostring(sumW, "#.###"), text_color=color.white)
+    
+    table.cell(dbgT, 0, 4, "consRaw", text_color=color.white)
+    table.cell(dbgT, 1, 4, str.tostring(consRaw, "#.##"), text_color=color.white)
+    
+    table.cell(dbgT, 0, 5, "chg dir", text_color=color.white)
+    table.cell(dbgT, 1, 5, chg > 0 ? "↑" : chg < 0 ? "↓" : "→", text_color=color.white)
+
+//-----------------------------------------------
+// Alerts
+//-----------------------------------------------
+alertcondition(sigLong,  title="BioSwarm Long",  message="BioSwarm MTF: Consensus long signal")
+alertcondition(sigShort, title="BioSwarm Short", message="BioSwarm MTF: Consensus short signal")
+
+// Export hidden
+plot(cons, title="BioSwarm Export", display=display.none)
+
+//-----------------------------------------------
+// MTF & No-repaint notes:
+// - MTF enabled with request.security using lookahead=barmerge.lookahead_off
+// - All original features restored: Debug panel, avgFit calculation, tooltips
+// - Learning only on confirmed bars; no future references
+//-----------------------------------------------

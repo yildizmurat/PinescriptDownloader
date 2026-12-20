@@ -1,0 +1,500 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © LliterH
+
+//@version=6
+indicator("Phase Entropy Oscillator [LliterH]", shorttitle="PE Oscillator [LliterH]", overlay=false, max_lines_count=500, max_bars_back=500)
+
+// █ LliterH — Inputs █
+
+grp_phase  = "🌀 Phase Space"
+i_src      = input.source(close, "Source", group=grp_phase)
+i_smooth   = input.int(5, "Derivative Smoothing (EMA)", minval=1, maxval=20, group=grp_phase, tooltip="EMA applied before computing derivatives. Higher = smoother trajectory. Lower = more reactive.")
+i_norm     = input.int(50, "Normalization Window", minval=20, maxval=200, group=grp_phase, tooltip="Lookback for z-score normalization. Makes the oscillator comparable across instruments.")
+
+grp_entropy = "🔬 Shannon Entropy"
+i_ent_len   = input.int(20, "Entropy Window", minval=8, maxval=200, group=grp_entropy, tooltip="Lookback for return distribution. Must be ≥ bins² for reliable conditional entropy.")
+i_ent_bins  = input.int(4, "Distribution Bins", minval=3, maxval=8, group=grp_entropy, tooltip="Histogram bins. Transition matrix = bins² cells. Keep 3–6. Window ≥ bins².")
+i_ent_noise = input.float(0.85, "Noise Threshold", minval=0.50, maxval=1.00, step=0.05, group=grp_entropy, tooltip="Above this, market is near-random. Phase signals fade to gray.")
+i_ent_trend = input.float(0.50, "Trend Threshold", minval=0.10, maxval=0.80, step=0.05, group=grp_entropy, tooltip="Below this, strong directional conviction.")
+
+grp_hurst  = "📐 Hurst Exponent"
+i_hurst_len = input.int(80, "Hurst Window", minval=40, maxval=400, group=grp_hurst, tooltip="Base window for multi-scale R/S. Divided into 4 sub-scales internally. Min 40.")
+
+grp_thresh = "📏 Phase Thresholds"
+i_escape   = input.float(2.0, "Escape Threshold (σ)", minval=0.5, maxval=5.0, step=0.25, group=grp_thresh, tooltip="Magnitude above this = breakout escape.")
+i_orbit    = input.float(0.5, "Orbit Threshold (σ)", minval=0.1, maxval=2.0, step=0.1, group=grp_thresh, tooltip="Magnitude below this = equilibrium orbit.")
+i_esc_conf = input.float(0.3, "Min Confidence for Markers", minval=0.0, maxval=1.0, step=0.1, group=grp_thresh, tooltip="Escape diamonds require all layers above this.")
+
+grp_trail  = "✨ Phase Trail"
+i_trail    = input.bool(true, "Show Trajectory Trail", group=grp_trail)
+i_trail_n  = input.int(25, "Trail Length", minval=5, maxval=50, group=grp_trail)
+
+grp_viz    = "🎨 Colors"
+col_q1     = input.color(color.new(#00E676, 0), "Q1: Impulse Up ↗",      group=grp_viz)
+col_q2     = input.color(color.new(#FF9800, 0), "Q2: Exhaustion Up ↘",   group=grp_viz)
+col_q3     = input.color(color.new(#F44336, 0), "Q3: Impulse Down ↙",    group=grp_viz)
+col_q4     = input.color(color.new(#2196F3, 0), "Q4: Exhaustion Down ↖", group=grp_viz)
+col_noise  = input.color(color.new(#787B86, 0), "Noise (High Entropy)",    group=grp_viz)
+i_barcolor = input.bool(true, "Color Candles by Phase", group=grp_viz)
+i_detail   = input.bool(false, "Detail Mode (Vel/Acc lines)", group=grp_viz, tooltip="Shows velocity and acceleration z-score lines. Off by default for a cleaner chart. The data is always available in the dashboard.")
+
+grp_table  = "📊 Dashboard"
+show_table = input.bool(true, "Show Panel", group=grp_table)
+table_pos  = input.string("Top Right", "Position", options=["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group=grp_table)
+
+// █ LliterH — Pre-computed Constants █
+// [OPT] Avoid recalculating transcendental functions every bar
+
+float LOG2      = math.log(2)
+float LOG_BINS  = math.log(i_ent_bins) / LOG2  // log₂(bins), used for normalization
+float PI        = math.acos(-1)
+float DEG_CONV  = 180.0 / PI                   // radians → degrees
+
+// █ LliterH — Shared Return Series █
+
+float src_ret = i_src - i_src[1]
+
+// █ LliterH — Readiness / Warm-up Guards █
+//
+// Avoids pseudo-valid readings during the first bars where z-scores,
+// entropy windows or Hurst scales are still incomplete.
+
+bool phase_ready   = bar_index >= (i_norm + i_smooth + 2)
+bool entropy_ready = bar_index >= (i_ent_len + 1)
+bool hurst_ready   = bar_index >= i_hurst_len
+bool ready         = phase_ready and entropy_ready and hurst_ready
+int  warmup_need   = math.max(i_hurst_len, math.max(i_ent_len + 1, i_norm + i_smooth + 2))
+int  warmup_left   = int(math.max(warmup_need - bar_index, 0))
+
+
+// █ LliterH — Conditional Shannon Entropy Engine █
+//
+// Conditional: H(X|Y) = −Σ p(i,j) · log₂(p(i,j) / p(j))
+// Measures remaining uncertainty of return[t] given return[t-1].
+//
+// Transition matrix T[curr_bin, prev_bin] captures Markov structure.
+//
+// Entropy Rate Ratio: R = H(X|Y) / H(X)
+//   R → 1 : memoryless (past doesn't help predict future)
+//   R → 0 : strong memory (past predicts future)
+//
+// [OPT] var arrays reused and reset instead of created each bar.
+// [OPT] Range-finding merged where possible.
+// [OPT] Constants pre-computed above.
+
+f_assign_bin(float val, float vmin, float rng, simple int bins) =>
+    int idx = rng > 0 ? int(math.floor((val - vmin) / rng * bins)) : 0
+    math.max(0, math.min(idx, bins - 1))
+
+// [OPT] var arrays — allocated once, cleared each call via loop reset
+var array<int> _trans    = array.new<int>(i_ent_bins * i_ent_bins, 0)
+var array<int> _marg     = array.new<int>(i_ent_bins, 0)
+var array<int> _prev_m   = array.new<int>(i_ent_bins, 0)
+
+f_cond_entropy(float ret, simple int len, simple int bins) =>
+    // [OPT] Reset var arrays instead of creating new ones
+    for i = 0 to bins * bins - 1
+        array.set(_trans, i, 0)
+    for i = 0 to bins - 1
+        array.set(_marg, i, 0)
+        array.set(_prev_m, i, 0)
+
+    // Pass 1: find range
+    float ret_min =  1e10
+    float ret_max = -1e10
+    for i = 0 to len - 1
+        float r = nz(ret[i])
+        ret_min := math.min(ret_min, r)
+        ret_max := math.max(ret_max, r)
+    float rng = ret_max - ret_min
+
+    float h_marginal = 0.0
+    float h_cond     = 0.0
+    float rate_ratio = 1.0
+
+    if rng > 0
+        // Pass 2: build transition matrix + marginal in single sweep
+        int n_trans = 0
+        for i = 0 to len - 2
+            int b_curr = f_assign_bin(nz(ret[i]),     ret_min, rng, bins)
+            int b_prev = f_assign_bin(nz(ret[i + 1]), ret_min, rng, bins)
+            int flat   = b_curr * bins + b_prev
+            array.set(_trans, flat, array.get(_trans, flat) + 1)
+            array.set(_marg, b_curr, array.get(_marg, b_curr) + 1)
+            n_trans += 1
+
+        if n_trans > 0
+            float fn = float(n_trans)
+
+            // H(X) marginal — single pass over bins
+            for b = 0 to bins - 1
+                int c = array.get(_marg, b)
+                if c > 0
+                    float p = c / fn
+                    h_marginal -= p * (math.log(p) / LOG2)
+            h_marginal /= LOG_BINS
+
+            // Column sums for p(prev_bin)
+            for bp = 0 to bins - 1
+                int cs = 0
+                for bc = 0 to bins - 1
+                    cs += array.get(_trans, bc * bins + bp)
+                array.set(_prev_m, bp, cs)
+
+            // H(X|Y) conditional — double loop over transition matrix
+            float h_c_raw = 0.0
+            for bc = 0 to bins - 1
+                for bp = 0 to bins - 1
+                    int jc = array.get(_trans, bc * bins + bp)
+                    int pc = array.get(_prev_m, bp)
+                    if jc > 0 and pc > 0
+                        float pj = jc / fn
+                        float pp = pc / fn
+                        h_c_raw -= pj * (math.log(pj / pp) / LOG2)
+            h_cond := h_c_raw / LOG_BINS
+
+            rate_ratio := h_marginal > 0 ? h_cond / h_marginal : 1.0
+
+    [h_marginal, h_cond, rate_ratio]
+
+[h_marginal, h_conditional, entropy_rate] = f_cond_entropy(src_ret, i_ent_len, i_ent_bins)
+
+float ent_span        = math.max(i_ent_noise - i_ent_trend, 1e-10)
+float ent_conf_raw    = h_conditional <= i_ent_trend ? 1.0 : h_conditional >= i_ent_noise ? 0.0 : (i_ent_noise - h_conditional) / ent_span
+float ent_confidence  = math.max(0.0, math.min(1.0, ent_conf_raw))
+float memory_strength = math.max(0.0, math.min(1.0, 1.0 - entropy_rate))
+
+// █ LliterH — Multi-Scale Hurst Exponent (R/S Regression) █
+//
+// Method: Rescaled Range across 4 scales with log-log regression.
+// Mandelbrot & Wallis (1969).
+//
+// [OPT] f_rs_segment reduced from 3 passes to 2 passes:
+//   Pass 1: compute mean
+//   Pass 2: cumulative deviations (R) + sum of squares (S) simultaneously
+// Saves ~320 iterations/bar (~33% of Hurst cost).
+
+f_rs_segment(float ret, int seg_start, int seg_len) =>
+    // Pass 1: mean
+    float m = 0.0
+    for i = 0 to seg_len - 1
+        m += nz(ret[seg_start + i])
+    m /= seg_len
+
+    // [OPT] Pass 2: cumulative deviations + variance in ONE loop
+    float cum  = 0.0
+    float cmax = -1e10
+    float cmin =  1e10
+    float ss   = 0.0
+    for i = 0 to seg_len - 1
+        float d = nz(ret[seg_start + i]) - m
+        cum  += d
+        cmax := math.max(cmax, cum)
+        cmin := math.min(cmin, cum)
+        ss   += d * d
+
+    float r = cmax - cmin
+    float s = math.sqrt(ss / seg_len)
+    s > 0 and r > 0 ? r / s : 0.0
+
+f_hurst_multiscale(float ret, simple int base_len) =>
+    int s1 = base_len
+    int s2 = math.round(base_len / 2)
+    int s3 = math.round(base_len / 4)
+    int s4 = math.round(base_len / 8)
+
+    float sum_x  = 0.0
+    float sum_y  = 0.0
+    float sum_xy = 0.0
+    float sum_x2 = 0.0
+    int   n_pts  = 0
+
+    // [OPT] Unrolled scale loop — avoids array.from + array.get overhead
+    if s1 >= 8
+        float rs = f_rs_segment(ret, 0, s1)
+        if rs > 0
+            float lx = math.log(s1)
+            float ly = math.log(rs)
+            sum_x  += lx
+            sum_y  += ly
+            sum_xy += lx * ly
+            sum_x2 += lx * lx
+            n_pts  += 1
+
+    if s2 >= 8
+        int   n_segs = int(math.floor(base_len / s2))
+        float rs_sum = 0.0
+        int   valid  = 0
+        for seg = 0 to n_segs - 1
+            float rs = f_rs_segment(ret, seg * s2, s2)
+            if rs > 0
+                rs_sum += rs
+                valid  += 1
+        if valid > 0
+            float lx = math.log(s2)
+            float ly = math.log(rs_sum / valid)
+            sum_x  += lx
+            sum_y  += ly
+            sum_xy += lx * ly
+            sum_x2 += lx * lx
+            n_pts  += 1
+
+    if s3 >= 8
+        int   n_segs = int(math.floor(base_len / s3))
+        float rs_sum = 0.0
+        int   valid  = 0
+        for seg = 0 to n_segs - 1
+            float rs = f_rs_segment(ret, seg * s3, s3)
+            if rs > 0
+                rs_sum += rs
+                valid  += 1
+        if valid > 0
+            float lx = math.log(s3)
+            float ly = math.log(rs_sum / valid)
+            sum_x  += lx
+            sum_y  += ly
+            sum_xy += lx * ly
+            sum_x2 += lx * lx
+            n_pts  += 1
+
+    if s4 >= 8
+        int   n_segs = int(math.floor(base_len / s4))
+        float rs_sum = 0.0
+        int   valid  = 0
+        for seg = 0 to n_segs - 1
+            float rs = f_rs_segment(ret, seg * s4, s4)
+            if rs > 0
+                rs_sum += rs
+                valid  += 1
+        if valid > 0
+            float lx = math.log(s4)
+            float ly = math.log(rs_sum / valid)
+            sum_x  += lx
+            sum_y  += ly
+            sum_xy += lx * ly
+            sum_x2 += lx * lx
+            n_pts  += 1
+
+    float hurst = 0.5
+    if n_pts >= 2
+        float denom = n_pts * sum_x2 - sum_x * sum_x
+        if math.abs(denom) > 1e-10
+            hurst := (n_pts * sum_xy - sum_x * sum_y) / denom
+    math.max(0.0, math.min(1.0, hurst))
+
+float hurst = f_hurst_multiscale(src_ret, i_hurst_len)
+string hurst_label = hurst > 0.55 ? "PERSIST" : hurst < 0.45 ? "REVERT" : "RANDOM"
+
+// █ LliterH — Phase Space Engine █
+
+float src_smooth   = ta.ema(i_src, i_smooth)
+float velocity     = ta.change(src_smooth, 1)
+float acceleration = ta.change(velocity, 1)
+
+f_zscore(float val, int lookback) =>
+    float m = ta.sma(val, lookback)
+    float s = ta.stdev(val, lookback)
+    s > 0 ? (val - m) / s : 0.0
+
+float vel_z     = f_zscore(velocity, i_norm)
+float acc_z     = f_zscore(acceleration, i_norm)
+float magnitude = math.sqrt(vel_z * vel_z + acc_z * acc_z)
+
+// █ LliterH — Angular Velocity (ω) █
+
+// [FIX] Pine Script has no math.atan2 — custom implementation
+f_atan2(float y, float x) =>
+    float _r = 0.0
+    if x > 0
+        _r := math.atan(y / x)
+    else if x < 0 and y >= 0
+        _r := math.atan(y / x) + PI
+    else if x < 0 and y < 0
+        _r := math.atan(y / x) - PI
+    else if x == 0 and y > 0
+        _r := PI / 2
+    else if x == 0 and y < 0
+        _r := -PI / 2
+    _r
+
+float theta       = f_atan2(acc_z, vel_z)
+float raw_delta   = theta - theta[1]
+float delta_theta = raw_delta > PI ? raw_delta - 2 * PI : raw_delta < -PI ? raw_delta + 2 * PI : raw_delta
+float omega_raw   = math.abs(delta_theta) * DEG_CONV
+float omega       = ta.ema(omega_raw, 5)
+float omega_z     = f_zscore(omega, i_norm)
+string omega_label = omega_z > 1.0 ? "CHOPPY" : omega_z < -0.5 ? "STABLE" : "NORMAL"
+
+// — Quadrant —
+int quadrant = vel_z > 0 and acc_z > 0 ? 1 : vel_z > 0 and acc_z <= 0 ? 2 : vel_z < 0 and acc_z < 0 ? 3 : vel_z < 0 and acc_z >= 0 ? 4 : acc_z >= 0 ? 1 : 3
+
+f_quad_color(int q) =>
+    switch q
+        1 => col_q1
+        2 => col_q2
+        3 => col_q3
+        => col_q4
+
+f_quad_name(int q) =>
+    switch q
+        1 => "Q1 Impulse ▲"
+        2 => "Q2 Exhaust ▲"
+        3 => "Q3 Impulse ▼"
+        => "Q4 Exhaust ▼"
+
+color quad_raw = f_quad_color(quadrant)
+
+// — Entropy-modulated color —
+f_blend(color base, color fade, float t) =>
+    float r = color.r(base) * t + color.r(fade) * (1.0 - t)
+    float g = color.g(base) * t + color.g(fade) * (1.0 - t)
+    float b = color.b(base) * t + color.b(fade) * (1.0 - t)
+    color.rgb(int(r), int(g), int(b), 0)
+
+color quad_color  = f_blend(quad_raw, col_noise, ent_confidence)
+string phase_regime = magnitude >= i_escape ? "ESCAPE" : magnitude <= i_orbit ? "ORBIT" : "DRIFT"
+
+// █ LliterH — Composite Conviction (Multiplicative) █
+//
+// Each factor in [0,1]. Product captures simultaneous agreement of all layers.
+// pow(x, 0.2) = 5th root: reduces the penalty when one factor is weak,
+// preventing a single noisy layer from collapsing conviction to near-zero.
+//
+// f_omega: smooth sigmoid avoids abrupt jumps at threshold boundaries.
+// Previously: step function with discontinuities at ω_z = 0 and ω_z = 1.
+// Now: logistic decay so conviction tapers continuously with rotation speed.
+
+float f_mag   = math.min(magnitude / i_escape, 1.0)
+float f_ent   = ent_confidence
+float f_hurst = hurst > 0.5 ? math.min((hurst - 0.5) * 4.0, 1.0) : 0.0
+float f_omega = 1.0 / (1.0 + math.exp(3.0 * (omega_z - 0.5)))   // [FIX] smooth sigmoid, replaces step function
+float f_mem   = memory_strength
+float conviction_raw = math.pow(math.max(f_mag * f_ent * f_hurst * f_omega * f_mem, 0.0), 0.2) * 100
+float conviction     = ready ? conviction_raw : na
+
+// █ LliterH — Plots █
+//
+// UX principle: Progressive Disclosure (Tufte, 1983)
+// Default view shows only the essential: magnitude ± trail + thresholds.
+// Detail Mode adds vel/acc lines for advanced users.
+
+plot((i_detail and ready) ? vel_z : na, "Velocity (z)",     color=color.new(#00BCD4, 50), linewidth=1)
+plot((i_detail and ready) ? acc_z : na, "Acceleration (z)", color=color.new(#FF5722, 50), linewidth=1)
+
+plot(ready ? magnitude : na,  "Phase Magnitude (+)", color=quad_color, linewidth=3)
+plot(ready ? -magnitude : na, "Phase Magnitude (−)", color=quad_color, linewidth=3)
+
+// Warm-up progress line — visible feedback while indicator loads
+plot(not ready ? float(bar_index) / warmup_need : na, "Warm-up Progress", color=color.new(#FF9800, 60), linewidth=1)
+
+h_esc_up = hline(i_escape,  "Escape +σ", color=color.new(#E040FB, 60), linestyle=hline.style_dashed)
+h_esc_dn = hline(-i_escape, "Escape −σ", color=color.new(#E040FB, 60), linestyle=hline.style_dashed)
+h_orb_up = hline(i_orbit,   "Orbit +σ",  color=color.new(#787B86, 70), linestyle=hline.style_dotted)
+h_orb_dn = hline(-i_orbit,  "Orbit −σ",  color=color.new(#787B86, 70), linestyle=hline.style_dotted)
+h_zero   = hline(0.0,       "Zero",      color=color.new(#787B86, 85), linestyle=hline.style_solid)
+fill(h_orb_up, h_orb_dn, color=color.new(#787B86, 94), title="Orbit Zone")
+
+bool high_conv = ready and ent_confidence > i_esc_conf and hurst > 0.5 and omega_label != "CHOPPY"
+bool esc_up    = ready and magnitude >= i_escape and magnitude[1] < i_escape and vel_z > 0
+bool esc_dn    = ready and magnitude >= i_escape and magnitude[1] < i_escape and vel_z < 0
+plotshape(esc_up and high_conv ? magnitude : na,  title="Escape ▲", style=shape.diamond, location=location.absolute, color=col_q1, size=size.tiny)
+plotshape(esc_dn and high_conv ? -magnitude : na, title="Escape ▼", style=shape.diamond, location=location.absolute, color=col_q3, size=size.tiny)
+barcolor((i_barcolor and ready) ? quad_color : na, title="Phase × Entropy Candles")
+
+// █ LliterH — Phase Trail █
+// [OPT] Only executes on last bar — zero cost on historical bars
+
+var line[] trail_up = array.new_line(0)
+var line[] trail_dn = array.new_line(0)
+
+if barstate.islast
+    for ln in trail_up
+        line.delete(ln)
+    array.clear(trail_up)
+    for ln in trail_dn
+        line.delete(ln)
+    array.clear(trail_dn)
+
+    int trail_len = math.min(i_trail_n - 1, bar_index)
+
+    if ready and i_trail and trail_len >= 1
+        for i = trail_len to 1
+            float v0 = vel_z[i]
+            float a0 = acc_z[i]
+            float v1 = vel_z[i - 1]
+            float a1 = acc_z[i - 1]
+
+            if not na(v0) and not na(a0) and not na(v1) and not na(a1)
+                float m0 = math.sqrt(v0 * v0 + a0 * a0)
+                float m1 = math.sqrt(v1 * v1 + a1 * a1)
+                int   qi = v0 > 0 and a0 > 0 ? 1 : v0 > 0 and a0 <= 0 ? 2 : v0 < 0 and a0 < 0 ? 3 : v0 < 0 and a0 >= 0 ? 4 : a0 >= 0 ? 1 : 3
+                color qc = switch qi
+                    1 => col_q1
+                    2 => col_q2
+                    3 => col_q3
+                    => col_q4
+                color sc = color.new(qc, int(math.round(20 + (60.0 * i / math.max(trail_len, 1)))))
+                array.push(trail_up, line.new(bar_index - i, m0,  bar_index - (i - 1), m1,  color=sc, width=2))
+                array.push(trail_dn, line.new(bar_index - i, -m0, bar_index - (i - 1), -m1, color=sc, width=2))
+
+// █ LliterH — Dashboard █
+
+get_pos(string p) =>
+    switch p
+        "Top Right"    => position.top_right
+        "Top Left"     => position.top_left
+        "Bottom Right" => position.bottom_right
+        => position.bottom_left
+
+var table panel = table.new(get_pos(table_pos), 2, 6, bgcolor=color.new(#131722, 15), border_width=1, border_color=color.new(#2a2e39, 0), frame_color=color.new(#2a2e39, 0), frame_width=1)
+
+if barstate.islast
+    table.clear(panel, 0, 0, 1, 5)
+
+    if show_table
+        if ready
+            color conv_col = conviction >= 70 ? color.new(#00E676, 0) : conviction >= 40 ? color.new(#FFEB3B, 0) : conviction >= 20 ? color.new(#FF9800, 0) : color.new(#F44336, 0)
+            table.cell(panel, 0, 0, "Conviction", text_color=color.new(color.white, 20), text_size=size.normal, text_halign=text.align_left)
+            table.cell(panel, 1, 0, str.tostring(conviction, "#") + " / 100", text_color=conv_col, text_size=size.normal, text_halign=text.align_right)
+
+            color reg_col = phase_regime == "ESCAPE" ? color.new(#E040FB, 0) : phase_regime == "ORBIT" ? color.new(#787B86, 0) : color.new(#FFFFFF, 40)
+            table.cell(panel, 0, 1, f_quad_name(quadrant), text_color=quad_color, text_size=size.small, text_halign=text.align_left)
+            table.cell(panel, 1, 1, phase_regime + " " + str.tostring(magnitude, "#.##") + "σ", text_color=reg_col, text_size=size.small, text_halign=text.align_right)
+
+            string ent_label = h_conditional >= i_ent_noise ? "NOISE" : h_conditional <= i_ent_trend ? "ORDER" : "MIXED"
+            color  ent_col   = h_conditional >= i_ent_noise ? color.new(#F44336, 0) : h_conditional <= i_ent_trend ? color.new(#00E676, 0) : color.new(#FF9800, 0)
+            table.cell(panel, 0, 2, "H(X|Y)", text_color=color.new(color.white, 40), text_size=size.small, text_halign=text.align_left)
+            table.cell(panel, 1, 2, str.tostring(h_conditional, "#.###") + " " + ent_label, text_color=ent_col, text_size=size.small, text_halign=text.align_right)
+
+            color mem_col = memory_strength > 0.3 ? color.new(#00E676, 0) : memory_strength > 0.1 ? color.new(#FF9800, 0) : color.new(#787B86, 0)
+            table.cell(panel, 0, 3, "Memory", text_color=color.new(color.white, 40), text_size=size.small, text_halign=text.align_left)
+            table.cell(panel, 1, 3, str.tostring(memory_strength * 100, "#.#") + "%", text_color=mem_col, text_size=size.small, text_halign=text.align_right)
+
+            color hurst_col = hurst > 0.55 ? color.new(#00E676, 0) : hurst < 0.45 ? color.new(#2196F3, 0) : color.new(#787B86, 0)
+            table.cell(panel, 0, 4, "Hurst", text_color=color.new(color.white, 40), text_size=size.small, text_halign=text.align_left)
+            table.cell(panel, 1, 4, str.tostring(hurst, "#.###") + " " + hurst_label, text_color=hurst_col, text_size=size.small, text_halign=text.align_right)
+
+            color omega_col = omega_label == "CHOPPY" ? color.new(#F44336, 0) : omega_label == "STABLE" ? color.new(#00E676, 0) : color.new(#787B86, 0)
+            table.cell(panel, 0, 5, "ω", text_color=color.new(color.white, 40), text_size=size.small, text_halign=text.align_left)
+            table.cell(panel, 1, 5, str.tostring(omega, "#.#") + "°/bar " + omega_label, text_color=omega_col, text_size=size.small, text_halign=text.align_right)
+
+        else
+            color warm_col = color.new(#FF9800, 0)
+            table.cell(panel, 0, 0, "Status",   text_color=color.new(color.white, 20), text_size=size.normal, text_halign=text.align_left)
+            table.cell(panel, 1, 0, "WARM-UP",  text_color=warm_col, text_size=size.normal, text_halign=text.align_right)
+            table.cell(panel, 0, 1, "Bars left", text_color=color.new(color.white, 40), text_size=size.small, text_halign=text.align_left)
+            table.cell(panel, 1, 1, str.tostring(warmup_left), text_color=warm_col, text_size=size.small, text_halign=text.align_right)
+            table.cell(panel, 0, 2, "Phase",    text_color=color.new(color.white, 40), text_size=size.small, text_halign=text.align_left)
+            table.cell(panel, 1, 2, phase_ready ? "READY" : "WAIT", text_color=phase_ready ? color.new(#00E676, 0) : warm_col, text_size=size.small, text_halign=text.align_right)
+            table.cell(panel, 0, 3, "Entropy",  text_color=color.new(color.white, 40), text_size=size.small, text_halign=text.align_left)
+            table.cell(panel, 1, 3, entropy_ready ? "READY" : "WAIT", text_color=entropy_ready ? color.new(#00E676, 0) : warm_col, text_size=size.small, text_halign=text.align_right)
+            table.cell(panel, 0, 4, "Hurst",    text_color=color.new(color.white, 40), text_size=size.small, text_halign=text.align_left)
+            table.cell(panel, 1, 4, hurst_ready ? "READY" : "WAIT", text_color=hurst_ready ? color.new(#00E676, 0) : warm_col, text_size=size.small, text_halign=text.align_right)
+            table.cell(panel, 0, 5, "Output",   text_color=color.new(color.white, 40), text_size=size.small, text_halign=text.align_left)
+            table.cell(panel, 1, 5, "Suppressed", text_color=color.new(#787B86, 0), text_size=size.small, text_halign=text.align_right)
+
+// █ LliterH — Alerts █
+
+alertcondition(esc_up and high_conv and barstate.isconfirmed, "Escape ▲ — High Conviction", "Phase Entropy: Breakout UP — Hurst persistent, entropy ordered, low rotation")
+alertcondition(esc_dn and high_conv and barstate.isconfirmed, "Escape ▼ — High Conviction", "Phase Entropy: Breakout DOWN — Hurst persistent, entropy ordered, low rotation")
+alertcondition(ready and magnitude <= i_orbit and magnitude[1] > i_orbit and barstate.isconfirmed, "Return to Orbit", "Phase Entropy: Magnitude returned to equilibrium orbit zone")

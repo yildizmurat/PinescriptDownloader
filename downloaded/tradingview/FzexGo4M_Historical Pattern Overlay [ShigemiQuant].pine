@@ -1,0 +1,329 @@
+// @version=6
+// Historical Pattern Overlay (HPO) Lite v1
+// =============================================================================
+// Historical Pattern Overlay [ShigemiQuant] — Lite v1
+// 作成日: 2026-05-19
+// Base: HPO_Pro_v2.0_phase3_hotfix6.pine (949 lines, complete)
+// Approach: 機械的減算 (再設計ではない)。Pro 完成済資産から以下を削除:
+//   1. Top N 多段 (Top 1 固定化、Pro: 1-5 → Lite: 1)
+//   2. クロスシンボル探索 (self picked のみに簡素化)
+//   3. セッション・タイムゾーン絞り込み
+//   4. マクロイベント除外
+//   5. 信頼区間バンド (±σ レンジ)
+//   6. アラート 3 種
+// 残す機能:
+//   - 同一銘柄 Top 1 マッチング (self picked)
+//   - Continuation Rate テーブル (Top 1 専用集計、6 ポジ選択)
+//   - 過去 polyline + 中継 line + 未来 line 描画 (ATR Plotter 流: bar_index ベース)
+//   - rebase ロジック、類似度% 算出
+// 設計思想 (絶対):
+//   Top 1 固定 = Top N 散乱 (複数候補が異方向に発散して「予測力なしに見える」問題) の構造的回避
+//   Continuation Rate テーブル = 「予測ではなく統計」を視覚的に成立させる核機能
+// 制限値変更 (Pro → Lite):
+//   Lookback max: 300 → 100 (default 50)
+//   Projection max: 50 → 30  (default 20)
+// =============================================================================
+
+indicator("Historical Pattern Overlay [ShigemiQuant]", "HPO", overlay = true, max_lines_count = 500, max_labels_count = 100, max_polylines_count = 100, max_bars_back = 5000)
+
+// UDT Snapshot 型 (Continuation Rate トラッキング用)
+// anchor 時の bar_index/close と target bar 到達後の resolve 状態を保持
+type Snapshot
+    int   anchorBarIndex
+    float baselinePrice
+    int   forecastDir      // +1 / -1 / 0
+    float forecastMag      // forecastLen 後の予測倍率 (1.0 基準)
+    int   targetBarIndex   // anchorBarIndex + forecastLen
+    bool  resolved
+    float actualReturn     // 実測リターン (resolved 時のみ有効)
+
+// ---- Inputs --------------------------------------------------------------
+// 計算量は Lookback * History Scan Depth に比例するため、最大値は Pro よりさらに控えめに固定
+lookback     = input.int(50,   "Lookback Window",         minval = 10,  maxval = 100,   tooltip = "Reference window length. The most recent N close-price bars are used as the pattern to compare against history.")
+forecastLen  = input.int(20,   "Projection Length",       minval = 5,   maxval = 30,    tooltip = "Number of bars to overlay after the historical match as a projection path to the right of the current bar.")
+scanDepth    = input.int(3000, "History Scan Depth",      minval = 500, maxval = 5000,  tooltip = "Maximum number of historical bars to scan. Larger values improve precision but increase compute load.")
+minGap       = input.int(50,   "Min Gap Between Matches", minval = 1,                   tooltip = "Duplicate-match exclusion gap. Any candidate within N bars of an already selected match center is skipped (a value close to Lookback is recommended).")
+
+color1       = input.color(color.orange, "Top1 Color")
+showLabel    = input.bool(true, "Show Similarity Label", tooltip = "Show the similarity percentage label at the right edge of the projected match.")
+
+// Continuation Rate テーブル (核機能、6 ポジ選択)
+showStats        = input.bool(true,    "Show Continuation Rate Table",                       group = "Statistics", tooltip = "Show the historical Top 1 match continuation rate table on the chart.")
+statsTablePos    = input.string("Top Right", "Table Position", options = ["Top Left", "Top Right", "Middle Left", "Middle Right", "Bottom Left", "Bottom Right"], group = "Statistics", tooltip = "Position of the Continuation Rate table on the chart.")
+statsHistorySize = input.int(100,      "History Size (snapshots)",   minval = 10, maxval = 500, group = "Statistics", tooltip = "Maximum number of Snapshot records retained in FIFO order.")
+statsTableSize   = input.string("Small", "Table Text Size",          options = ["Tiny", "Small", "Normal"], group = "Statistics", tooltip = "Font size of the table text.")
+minSamplesForStats = input.int(10,     "Min Resolved Samples",       minval = 5, maxval = 50, group = "Statistics", tooltip = "Until this many resolved samples accumulate, the table shows 'Insufficient samples' instead of a numeric value.")
+
+// statsTableSize → size.* マップ (3 値ターナリで Pine v6 1 行制約に収める)
+tblTextSize = statsTableSize == "Tiny" ? size.tiny : statsTableSize == "Normal" ? size.normal : size.small
+
+// statsTablePos (string) → position.* (series string) マップ
+// Pine v6 ローカルリファレンス drawing_utility_functions.md より table.new(position, ...) は series string を受ける
+// var table の初回固定問題への補強として barstate.islast 内で毎回 table.set_position() を呼ぶ
+tblPositionConst = switch statsTablePos
+    "Top Left"     => position.top_left
+    "Top Right"    => position.top_right
+    "Middle Left"  => position.middle_left
+    "Middle Right" => position.middle_right
+    "Bottom Left"  => position.bottom_left
+    "Bottom Right" => position.bottom_right
+    =>                position.top_right  // fallback (options で 6 値に閉じているが安全側)
+
+// ---- Persistent draw object containers (ATR Plotter 流) -------------------
+// var line[] / var polyline[] / var label[] パターン。bar_index ベース描画で縦軸スケール・
+// ドラッグ・ズームに完全追随。毎バー全削除 → barstate.islast で再生成して固着を回避
+var line[]     lineArr = array.new_line()
+var polyline[] plArr   = array.new<polyline>()
+var label[]    lblArr  = array.new_label()
+
+// Snapshot FIFO + 統計テーブル (Continuation Rate)
+// var table の position 引数は初回のみ評価されるが、Pine v6 では input 変更で再コンパイル
+// 相当のためユーザ視点では正常動作する。さらに barstate.islast 内で table.set_position()
+// を毎回呼んで動的切替を二重保険として確実化する
+var array<Snapshot> snapshots = array.new<Snapshot>()
+var table hitRateTable = table.new(tblPositionConst, 2, 7, border_width = 1)
+
+// ---- Main: heavy work only on the last bar --------------------------------
+// 過去走査は O(Lookback * scanDepth) で重いため barstate.islast 内に閉じ込める
+if barstate.islast
+    // 既存描画を全削除 (固着防止、ATR Plotter と同じ降順ループ)
+    // Pine v6: for by は正必須。降順は from>to で自動 (Hotfix3 教訓)
+    if array.size(lineArr) > 0
+        for i = array.size(lineArr) - 1 to 0
+            line.delete(array.get(lineArr, i))
+        array.clear(lineArr)
+    if array.size(plArr) > 0
+        for i = array.size(plArr) - 1 to 0
+            polyline.delete(array.get(plArr, i))
+        array.clear(plArr)
+    if array.size(lblArr) > 0
+        for i = array.size(lblArr) - 1 to 0
+            label.delete(array.get(lblArr, i))
+        array.clear(lblArr)
+
+    // ---- 基準ウィンドウ正規化 (初日 = 100) -------------------------------
+    // 0 = 最新足、lookback-1 = 最古足。base[0]..base[lookback-1]
+    float baseAnchor = close[lookback - 1]
+    array<float> baseNorm = array.new<float>(lookback, na)
+    if not na(baseAnchor) and baseAnchor != 0.0
+        for i = 0 to lookback - 1
+            array.set(baseNorm, i, close[i] / baseAnchor * 100.0)
+
+    // ---- 過去走査 ------------------------------------------------------
+    // 各候補ウィンドウは「右端 offset = e、左端 offset = e + lookback - 1」
+    // 未来取得分 forecastLen バーを e の左側に確保するため最小 e = lookback + forecastLen
+    int scanStart  = lookback + forecastLen           // 最も新しい候補の右端 offset
+    int scanEndMax = scanStart + scanDepth - 1        // 最も古い候補の右端 offset
+    int availableBars = bar_index                     // 利用可能なバー数 (0-indexed)
+    int scanEnd    = math.min(scanEndMax, availableBars - (lookback - 1))
+
+    // 候補の (offset, distance) を貯める並列配列
+    array<int>   candOffsets = array.new<int>()
+    array<float> candDists   = array.new<float>()
+
+    // ---- 自シンボル走査 (Lite は self のみ、cross 削除) ----
+    bool canScanSelf = scanEnd >= scanStart and not na(baseAnchor) and baseAnchor != 0.0
+    if canScanSelf
+        for e = scanStart to scanEnd
+            // 距離計算 (SSD)
+            float anchor = close[e + lookback - 1]
+            if not na(anchor) and anchor != 0.0
+                float dsum = 0.0
+                bool  ok   = true
+                for i = 0 to lookback - 1
+                    float c = close[e + i]
+                    if na(c)
+                        ok := false
+                        break
+                    float n = c / anchor * 100.0
+                    float b = array.get(baseNorm, i)
+                    float d = n - b
+                    dsum += d * d
+                if ok
+                    array.push(candOffsets, e)
+                    array.push(candDists,   math.sqrt(dsum))
+
+    // ---- Top 1 抽出 (重複除外: 既選択中心 ± minGap) ----
+    // Lite は topN = 1 固定。topN 入力削除、ループ簡素化 (Top 1 のみ取得後即 break)
+    int nCand = array.size(candOffsets)
+    array<int>   picked     = array.new<int>()  // 採用 offset
+    array<float> pickedDist = array.new<float>()
+
+    if nCand > 0
+        array<int> idxSorted = array.sort_indices(candDists, order.ascending)
+        // Top 1 のみなので minGap 重複判定は事実上不要だが、構造保全のためロジック維持
+        int taken = 0
+        for k = 0 to array.size(idxSorted) - 1
+            if taken >= 1  // topN = 1 固定
+                break
+            int ci = array.get(idxSorted, k)
+            int eC = array.get(candOffsets, ci)
+            int centerC = eC + lookback / 2
+            bool conflict = false
+            if array.size(picked) > 0
+                for j = 0 to array.size(picked) - 1
+                    int eP = array.get(picked, j)
+                    int centerP = eP + lookback / 2
+                    if math.abs(centerC - centerP) <= minGap
+                        conflict := true
+                        break
+            if not conflict
+                array.push(picked,     eC)
+                array.push(pickedDist, array.get(candDists, ci))
+                taken += 1
+
+    int nPicked = array.size(picked)
+
+    // ============================================================================
+    // 描画: 過去 lookback 本 (基準ウィンドウ上に重ね) + 未来 forecastLen 本
+    // ============================================================================
+    // 距離→類似度% 変換: lookback で正規化。1 点平均 1% ズレを penalty 1 とみなす目安
+    // similarity = max(0, 100 - (d / sqrt(lookback)) * 5)
+    if nPicked > 0
+        for r = 0 to nPicked - 1
+            int eC   = array.get(picked, r)
+            float dC = array.get(pickedDist, r)
+
+            float matchLastClose = close[eC]
+            float curClose = close
+            if na(matchLastClose) or matchLastClose == 0.0 or na(curClose)
+                continue
+
+            // rebase 係数: マッチ最終値が現在 close に一致するようスケール
+            float scale = curClose / matchLastClose
+
+            color col = color1
+
+            // ---- 過去部分: polyline 1 本 (フル解像度) ----
+            // u = 0 → 最古、u = lookback-1 → 現在足
+            array<chart.point> pastPts = array.new<chart.point>()
+            bool broke = false
+            for u = 0 to lookback - 1
+                int xCur = bar_index - (lookback - 1) + u
+                int mOff = eC + (lookback - 1) - u
+                float mc = close[mOff]
+                if na(mc)
+                    broke := true
+                    break
+                float yCur = mc * scale
+                array.push(pastPts, chart.point.from_index(xCur, yCur))
+
+            // 過去 polyline 生成 + 最終点を prev に引き継ぎ
+            float prevX = na
+            float prevY = na
+            bool  hasPrev = false
+            if array.size(pastPts) >= 2
+                polyline pl = polyline.new(pastPts, curved = false, closed = false, xloc = xloc.bar_index, line_color = color.new(col, 60), line_width = 1)
+                array.push(plArr, pl)
+            if array.size(pastPts) > 0
+                chart.point lastPastPt = array.get(pastPts, array.size(pastPts) - 1)
+                prevX := lastPastPt.index
+                prevY := lastPastPt.price
+                hasPrev := true
+
+            // ---- 未来部分: 現在足の右側 ----
+            float lastY = prevY
+            int   lastX = int(prevX)
+            if not broke
+                for s = 1 to forecastLen
+                    int fOff = eC - s
+                    if fOff < 0
+                        break
+                    float fc = close[fOff]
+                    if na(fc)
+                        break
+                    int xCur = bar_index + s
+                    float yCur = fc * scale
+                    if hasPrev
+                        array.push(lineArr, line.new(int(prevX), prevY, xCur, yCur, color = col, width = 2))
+                    prevX := xCur
+                    prevY := yCur
+                    hasPrev := true
+                    lastX := xCur
+                    lastY := yCur
+
+            // ---- ラベル ----
+            if showLabel and hasPrev
+                float perPoint = dC / math.sqrt(lookback)
+                float sim = math.max(0.0, 100.0 - perPoint * 5.0)
+                string txt = "Top1 " + str.tostring(sim, "#.0") + "%"
+                label lb = label.new(lastX, lastY, text = txt, style = label.style_label_left, color = col, textcolor = color.black, size = size.small)
+                array.push(lblArr, lb)
+
+    // ============================================================================
+    // Continuation Rate トラッキング (Top 1 専用集計、Lite の核機能)
+    // ============================================================================
+    // Snapshot push: barstate.isconfirmed で realtime tick 重複防止
+    if barstate.isconfirmed and nPicked >= 1
+        int eC0 = array.get(picked, 0)
+        float matchLastClose0 = close[eC0]
+        float curClose0 = close
+        if not na(matchLastClose0) and matchLastClose0 != 0.0 and not na(curClose0)
+            float scale0 = curClose0 / matchLastClose0
+            int fOff0 = eC0 - forecastLen
+            if fOff0 >= 0
+                float fc0 = close[fOff0]
+                if not na(fc0)
+                    float forecastPx0  = fc0 * scale0
+                    float forecastMag0 = forecastPx0 / curClose0
+                    int dir0 = forecastMag0 > 1.0 ? 1 : (forecastMag0 < 1.0 ? -1 : 0)
+                    Snapshot sNew = Snapshot.new(anchorBarIndex = bar_index, baselinePrice = curClose0, forecastDir = dir0, forecastMag = forecastMag0, targetBarIndex = bar_index + forecastLen, resolved = false, actualReturn = na)
+                    array.push(snapshots, sNew)
+                    if array.size(snapshots) > statsHistorySize
+                        array.shift(snapshots)  // FIFO
+
+    // Snapshot resolve: target バー到達後に実測リターン確定
+    // index 付きループ + array.set で書き戻し必須 (priority B feedback_pine_udt_array_set)
+    if array.size(snapshots) > 0
+        for i = 0 to array.size(snapshots) - 1
+            Snapshot s = array.get(snapshots, i)
+            if not s.resolved and bar_index >= s.targetBarIndex
+                if not na(s.baselinePrice) and s.baselinePrice != 0.0
+                    s.actualReturn := close / s.baselinePrice - 1.0
+                    s.resolved := true
+                    array.set(snapshots, i, s)  // array.set 必須
+
+    // 集計 (resolve 後)
+    int   totalResolved = 0
+    int   hitCount      = 0
+    float sumAbsErr     = 0.0
+    float sumActual     = 0.0
+    if array.size(snapshots) > 0
+        for i = 0 to array.size(snapshots) - 1
+            Snapshot s = array.get(snapshots, i)
+            if s.resolved
+                totalResolved += 1
+                bool hit = (s.forecastDir == 1 and s.actualReturn > 0) or (s.forecastDir == -1 and s.actualReturn < 0)
+                if hit
+                    hitCount += 1
+                sumAbsErr += math.abs((s.forecastMag - 1.0) - s.actualReturn)
+                sumActual += s.actualReturn
+
+    float contRate = totalResolved > 0 ? hitCount * 100.0 / totalResolved : na
+    float mae      = totalResolved > 0 ? sumAbsErr * 100.0 / totalResolved : na
+    float meanRet  = totalResolved > 0 ? sumActual * 100.0 / totalResolved : na
+    int   pending  = array.size(snapshots) - totalResolved
+
+    // テーブル描画
+    // テーブル位置を動的切替 (var table の初回固定問題への二重保険として毎回 set_position)
+    if showStats
+        table.set_position(hitRateTable, tblPositionConst)
+        table.clear(hitRateTable, 0, 0, 1, 6)
+        table.cell(hitRateTable, 0, 0, "Historical Pattern Continuation Rate", text_color = color.white, bgcolor = color.new(color.blue, 60), text_size = tblTextSize)
+        table.merge_cells(hitRateTable, 0, 0, 1, 0)
+        table.cell(hitRateTable, 0, 1, "Resolved",        text_color = color.silver, text_size = tblTextSize)
+        table.cell(hitRateTable, 1, 1, str.tostring(totalResolved), text_color = color.white, text_size = tblTextSize)
+        table.cell(hitRateTable, 0, 2, "Pending",         text_color = color.silver, text_size = tblTextSize)
+        table.cell(hitRateTable, 1, 2, str.tostring(pending),       text_color = color.white, text_size = tblTextSize)
+        table.cell(hitRateTable, 0, 3, "Continuation Rate", text_color = color.silver, text_size = tblTextSize)
+        string rateText = totalResolved < minSamplesForStats ? "Insufficient samples (N<" + str.tostring(minSamplesForStats) + ")" : str.tostring(contRate, "#.0") + "%"
+        color  rateColor = totalResolved < minSamplesForStats ? color.gray : (contRate >= 50.0 ? color.lime : color.orange)
+        table.cell(hitRateTable, 1, 3, rateText, text_color = rateColor, text_size = tblTextSize)
+        table.cell(hitRateTable, 0, 4, "Mean Return",     text_color = color.silver, text_size = tblTextSize)
+        string meanText = totalResolved < minSamplesForStats ? "-" : str.tostring(meanRet, "#.00") + "%"
+        table.cell(hitRateTable, 1, 4, meanText, text_color = color.white, text_size = tblTextSize)
+        table.cell(hitRateTable, 0, 5, "MAE",             text_color = color.silver, text_size = tblTextSize)
+        string maeText = totalResolved < minSamplesForStats ? "-" : str.tostring(mae, "#.00") + "%"
+        table.cell(hitRateTable, 1, 5, maeText, text_color = color.white, text_size = tblTextSize)
+        table.cell(hitRateTable, 0, 6, "Retrospective only, no future guarantee.", text_color = color.gray, text_size = size.tiny)
+        table.merge_cells(hitRateTable, 0, 6, 1, 6)

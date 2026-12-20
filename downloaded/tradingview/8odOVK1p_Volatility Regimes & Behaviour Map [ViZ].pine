@@ -1,0 +1,520 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © ViZiV
+
+//@version=6
+
+//=====================================================================================================================
+// VOLATILITY REGIMES & BEHAVIOUR MAP - OVERVIEW
+//=====================================================================================================================
+// PURPOSE
+//   Classifies the market into one of three volatility "regimes" (Quiet / Normal / Stressed) so that a trading system
+//   can switch its parameters (stop width, lookbacks, module selection) to suit current conditions instead of running
+//   one fixed parameter set through all environments.
+//
+// PIPELINE (each bar)
+//   1. MEASURE    - Compute a raw volatility reading (ATR, Realized Volatility or Bollinger Band Width) over a short
+//                   "measurement length". This is the FAST side of the comparison.
+//   2. NORMALIZE  - Compare that reading against its own history over a longer "baseline lookback" (the SLOW side):
+//                     • Ratio to Average  -> score = measure / SMA(measure). 1.0 = exactly normal.
+//                     • Percentile Rank   -> score = rank of the measure within its recent window, 0-100. 50 = median.
+//                   Normalizing makes the three measures interchangeable: the regime logic never sees raw units.
+//   3. CLASSIFY   - Compare the score against switch-on / switch-off thresholds (hysteresis) to get a CANDIDATE state.
+//   4. CONFIRM    - The candidate must persist for N consecutive evaluated bars before the regime actually COMMITS.
+//   5. DISPLAY    - Plot score, thresholds, hysteresis bands, gradient fill, background tint, switch labels,
+//                   a dashboard, and fire alerts on committed switches.
+//
+// TWO ANTI-WHIPSAW MECHANISMS
+//   • Hysteresis   - It is easier to stay in a state than to enter it. A state is ENTERED at its switch-on level and only
+//                    LEFT once the score retreats past a switch-off level that sits closer to the baseline.
+//   • Confirmation - A new state must hold for a minimum number of bars (minimum dwell) before it is accepted.
+//   Together they stop the regime flipping back and forth when volatility hovers near a threshold.
+//
+// REPAINTING
+//   With "Evaluate on Closed Bars" enabled (the default), the state machine only advances on confirmed bars, so what you
+//   see live is what a historical replay would show. The score line itself still moves intrabar; only the regime waits.
+//=====================================================================================================================
+
+indicator("Volatility Regimes & Behaviour Map [ViZ]", shorttitle = "V-R-B-M", overlay = false, format = format.price, precision = 2, max_labels_count = 500)
+
+//---------------------------------------------------------------------------------------------------------------------}
+// Constants
+//---------------------------------------------------------------------------------------------------------------------{
+// Using named string constants for every dropdown option means the input options and the logic that tests them
+// always refer to the same literal. A typo becomes a compile error instead of a silent mismatch.
+
+// --- Volatility measure options (used by measureInput and the measure switch) ---
+MEASURE_ATR = "ATR"
+MEASURE_RV  = "Realized Volatility"
+MEASURE_BBW = "Bollinger Band Width"
+
+// --- Normalization method options (used by methodInput) ---
+METHOD_RATIO = "Ratio to Average"
+METHOD_PCT   = "Percentile Rank"
+
+// --- Dashboard position options (converted to position.* by tableLocation()) ---
+TOP_RIGHT    = "Top Right"
+TOP_LEFT     = "Top Left"
+BOTTOM_RIGHT = "Bottom Right"
+BOTTOM_LEFT  = "Bottom Left"
+
+// --- Dashboard text size options (converted to size.* by tableTextSize()) ---
+TINY_SIZE   = "Tiny"
+SMALL_SIZE  = "Small"
+NORMAL_SIZE = "Normal"
+
+// --- Regime state codes ---
+// Integers (rather than strings) make comparisons cheap, and the sign carries meaning:
+// +1 = volatility above norm, 0 = at norm, -1 = below norm.
+STRESSED_REGIME = 1     // expansion state - volatility above its norm
+NORMAL_REGIME   = 0     // baseline state
+QUIET_REGIME    = -1    // compression state - volatility below its norm
+
+// --- Default regime colors (user-overridable in the Style group) ---
+STRESS_COLOR = #f23645  // expansion - volatility above its norm (red)
+NORMAL_COLOR = #787b86  // baseline state - structure grey
+QUIET_COLOR  = #089981  // compression - volatility below its norm (teal/green)
+
+// --- Dashboard palette (dark theme) ---
+DASH_BG     = #161616   // table background
+DASH_FRAME  = #2E2E2E   // outer frame line
+DASH_HEADER = #808080   // left-column label text (muted)
+DASH_TEXT   = #DBDBDB   // right-column value text (bright)
+
+BB_MULT = 2.0           // standard Bollinger deviation multiplier for the band-width measure
+
+// --- Gradient fill transparency (0 = opaque, 100 = invisible) ---
+// The fill between the score and the baseline fades from 50% at the score line to fully transparent at the baseline,
+// so the further the score is from normal, the more visible color there is.
+FILL_VALUE_TRANSP = 50  // gradient transparency at the score
+FILL_BASE_TRANSP  = 100 // gradient transparency at the baseline
+
+//---------------------------------------------------------------------------------------------------------------------}
+// Settings
+//---------------------------------------------------------------------------------------------------------------------{
+// ===== GROUP: Volatility Measure =====
+// Which raw volatility series feeds the regime engine.
+//   ATR  - Wilder-smoothed True Range, in price units. Captures gaps and intrabar range, not just close-to-close moves.
+//   RV   - Population standard deviation of 1-bar log returns, NOT annualized. Close-to-close only; ignores wicks.
+//   BBW  - (Upper - Lower) / Basis of a 20-style Bollinger Band (length = Measurement Length, 2 deviations).
+//          A dimensionless "width as % of price" reading, the classic squeeze/expansion gauge.
+measureInput = input.string(MEASURE_ATR, "Volatility Measure", options = [MEASURE_ATR, MEASURE_RV, MEASURE_BBW]
+  , group   = "Volatility Measure"
+  , tooltip = "Volatility series the switch reads. ATR is Wilder's average true range in price units; Realized Volatility is the standard deviation of one-bar log returns (un-annualized); Bollinger Band Width is (upper - lower) / basis of a 2-deviation Bollinger Band. Normalization makes their scales interchangeable, so the regime logic is identical for all three.")
+
+// Lookback for the raw measure. Short = responsive "current" volatility. This is the numerator / the value being ranked.
+lengthInput = input.int(14, "Measurement Length", minval = 2
+  , group   = "Volatility Measure"
+  , tooltip = "Lookback of the volatility measure itself - the fast side of the comparison. The baseline lookback below supplies the slow side.")
+
+// ===== GROUP: Regime Detection =====
+// How the raw measure is turned into a comparable score.
+//   Ratio      - Unbounded around 1.0. Sensitive to magnitude: a 3x spike reads as 3.0.
+//   Percentile - Bounded 0-100. Insensitive to magnitude: any new extreme simply reads ~100. More robust to outliers
+//                and skewed distributions (volatility is right-skewed), but cannot show HOW extreme a reading is.
+methodInput = input.string(METHOD_RATIO, "Normalization", options = [METHOD_RATIO, METHOD_PCT]
+  , group   = "Regime Detection"
+  , tooltip = "How the raw measure becomes the regime score. Ratio to Average divides the measure by its own long-run average, so 1 means volatility sits exactly at its norm. Percentile Rank places the current reading inside the last N readings on a 0-100 scale, so 50 means the rolling median.")
+
+// The "normal" reference window. Used as the SMA length (ratio mode) or the ranking window (percentile mode).
+// Longer = slower-moving definition of normal = fewer, longer regimes.
+baselineLengthInput = input.int(100, "Baseline Lookback", minval = 10
+  , group   = "Regime Detection"
+  , tooltip = "Long-run window on the measure: the average that a ratio of 1 refers to, or the distribution the percentile is ranked against. Longer windows define the regime against a slower norm and switch less often.")
+
+// --- Ratio-mode thresholds (only used when Normalization = Ratio to Average) ---
+// minval 1.0 on Stressed and maxval 1.0 on Quiet guarantee the two zones can never overlap across the baseline.
+stressOnRatioInput = input.float(1.25, "Ratio · Stressed ≥", minval = 1.0, step = 0.05, inline = "ratio"
+  , group   = "Regime Detection"
+  , tooltip = "Switch-on level for the Stressed regime in ratio mode: 1.25 arms it when volatility runs 25% above its long-run average.")
+
+quietOnRatioInput = input.float(0.80, "Quiet ≤", minval = 0.0, maxval = 1.0, step = 0.05, inline = "ratio"
+  , group   = "Regime Detection"
+  , tooltip = "Switch-on level for the Quiet regime in ratio mode: 0.80 arms it when volatility runs 20% below its long-run average.")
+
+// Width of the "sticky" buffer in ratio units. Defaults: Stressed on 1.25 / off 1.15; Quiet on 0.80 / off 0.90.
+ratioHysteresisInput = input.float(0.10, "Ratio Hysteresis", minval = 0.0, step = 0.01
+  , group   = "Regime Detection"
+  , tooltip = "Gap between the switch-on and switch-off levels in ratio units - the buffer a standing state keeps until the score retreats through it (off levels are capped at the baseline of 1). Volatility loiters around any single line, so a switch without this buffer flips constantly.")
+
+// --- Percentile-mode thresholds (only used when Normalization = Percentile Rank) ---
+// Bounded at 50 on opposite sides for the same no-overlap guarantee as ratio mode.
+stressOnPctInput = input.float(80, "Percentile · Stressed ≥", minval = 50, maxval = 100, step = 1, inline = "pct"
+  , group   = "Regime Detection"
+  , tooltip = "Switch-on level for the Stressed regime in percentile mode: 80 arms it when the reading enters the top fifth of its rolling distribution.")
+
+quietOnPctInput = input.float(20, "Quiet ≤", minval = 0, maxval = 50, step = 1, inline = "pct"
+  , group   = "Regime Detection"
+  , tooltip = "Switch-on level for the Quiet regime in percentile mode: 20 arms it when the reading falls into the bottom fifth of its rolling distribution.")
+
+// Defaults: Stressed on 80 / off 70; Quiet on 20 / off 30.
+pctHysteresisInput = input.float(10, "Percentile Hysteresis", minval = 0, maxval = 50, step = 1
+  , group   = "Regime Detection"
+  , tooltip = "Gap between the switch-on and switch-off levels in percentile points (off levels are capped at the 50 baseline). Stressed arming at 80 with a buffer of 10 only disarms below 70.")
+
+// Minimum dwell / persistence filter. Adds a lag of (N - 1) bars to every switch in exchange for fewer false switches.
+confirmBarsInput = input.int(2, "Confirmation Bars", minval = 1, maxval = 50
+  , group   = "Regime Detection"
+  , tooltip = "Consecutive evaluated bars a new candidate regime must hold before the switch commits - the minimum-dwell requirement that, together with hysteresis, stops borderline readings from flapping the state. 1 commits on the first qualifying bar.")
+
+// Non-repainting guard. When true, the state machine ignores the unfinished realtime bar.
+closedBarsInput = input.bool(true, "Evaluate on Closed Bars"
+  , group   = "Regime Detection"
+  , tooltip = "Update the state machine on confirmed bars only, so live states match a replay of closed bars and never flip intrabar. Disable to react inside the forming bar at the cost of repaint risk.")
+
+// ===== GROUP: Dashboard =====
+showDashboardInput = input.bool(true, "Show Dashboard"
+  , group   = "Dashboard"
+  , tooltip = "Panel with the volatility measure, the standing regime, the current score, time in regime, the last committed switch, and the parameter playbook the current state calls for.")
+
+dashboardPositionInput = input.string(TOP_RIGHT, "Position", options = [TOP_RIGHT, TOP_LEFT, BOTTOM_RIGHT, BOTTOM_LEFT], inline = "dash"
+  , group   = "Dashboard"
+  , tooltip = "Corner of the pane the dashboard is anchored to.")
+
+dashboardSizeInput = input.string(SMALL_SIZE, "Size", options = [TINY_SIZE, SMALL_SIZE, NORMAL_SIZE], inline = "dash"
+  , group   = "Dashboard"
+  , tooltip = "Dashboard text size.")
+
+// ===== GROUP: Style =====
+showMarkersInput = input.bool(true, "Switch Markers"
+  , group   = "Style"
+  , tooltip = "Label on the bar each switch commits, named after the incoming regime. Its tooltip records the transition, the time spent in the outgoing regime, and the playbook line for the new state.")
+
+showZonesInput = input.bool(true, "Thresholds & Hysteresis Zones"
+  , group   = "Style"
+  , tooltip = "Plot the switch-on and switch-off levels and shade the hysteresis buffer between them - the corridor the score can occupy without changing the state.")
+
+// Also a useful diagnostic: long colored blocks = well-tuned thresholds; confetti-like flicker = too tight / too noisy.
+backgroundInput = input.bool(true, "Background by State"
+  , group   = "Style"
+  , tooltip = "Tint the pane background while a Quiet or Stressed state is in force. Persistent blocks of color mean the thresholds describe real regimes; single-bar flickers mean they are too tight or the input too noisy.")
+
+stressColorInput = input.color(STRESS_COLOR, "Stressed", inline = "regime"
+  , group   = "Style"
+  , tooltip = "Color of the score, gradient, zone and background while the Stressed regime is in force.")
+
+normalColorInput = input.color(NORMAL_COLOR, "Normal", inline = "regime"
+  , group   = "Style"
+  , tooltip = "Color of the score and gradient while the Normal regime is in force.")
+
+quietColorInput = input.color(QUIET_COLOR, "Quiet", inline = "regime"
+  , group   = "Style"
+  , tooltip = "Color of the score, gradient, zone and background while the Quiet regime is in force.")
+
+//---------------------------------------------------------------------------------------------------------------------}
+// Functions
+//---------------------------------------------------------------------------------------------------------------------{
+// Small pure helper functions: they translate user-facing strings / state codes into Pine built-ins or display text.
+// None of them hold state or affect the regime calculation.
+
+// tableLocation(positionText) -> position.*
+// Maps the human-readable dashboard position option to the built-in table anchor constant.
+// The final unconditional branch (=>) is the default and catches "Bottom Left".
+tableLocation(string positionText) =>
+    switch
+        positionText == TOP_RIGHT    => position.top_right
+        positionText == TOP_LEFT     => position.top_left
+        positionText == BOTTOM_RIGHT => position.bottom_right
+        => position.bottom_left
+
+// tableTextSize(sizeText) -> size.*
+// Maps the dashboard size option to the built-in text size constant. Default branch = "Normal".
+tableTextSize(string sizeText) =>
+    switch
+        sizeText == TINY_SIZE  => size.tiny
+        sizeText == SMALL_SIZE => size.small
+        => size.normal
+
+// regimeName(state) -> "Stressed" | "Quiet" | "Normal"
+// Converts the integer state code into display text for labels, the dashboard and the "Last Change" string.
+// Any value other than +1 / -1 falls through to "Normal".
+regimeName(int state) =>
+    state == STRESSED_REGIME ? "Stressed" : state == QUIET_REGIME ? "Quiet" : "Normal"
+
+// regimePlaybook(state) -> action guidance string
+// The practical "so what": suggested parameter adjustments for a strategy operating in each regime.
+//   Stressed - Larger moves: widen stops so normal noise does not stop you out, favour trend-following logic,
+//              or reduce/stop trading.
+//   Quiet    - Compressed ranges: tighter stops are viable and mean-reversion logic tends to fit better.
+//   Normal   - Run the default parameter set.
+// Shown in the dashboard and in the switch-marker tooltips.
+regimePlaybook(int state) =>
+    state == STRESSED_REGIME ? "Widen stops / trend module / or stand aside"
+      : state == QUIET_REGIME ? "Tighten stops / reversion module"
+      : "Baseline parameter set"
+
+//---------------------------------------------------------------------------------------------------------------------}
+// Volatility Measure & Regime Score
+//---------------------------------------------------------------------------------------------------------------------{
+// All three measures are calculated on EVERY bar regardless of which one is selected. Pine's ta.* functions keep
+// internal history, so calling them conditionally would give them gaps and wrong results. Calculating all three
+// and choosing afterwards keeps each series continuous and correct.
+
+// --- Measure 1: ATR ---
+// Wilder's Average True Range. True Range = max(high-low, |high-close[1]|, |low-close[1]|), smoothed with RMA.
+// Output is in price units, so it is only comparable to itself, which the normalization step takes care of.
+atrValue = ta.atr(lengthInput)
+
+// --- Measure 2: Realized Volatility ---
+// One-bar log return ln(close / previous close). The > 0 guard stops log() being given zero/negative prices
+// (possible on some synthetic or spread symbols); those bars become na instead of throwing an error.
+logReturn = close > 0 and close[1] > 0 ? math.log(close / close[1]) : na
+// Standard deviation of those returns over the measurement length. ta.stdev uses the population (biased) estimator.
+// Not annualized. Annualizing would multiply by a constant, which cancels out in both normalization methods anyway.
+rvValue   = ta.stdev(logReturn, lengthInput)
+
+// --- Measure 3: Bollinger Band Width ---
+// Basis = SMA(close). Deviation = 2 × stdev(close).
+// Upper - Lower = (basis + dev) - (basis - dev) = 2 × dev, so width = 2 × dev / basis.
+// Dividing by the basis makes the width a fraction of price (e.g. 0.06 = bands 6% of price wide).
+// Guards against a missing or zero basis to avoid division errors.
+bbBasis  = ta.sma(close, lengthInput)
+bbDev    = BB_MULT * ta.stdev(close, lengthInput)
+bbwValue = na(bbBasis) or bbBasis == 0 ? na : 2 * bbDev / bbBasis
+
+// --- Pick the active measure ---
+// Plain value switch on the dropdown string. The default branch (=>) returns BBW.
+measureSelected = switch measureInput
+    MEASURE_ATR => atrValue
+    MEASURE_RV  => rvValue
+    => bbwValue
+
+// --- Slow side of the comparison (the "norm") ---
+// Both are calculated every bar for the same reason as the measures above. Only one is used.
+//   measureAverage    - Simple moving average of the selected measure over the baseline window (ratio denominator).
+//   measurePercentile - ta.percentrank: percentage of the previous N values that are <= the current value (0-100).
+// Both return na during the warm-up period (roughly lengthInput + baselineLengthInput bars), so no regime is
+// evaluated until enough history exists.
+measureAverage    = ta.sma(measureSelected, baselineLengthInput)
+measurePercentile = ta.percentrank(measureSelected, baselineLengthInput)
+
+isRatioMethod = methodInput == METHOD_RATIO
+
+// --- Regime score: the single number the state machine reads ---
+// Ratio mode      -> measure / average (guarded against na / zero average). 1.0 = at norm, 1.5 = 50% above norm.
+// Percentile mode -> percentile rank directly. 50 = median of the recent window.
+regimeScore   = isRatioMethod ? (na(measureAverage) or measureAverage == 0 ? na : measureSelected / measureAverage) : measurePercentile
+// The "neutral" level of the score in each mode. Used as the gradient anchor and as the cap for the off levels.
+baselineLevel = isRatioMethod ? 1.0 : 50.0
+
+// --- Threshold set for the active mode ---
+// Switch-ON levels:  where a regime is ENTERED (further from baseline).
+// Switch-OFF levels: where a standing regime is LEFT (closer to baseline by the hysteresis gap).
+// The math.max / math.min clamps stop an off level crossing the baseline when the hysteresis is set larger than the
+// distance between the on level and the baseline. For example, Stressed-on 1.05 with hysteresis 0.10 would give an
+// off level of 0.95, below normal. The clamp holds it at 1.0 so the off level never crosses into Quiet territory.
+stressOnLevel  = isRatioMethod ? stressOnRatioInput : stressOnPctInput
+quietOnLevel   = isRatioMethod ? quietOnRatioInput : quietOnPctInput
+hysteresisGap  = isRatioMethod ? ratioHysteresisInput : pctHysteresisInput
+stressOffLevel = math.max(stressOnLevel - hysteresisGap, baselineLevel)   // e.g. 1.25 - 0.10 = 1.15
+quietOffLevel  = math.min(quietOnLevel + hysteresisGap, baselineLevel)    // e.g. 0.80 + 0.10 = 0.90
+
+//---------------------------------------------------------------------------------------------------------------------}
+// Switch State Machine
+//---------------------------------------------------------------------------------------------------------------------{
+// PERSISTENT STATE (var = initialized once on the first bar, then carried forward bar to bar)
+//   regime         - The committed, "official" regime. Everything visual and every alert keys off this.
+//   previousRegime - The regime in force before the most recent switch (used for label direction and text).
+//   pendingState   - The challenger state currently trying to take over.
+//   pendingCount   - How many consecutive evaluated bars the challenger has held so far.
+//   barsInRegime   - Evaluated bars since the current regime was committed ("Time in Regime").
+//   lastSwitchText - Human-readable description of the last switch, e.g. "Quiet → Stressed".
+// The machine starts in NORMAL by assumption. The first committed switch after warm-up may therefore reflect the
+// starting assumption rather than a real transition.
+var int    regime         = NORMAL_REGIME
+var int    previousRegime = NORMAL_REGIME
+var int    pendingState   = NORMAL_REGIME
+var int    pendingCount   = 0
+var int    barsInRegime   = 0
+var string lastSwitchText = "None yet"
+
+// PER-BAR EVENT FLAGS (no var = reset to these defaults on every bar)
+// Each flag is true only on the single bar a switch commits. These drive the markers and alerts.
+bool switchToStressed = false
+bool switchToQuiet    = false
+bool switchToNormal   = false
+int  previousDwell    = 0       // length of the regime that just ended (only meaningful on a switch bar)
+
+// GATE: should the state machine run on this bar?
+//   • If closed-bar mode is ON, only run on confirmed bars. Every historical bar is confirmed; the live bar is only
+//     confirmed on its final tick. This is what makes the regime non-repainting.
+//   • Never run while the score is still na (warm-up period).
+evalThisBar = (not closedBarsInput or barstate.isconfirmed) and not na(regimeScore)
+
+if evalThisBar
+    // ---- STEP 1: HYSTERESIS - work out which state the score currently argues for (the candidate) ----
+    // The thresholds used depend on the CURRENT regime. This dependence is what creates the "stickiness":
+    //
+    //   Currently STRESSED: stay Stressed while score >= stressOFF (the lower, easier bar to stay above).
+    //                       Otherwise go to Quiet if the score has collapsed to <= quietON, else back to Normal.
+    //   Currently QUIET:    stay Quiet while score <= quietOFF (the higher, easier bar to stay below).
+    //                       Otherwise go to Stressed if score >= stressON, else back to Normal.
+    //   Currently NORMAL:   must reach the full switch-ON levels to enter either extreme. Stressed is tested first.
+    //
+    // Example (ratio defaults): entering Stressed needs 1.25, but once in Stressed the score can sag to 1.15 without
+    // leaving. A reading of 1.20 means "stay Stressed" if already Stressed, and "stay Normal" if currently Normal.
+    int candidateState = switch regime
+        STRESSED_REGIME => regimeScore >= stressOffLevel ? STRESSED_REGIME : regimeScore <= quietOnLevel ? QUIET_REGIME : NORMAL_REGIME
+        QUIET_REGIME    => regimeScore <= quietOffLevel ? QUIET_REGIME : regimeScore >= stressOnLevel ? STRESSED_REGIME : NORMAL_REGIME
+        => regimeScore >= stressOnLevel ? STRESSED_REGIME : regimeScore <= quietOnLevel ? QUIET_REGIME : NORMAL_REGIME
+
+    // ---- STEP 2: PERSISTENCE / CONFIRMATION - the candidate must hold for N consecutive bars ----
+    bool committed = false
+    if candidateState == regime
+        // The score agrees with the standing regime, so any challenger has failed. Reset the counter.
+        pendingState := regime
+        pendingCount := 0
+    else
+        if candidateState == pendingState
+            // Same challenger as last bar: extend its run.
+            pendingCount += 1
+        else
+            // A different challenger appeared (or the first bar of a new one): restart the run at 1.
+            // Example: Normal -> Stressed candidate for 1 bar -> Quiet candidate restarts the count.
+            pendingState := candidateState
+            pendingCount := 1
+        // Commit once the challenger has held for the required number of consecutive bars.
+        committed := pendingCount >= confirmBarsInput
+
+    // ---- STEP 3: COMMIT or AGE ----
+    if committed
+        previousDwell    := barsInRegime                       // record how long the outgoing regime lasted
+        previousRegime   := regime                             // remember where we came from
+        regime           := candidateState                     // official switch
+        lastSwitchText   := regimeName(previousRegime) + " → " + regimeName(regime)
+        switchToStressed := regime == STRESSED_REGIME          // raise exactly one event flag for this bar
+        switchToQuiet    := regime == QUIET_REGIME
+        switchToNormal   := regime == NORMAL_REGIME
+        barsInRegime     := 1                                  // the commit bar is bar 1 of the new regime
+        pendingState     := regime                             // clear the challenger
+        pendingCount     := 0
+    else
+        // No switch: the standing regime gets one bar older. This also runs while a challenger is still pending,
+        // so pending confirmation bars are counted toward the OUTGOING regime's dwell.
+        barsInRegime += 1
+
+// Convenience flag: true on any committed switch bar (used for markers and the generic alert).
+anySwitch = switchToStressed or switchToQuiet or switchToNormal
+
+//---------------------------------------------------------------------------------------------------------------------}
+// Visual Elements
+//---------------------------------------------------------------------------------------------------------------------{
+// Active color for the standing regime. Drives the score line, gradient, background and labels.
+regimeColor = regime == STRESSED_REGIME ? stressColorInput : regime == QUIET_REGIME ? quietColorInput : normalColorInput
+
+// Threshold line colors. On-levels are more opaque (40) than off-levels (70) so the "entry" line stands out.
+// When zones are switched off the color becomes na, which hides the line.
+stressOnColor  = showZonesInput ? color.new(stressColorInput, 40) : na
+stressOffColor = showZonesInput ? color.new(stressColorInput, 70) : na
+quietOnColor   = showZonesInput ? color.new(quietColorInput, 40) : na
+quietOffColor  = showZonesInput ? color.new(quietColorInput, 70) : na
+
+// Threshold plots. The plot IDs are stored so the hysteresis bands can be filled between them.
+// These are horizontal lines that only change if the user changes the inputs.
+stressOnPlotId  = plot(stressOnLevel, "Stressed Switch-On", stressOnColor, 1)
+stressOffPlotId = plot(stressOffLevel, "Stressed Switch-Off", stressOffColor, 1)
+quietOnPlotId   = plot(quietOnLevel, "Quiet Switch-On", quietOnColor, 1)
+quietOffPlotId  = plot(quietOffLevel, "Quiet Switch-Off", quietOffColor, 1)
+
+// Hysteresis buffer shading: the band between each on and off line. A score inside a band keeps whatever state is
+// currently standing. Very light (90 transparency) so it reads as background context.
+fill(stressOnPlotId, stressOffPlotId, showZonesInput ? color.new(stressColorInput, 90) : na, title = "Stressed Hysteresis Buffer")
+fill(quietOnPlotId, quietOffPlotId, showZonesInput ? color.new(quietColorInput, 90) : na, title = "Quiet Hysteresis Buffer")
+
+// Baseline (1.0 or 50) and the main score line. The score is drawn thicker (2) and colored by the committed regime,
+// NOT by where the score currently sits. A red line below the stress-on level therefore means
+// "still Stressed, held there by hysteresis or waiting for confirmation."
+basePlotId  = plot(baselineLevel, "Baseline", color.new(NORMAL_COLOR, 40), 1)
+scorePlotId = plot(regimeScore, "Regime Score", regimeColor, 2)
+
+// --- Vertical gradient between the score and the baseline ---
+// fill() with top_value / bottom_value draws a vertical gradient. The end nearest the score is 50% transparent and
+// the baseline end is fully transparent, so the color fades toward "normal".
+// When the score is above the baseline, the score is the top; when below, the score is the bottom. The colors are
+// swapped so the strong end always sits on the score.
+scoreAbove      = regimeScore >= baselineLevel
+fillTopColor    = scoreAbove ? color.new(regimeColor, FILL_VALUE_TRANSP) : color.new(regimeColor, FILL_BASE_TRANSP)
+fillBottomColor = scoreAbove ? color.new(regimeColor, FILL_BASE_TRANSP) : color.new(regimeColor, FILL_VALUE_TRANSP)
+
+fill(scorePlotId, basePlotId
+  , math.max(regimeScore, baselineLevel)   // top of the gradient (whichever is higher)
+  , math.min(regimeScore, baselineLevel)   // bottom of the gradient (whichever is lower)
+  , fillTopColor
+  , fillBottomColor
+  , title = "Score Gradient")
+
+// Pane background tint while in Quiet or Stressed. Normal gets no tint, so only "abnormal" periods stand out.
+// 92 transparency keeps it subtle behind the lines.
+bgcolor(backgroundInput and regime != NORMAL_REGIME ? color.new(regimeColor, 92) : na, title = "Regime State Background")
+
+// --- Switch markers: one label per committed switch, placed at the score value on the commit bar ---
+// Direction logic: a "rising" switch is a move toward higher volatility (into Stressed, or Quiet -> Normal).
+//   Rising  -> label_up   (label sits below the point, arrow pointing up)
+//   Falling -> label_down (label sits above the point, arrow pointing down)
+// The hover tooltip shows the transition, how long the previous regime lasted, and the new playbook.
+if showMarkersInput and anySwitch
+    risingSwitch = switchToStressed or (switchToNormal and previousRegime == QUIET_REGIME)
+    label.new(bar_index, regimeScore, regimeName(regime)
+      , style     = risingSwitch ? label.style_label_up : label.style_label_down
+      , color     = regimeColor
+      , textcolor = color.white
+      , size      = size.small
+      , tooltip   = lastSwitchText + " after " + str.tostring(previousDwell) + " bars\nPlaybook: " + regimePlaybook(regime))
+
+//---------------------------------------------------------------------------------------------------------------------}
+// Dashboard
+//---------------------------------------------------------------------------------------------------------------------{
+// The table is declared with var so it is created once and reused, not rebuilt on every bar.
+var table dashboardTable = na
+
+// Only update on the last bar. Tables are drawn once on screen, so updating them on historical bars is wasted work.
+if barstate.islast and showDashboardInput
+    // Lazy creation: build the 2-column × 6-row table the first time it is needed.
+    if na(dashboardTable)
+        dashboardTable := table.new(tableLocation(dashboardPositionInput), 2, 6, bgcolor = DASH_BG, border_width = 0, frame_color = DASH_FRAME, frame_width = 1)
+
+    string textSize   = tableTextSize(dashboardSizeInput)
+    color  labelColor = DASH_HEADER
+    color  valueColor = DASH_TEXT
+
+    // Score formatting per mode: "1.34× avg" (ratio, 2 decimals) or "83.0 pctile" (percentile, 1 decimal).
+    string scoreText = na(regimeScore) ? "n/a" : isRatioMethod ? str.tostring(regimeScore, "#.##") + "× avg" : str.tostring(regimeScore, "#.#") + " pctile"
+    string dwellText = str.tostring(barsInRegime) + " bars"
+
+    // Layout: column 0 = muted left-aligned labels, column 1 = bright right-aligned values.
+    // The Regime and Playbook values are colored by the current regime for an at-a-glance read.
+    // Row 0 - which volatility measure is driving the engine
+    table.cell(dashboardTable, 0, 0, "Measure", text_color = labelColor, text_size = textSize, text_halign = text.align_left)
+    table.cell(dashboardTable, 1, 0, measureInput, text_color = valueColor, text_size = textSize, text_halign = text.align_right)
+    // Row 1 - the committed regime
+    table.cell(dashboardTable, 0, 1, "Regime", text_color = labelColor, text_size = textSize, text_halign = text.align_left)
+    table.cell(dashboardTable, 1, 1, regimeName(regime), text_color = regimeColor, text_size = textSize, text_halign = text.align_right)
+    // Row 2 - the live score (may differ from the regime if hysteresis/confirmation is holding the state)
+    table.cell(dashboardTable, 0, 2, "Score", text_color = labelColor, text_size = textSize, text_halign = text.align_left)
+    table.cell(dashboardTable, 1, 2, scoreText, text_color = valueColor, text_size = textSize, text_halign = text.align_right)
+    // Row 3 - age of the current regime in evaluated bars
+    table.cell(dashboardTable, 0, 3, "Time in Regime", text_color = labelColor, text_size = textSize, text_halign = text.align_left)
+    table.cell(dashboardTable, 1, 3, dwellText, text_color = valueColor, text_size = textSize, text_halign = text.align_right)
+    // Row 4 - the most recent transition, e.g. "Normal → Stressed"
+    table.cell(dashboardTable, 0, 4, "Last Change", text_color = labelColor, text_size = textSize, text_halign = text.align_left)
+    table.cell(dashboardTable, 1, 4, lastSwitchText, text_color = valueColor, text_size = textSize, text_halign = text.align_right)
+    // Row 5 - suggested parameter behaviour for the current regime
+    table.cell(dashboardTable, 0, 5, "Playbook", text_color = labelColor, text_size = textSize, text_halign = text.align_left)
+    table.cell(dashboardTable, 1, 5, regimePlaybook(regime), text_color = regimeColor, text_size = textSize, text_halign = text.align_right)
+
+//---------------------------------------------------------------------------------------------------------------------}
+// Alerts
+//---------------------------------------------------------------------------------------------------------------------{
+// Each condition is true only on the bar a switch COMMITS, so each fires once per transition rather than every bar
+// the regime is in force. With closed-bar evaluation on, alerts fire at bar close. Setting the alert frequency to
+// "Once Per Bar Close" in the alert dialog is the matching choice.
+// {{ticker}} and {{interval}} are TradingView placeholders replaced with the symbol and timeframe when the alert fires.
+//
+// The guidance in each message matches regimePlaybook() word for word, so the alerts, dashboard and switch-marker
+// tooltips all give the same advice. alertcondition() only accepts a constant message, so the function can't be
+// called here and the text has to be written out by hand. If you edit regimePlaybook(), update these messages too.
+alertcondition(switchToStressed, "Stressed Regime Change", "Volatility Regime Change: {{ticker}} switched into the Stressed regime - widen stops / trend module / or stand aside ({{interval}})")
+alertcondition(switchToQuiet, "Quiet Regime Change", "Volatility Regime Change: {{ticker}} switched into the Quiet regime - tighten stops / reversion module ({{interval}})")
+alertcondition(switchToNormal, "Normal Regime Change", "Volatility Regime Change: {{ticker}} returned to the Normal regime - baseline parameter set ({{interval}})")
+alertcondition(anySwitch, "Any Regime Change", "Volatility Regime Change: volatility regime switch on {{ticker}} ({{interval}})")
+
+//---------------------------------------------------------------------------------------------------------------------}

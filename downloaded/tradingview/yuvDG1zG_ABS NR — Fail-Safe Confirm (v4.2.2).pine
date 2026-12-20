@@ -1,0 +1,240 @@
+//@version=6
+indicator("ABS NR — Fail-Safe Confirm (v4.2.2)", shorttitle="ABS NR FS v4.2.2", overlay=true, max_bars_back=5000, max_labels_count=500)
+// PURPOSE: Non-repainting “arm ➜ confirm” entry framework with Keltner + TSI gates, optional market alignment.
+// DESIGN: 
+//   1) Build trend regime (EMAs + HTF slope) 
+//   2) Generate base candidates (reclaim or fade) 
+//   3) Arm them, then require a confirmation within N bars (fail-safe) 
+//   4) Optional: market filter, time/volatility/gap guards
+// NON-REPAINT NOTES: HTF requests are lookahead_off; strictNR uses the prior completed HTF bar for slope. 
+//                    Confirm signals only fire on confirmed bars when strictNR=true.
+
+// ——— Inputs (behavior / modes)
+mode            = input.string("Turbo", "Mode", options=["Turbo","Aggressive","Balanced","Conservative"])
+strictNR        = input.bool(true, "Strict NR (bar close + prior HTF 60m)")
+
+// ——— Inputs (Keltner channel)
+kcLen           = input.int(20, "KC EMA Length")
+atrLen          = input.int(10, "ATR Length")
+kcMult          = input.float(1.5, "KC ATR Mult", step=0.1)
+
+// ——— Inputs (trend & HTF)
+emaFastLen      = input.int(20, "Trend EMA Fast")
+emaSlowLen      = input.int(50, "Trend EMA Slow")
+emaLongLen      = input.int(200, "Trend EMA Long")
+htfLen          = input.int(34, "HTF EMA Len (60m)")
+
+// ——— Inputs (VWAP Z-score behavior)
+zLen            = input.int(50, "VWAP Z-Length", minval=5)               // sample for Z over session-anchored vwap
+zFadeBase       = input.float(1.3, "Range Fade |Z| (base)", step=0.1)    // min |Z| to fade in ranges
+maxZTrendBase   = input.float(1.2, "Max |Z| Trend Re-entry (base)", step=0.1) // allow re-entry only if |Z| not overstretched
+
+// ——— Inputs (TSI gating)
+tsiLong         = input.int(25, "TSI Long")
+tsiShort        = input.int(13, "TSI Short")
+tsiSig          = input.int(7, "TSI Signal")
+tsiGate         = input.string("CrossOrSlope", "TSI gate", options=["CrossOnly","CrossOrSlope","Off"])
+
+// ——— Inputs (guards)
+useTimeBase     = input.bool(true, "US focus 09:35–10:30 & 14:00–15:45 (base)")
+skipFirst       = input.int(3, "Skip N bars after 09:30 ET", minval=0, maxval=30)
+useVolMinBase   = input.bool(true, "Min volatility (ATR%) (base)")
+atrPctMinBase   = input.float(0.6, "ATR%% min (ATR(10)/Close*100)", step=0.1)
+gapGuardBase    = input.bool(true, "Disable if gap > x*ATR (base)")
+gapMul          = input.float(1.2, "Gap x ATR", step=0.1)
+
+// ——— Inputs (visuals)
+plotKC          = input.bool(true, "Plot Keltner")
+showLongs       = input.bool(true, "Show Longs")
+showShorts      = input.bool(true, "Show Shorts")
+
+// ——— Inputs (fail-safe confirmation)
+confirmMode     = input.string("BreakHigh+Hold", "Confirm mode", options=["BreakHighOnly","BreakHigh+Hold","TwoBarImpulse"])
+confirmBars     = input.int(2, "Confirm within N bars", minval=1, maxval=5)
+impulseBodyATR  = input.float(0.35, "Impulse body ≥ X·ATR", step=0.05) // Larger body = more decisive confirm
+needMarket      = input.bool(false, "Require market alignment (SPY EMA20)")
+marketTicker    = input.string("SPY", "Market ticker for alignment")
+debug           = input.bool(false, "Show debug letters")
+
+// ——— Mode mapping (lightly adjusts aggression / guards)
+isTurbo         = mode == "Turbo"
+isAgg           = mode == "Aggressive"
+isCon           = mode == "Conservative"
+
+zFade           = zFadeBase     + (isCon ? 0.2 : isTurbo ? -0.5 : isAgg ? -0.3 : 0.0)
+maxZTrend       = maxZTrendBase + (isCon ? -0.2 : isTurbo ?  0.6 : isAgg ?  0.3 : 0.0)
+requireBreakPrev= not (isTurbo or isAgg)     // Turbo/Aggressive do not require breaking prior bar
+requireVwapSide = not (isTurbo or isAgg)     // Turbo/Aggressive relax VWAP-side check
+useTime         = useTimeBase and not isTurbo
+useVolMin       = useVolMinBase and not isTurbo
+gapGuard        = gapGuardBase and not isTurbo
+
+// ——— Core calcs (Keltner)
+basis = ta.ema(close, kcLen)
+atr   = ta.atr(atrLen)
+upper = basis + kcMult * atr
+lower = basis - kcMult * atr
+plot(plotKC ? basis : na, "KC Basis", color=color.new(color.gray,70))
+plot(plotKC ? upper : na, "KC Upper", color=color.new(color.gray,85))
+plot(plotKC ? lower : na, "KC Lower", color=color.new(color.gray,85))
+
+// ——— Trend EMAs
+emaFast = ta.ema(close, emaFastLen)
+emaSlow = ta.ema(close, emaSlowLen)
+emaLong = ta.ema(close, emaLongLen)
+
+// ——— Session-anchored VWAP & Z-score (resets on new trading date)
+var float pv   = 0.0
+var float vv   = 0.0
+var float vwap = na
+newD = ta.change(time("D")) != 0
+pv   := newD ? 0.0 : pv + hlc3 * volume
+vv   := newD ? 0.0 : vv + volume
+vwap := vv > 0 ? pv / vv : na
+dist   = close - vwap
+mDist  = ta.sma(dist, zLen)
+sdDist = ta.stdev(dist, zLen)
+zscore = (dist - mDist) / (sdDist == 0 ? 1e-10 : sdDist)
+
+// ——— HTF slope from 60m (strictNR → use the prior completed HTF bar)
+htfUp_raw = request.security(syminfo.tickerid, "60", ta.ema(close, htfLen) > ta.ema(close, htfLen)[1], barmerge.gaps_off, barmerge.lookahead_off)
+htfDn_raw = request.security(syminfo.tickerid, "60", ta.ema(close, htfLen) < ta.ema(close, htfLen)[1], barmerge.gaps_off, barmerge.lookahead_off)
+htfUp     = strictNR ? htfUp_raw[1] : htfUp_raw
+htfDown   = strictNR ? htfDn_raw[1] : htfDn_raw
+
+// ——— Regime detection
+bullTrend = close > emaSlow and emaSlow > emaLong and emaFast > emaSlow and htfUp
+bearTrend = close < emaSlow and emaSlow < emaLong and emaFast < emaSlow and htfDown
+rangeReg  = not bullTrend and not bearTrend
+
+// ——— TSI (for momentum gating)
+mtm  = close - close[1]
+num  = ta.ema(ta.ema(mtm, tsiLong), tsiShort)
+den  = ta.ema(ta.ema(math.abs(mtm), tsiLong), tsiShort)
+tsi  = den != 0 ? 100 * num / den : 0
+tsis = ta.ema(tsi, tsiSig)
+xUp  = ta.crossover(tsi, tsis)
+xDn  = ta.crossunder(tsi, tsis)
+tsiUpOK   = tsiGate == "Off" or (tsiGate == "CrossOnly" ? xUp : (xUp or tsi > tsis))   // CrossOrSlope allows slope bias
+tsiDownOK = tsiGate == "Off" or (tsiGate == "CrossOnly" ? xDn : (xDn or tsi < tsis))
+
+// ——— Guards (time/vol/gap). All times are exchange-local.
+h = hour(time)
+m = minute(time)
+mins = h * 60 + m
+sessOK = not useTime or ((mins >= 575 and mins <= 630) or (mins >= 840 and mins <= 945)) // 09:35–10:30, 14:00–15:45
+openBar = mins == 570                                                                              // 09:30 exact
+barsSinceOpen = ta.barssince(openBar)
+skipOpenOK = na(barsSinceOpen) or (barsSinceOpen > skipFirst)                                      // skip first N bars after open
+atrPct = atr / close * 100
+volOK  = not useVolMin or atrPct >= atrPctMinBase
+gapOK = true
+if gapGuard
+    gapOK := math.abs(open - close[1]) <= gapMul * atr
+
+// ——— Market alignment (5m EMA20) if enabled
+mClose = request.security(marketTicker, "5", close, barmerge.gaps_off, barmerge.lookahead_off)
+mEMA20 = request.security(marketTicker, "5", ta.ema(close, 20), barmerge.gaps_off, barmerge.lookahead_off)
+mUp = mClose > mEMA20
+mDown = mClose < mEMA20
+
+// ——— Base candidates
+trendZok       = math.abs(zscore) <= maxZTrend                                 // don’t chase extreme |Z| on re-entry
+prevBreakUp    = not requireBreakPrev or close > high[1]
+prevBreakDown  = not requireBreakPrev or close < low[1]
+vwapSideUp     = not requireVwapSide  or vwap < close
+vwapSideDown   = not requireVwapSide  or vwap > close
+
+// Reclaim entries (go-with-trend flips through basis)
+reclaimUp      = bullTrend and sessOK and skipOpenOK and volOK and gapOK and trendZok and ta.crossover(close, basis)  and prevBreakUp   and vwapSideUp   and tsiUpOK
+reclaimDown    = bearTrend and sessOK and skipOpenOK and volOK and gapOK and trendZok and ta.crossunder(close, basis) and prevBreakDown and vwapSideDown and tsiDownOK
+
+// Fade entries (counter at KC edges with reversal wick)
+upperPoke = high >= upper and close < upper
+lowerPoke = low  <= lower and close  > lower
+revWickDn = (high - math.max(open, close)) > 0.30 * atr
+revWickUp = (math.min(open, close) - low)  > 0.30 * atr
+fadeShort = rangeReg and sessOK and skipOpenOK and volOK and gapOK and (zscore >  zFade) and tsiDownOK and upperPoke and revWickDn
+fadeLong  = rangeReg and sessOK and skipOpenOK and volOK and gapOK and (zscore < -zFade) and tsiUpOK   and lowerPoke and revWickUp
+
+baseLong  = showLongs  and (reclaimUp  or fadeLong)
+baseShort = showShorts and (reclaimDown or fadeShort)
+
+// ——— Fail-safe: arm now, confirm soon (within N bars)
+var int   armBarL  = -1
+var int   armBarS  = -1
+var float armHighL = na
+var float armLowS  = na
+
+confirmedBar = strictNR ? barstate.isconfirmed : true // when strict, only arm/confirm on confirmed bars
+if confirmedBar
+    if baseLong
+        armBarL  := bar_index
+        armHighL := high
+    if baseShort
+        armBarS := bar_index
+        armLowS := low
+
+// Confirmation body size (uses current bar ATR)
+body = math.abs(close - open)
+
+// Confirmation logic for Long side
+pickConfirmL = true
+if confirmMode == "BreakHighOnly"
+    pickConfirmL := close > nz(armHighL)                                   // just take out the armed bar's high
+else if confirmMode == "BreakHigh+Hold"
+    pickConfirmL := (close > nz(armHighL)) and (body >= impulseBodyATR * atr) and (low >= basis) // break, impulse, and hold above basis
+else
+    // TwoBarImpulse: decisive follow-through next bars
+    pickConfirmL := (close > high[1]) and (body >= impulseBodyATR * atr)
+
+// Confirmation logic for Short side
+pickConfirmS = true
+if confirmMode == "BreakHighOnly"
+    pickConfirmS := close < nz(armLowS)
+else if confirmMode == "BreakHigh+Hold"
+    pickConfirmS := (close < nz(armLowS)) and (body >= impulseBodyATR * atr) and (high <= basis)
+else
+    pickConfirmS := (close < low[1]) and (body >= impulseBodyATR * atr)
+
+// Optional market agreement
+marketOK_L = not needMarket or mUp
+marketOK_S = not needMarket or mDown
+
+// Final confirm within the time window
+confirmL = (armBarL >= 0) and (bar_index - armBarL <= confirmBars) and marketOK_L and pickConfirmL
+confirmS = (armBarS >= 0) and (bar_index - armBarS <= confirmBars) and marketOK_S and pickConfirmS
+
+// Timeouts (disarm if no confirm)
+timeoutL = (armBarL >= 0) and (bar_index - armBarL > confirmBars)
+timeoutS = (armBarS >= 0) and (bar_index - armBarS > confirmBars)
+
+// Go signals
+goLong  = confirmL
+goShort = confirmS
+
+// Reset armed state on confirm or timeout
+if goLong or timeoutL
+    armBarL  := -1
+    armHighL := na
+if goShort or timeoutS
+    armBarS  := -1
+    armLowS  := na
+
+// ——— Plots & Alerts
+plotshape(baseLong  and armBarL == bar_index,  "Candidate L", shape.circle,     location.belowbar, size=size.small, color=color.new(color.lime,55), text="•") // armed this bar
+plotshape(baseShort and armBarS == bar_index,  "Candidate S", shape.circle,     location.abovebar, size=size.small, color=color.new(color.red,55),  text="•")
+plotshape(goLong,   "CONFIRM L",  shape.triangleup,   location.belowbar, color=color.lime, size=size.small, text="L")
+plotshape(goShort,  "CONFIRM S",  shape.triangledown, location.abovebar, color=color.red,  size=size.small, text="S")
+plotshape(timeoutL, "Cancel L",   shape.xcross,       location.belowbar, color=color.new(color.gray,40), size=size.small)
+plotshape(timeoutS, "Cancel S",   shape.xcross,       location.abovebar, color=color.new(color.gray,40), size=size.small)
+
+// Optional tiny debug marks
+plotchar(debug and baseLong,  title="DBG BaseL",  char="B", location=location.belowbar, color=color.new(color.lime,  60), size=size.tiny)
+plotchar(debug and baseShort, title="DBG BaseS",  char="B", location=location.abovebar, color=color.new(color.red,   60), size=size.tiny)
+plotchar(debug and goLong,    title="DBG ConfL",  char="C", location=location.belowbar, color=color.new(color.lime,  10), size=size.tiny)
+plotchar(debug and goShort,   title="DBG ConfS",  char="C", location=location.abovebar, color=color.new(color.red,   10), size=size.tiny)
+
+// Alerts (stable, publication-safe names)
+alertcondition(goLong or goShort,        "ABS FS — Confirmed",         "ABS Fail-Safe: Confirmed entry")
+alertcondition(baseLong or baseShort,    "ABS FS — Candidate Armed",   "ABS Fail-Safe: Candidate armed (awaiting confirm)")

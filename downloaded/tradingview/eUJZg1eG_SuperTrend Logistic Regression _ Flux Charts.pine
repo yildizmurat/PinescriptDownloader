@@ -1,0 +1,423 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © fluxchart
+
+//@version=6
+indicator("SuperTrend Logistic Regression | Flux Charts", overlay = true, max_labels_count = 500, max_bars_back = 5000)
+
+//#region Constants 
+const bool DEBUG = false
+
+// Feature Lookback: how many recent candles to compare the flip candle against
+// Higher (30-50) = smoother baseline, less reactive | Lower (3-5) = more reactive but noisier
+featureLookback = 20
+
+// Training Window: max resolved signals used for training
+// Higher (500-1000) = learns from more history, slower to adapt | Lower (20-50) = adapts fast, less stable
+trainWindow = 200
+
+// Decay Factor: how fast old signals lose importance
+// Higher (0.99) = old and new weighted equally | Lower (0.9) = heavily biased toward recent signals
+decayFactor = 0.97
+
+// Learning Rate: how aggressively weights update each epoch
+// Higher (0.1-0.5) = fast but can overshoot | Lower (0.001-0.01) = slow, needs more epochs
+learningRate = 0.05
+
+// Epochs: training passes per signal
+// Higher (80-100) = more refined but heavier computation | Lower (5-10) = quick, may not converge
+epochs = 30
+
+// Min Samples: resolved signals needed before showing predictions
+// Higher (15-50) = more reliable first predictions | Lower (2-3) = shows labels early, less reliable
+minSamples = 15
+
+LAMBDA      = 0.01
+CLIP        = 10.0
+MAX_HISTORY = 500
+//#endregion
+
+//#region Input
+group_st = "SuperTrend"
+stFactor = input.float(3.0, "Factor",     minval = 0.1, step = 0.1, group = group_st, display = display.none)
+stPeriod = input.int(10,    "ATR Period", minval = 1,               group = group_st, display = display.none)
+stColorBull = input.color(color.green, "",   group = group_st, inline = "stcolors")
+stColorBear = input.color(color.red,   "", group = group_st, inline = "stcolors")
+
+showMomDots  = input.bool(true,         "Enable Momentum Dots", group = "Momentum Dots", inline = "dots")
+dotColorBull = input.color(color.green,  "",          group = "Momentum Dots", inline = "colors")
+dotColorMid  = input.color(color.yellow, "",              group = "Momentum Dots", inline = "colors")
+dotColorBear = input.color(color.red,    "",          group = "Momentum Dots", inline = "colors")
+
+group_filt = "Filters"
+minProb = input.float(0.0, "Min Probability %", minval = 0, maxval = 100, step = 5, group = group_filt, tooltip = "Only show signals above this probability threshold. Set to 0 to show all.", display = display.none)
+
+group_candle = "Candle Features"
+useBody      = input.bool(true,  "Body",       group = group_candle, inline = "shape")
+useUpperW    = input.bool(true,  "Upper Wick", group = group_candle, inline = "shape")
+useLowerW    = input.bool(false, "Lower Wick", group = group_candle, inline = "shape")
+useRange     = input.bool(true,  "Range",      group = group_candle, inline = "shape")
+useVolume    = input.bool(true,  "Volume",     group = group_candle, inline = "vol")
+useDelta     = input.bool(true,  "Delta Vol",  group = group_candle, inline = "vol")
+
+group_trend = "Trend Features"
+useMomentum  = input.bool(true,  "Momentum",       group = group_trend, inline = "mom")
+useTrendMom  = input.bool(true,  "Pre-Flip Trend", group = group_trend, inline = "mom")
+useAtrSlope  = input.bool(true,  "ATR Slope",      group = group_trend, inline = "vol2")
+useVolTrend  = input.bool(false, "Volume Trend",   group = group_trend, inline = "vol2")
+useStDist    = input.bool(true,  "ST Distance",    group = group_trend, inline = "st")
+useTrendLen  = input.bool(true,  "Trend Duration", group = group_trend, inline = "st")
+
+group_tech = "Technical Features"
+useRsi       = input.bool(true,  "RSI",         group = group_tech, inline = "tech")
+useBbPos     = input.bool(true,  "BB Position", group = group_tech, inline = "tech")
+
+showWeights = DEBUG ? input.bool(false, "[DBG] Show Weights Table", group = "Debug", display = display.none) : false
+//#endregion
+
+//#region Declarations
+type Signal
+    float entryPrice
+    int   barIdx
+    float bodyRatio
+    float upperWick
+    float lowerWick
+    float rangeRatio
+    float volumeRatio
+    float momentum
+    float deltaVolume
+    float trendMom
+    float atrSlope
+    float volTrend
+    float stDistance
+    float trendDuration
+    float rsiFeat
+    float bbPosFeat
+    int   result = -1
+    float probability = na
+
+var bullSignals = array.new<Signal>()
+var bearSignals = array.new<Signal>()
+
+// Weights per direction: [body, upperWick, lowerWick, range, volume, momentum, delta, trendMom, atrSlope, volTrend, stDist, trendLen, rsi, bbPos, bias]
+var bullWeights = array.from(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+var bearWeights = array.from(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+var int lastFlipBar  = 0
+//#endregion
+
+//#region Functions
+sigmoid(z) =>
+    clamped = math.max(math.min(z, 15.0), -15.0)
+    1.0 / (1.0 + math.exp(-clamped))
+
+normalizeCentered(val, avg) =>
+    avg > 0 ? math.max(-1.0, math.min(1.0, (val / avg) - 1.0)) : 0.0
+
+calcDeltaVolume() =>
+    [ltfVol, ltfClose, ltfOpen] = request.security_lower_tf(syminfo.tickerid, "1", [volume, close, open])
+    bullVol = 0.0
+    bearVol = 0.0
+    if ltfVol.size() > 0
+        for i = 0 to ltfVol.size() - 1
+            if ltfClose.get(i) >= ltfOpen.get(i)
+                bullVol += ltfVol.get(i)
+            else
+                bearVol += ltfVol.get(i)
+    [bullVol, bearVol]
+
+dotProduct(wt, sig) =>
+    wt.get(0)  * sig.bodyRatio +
+     wt.get(1)  * sig.upperWick +
+     wt.get(2)  * sig.lowerWick +
+     wt.get(3)  * sig.rangeRatio +
+     wt.get(4)  * sig.volumeRatio +
+     wt.get(5)  * sig.momentum +
+     wt.get(6)  * sig.deltaVolume +
+     wt.get(7)  * sig.trendMom +
+     wt.get(8)  * sig.atrSlope +
+     wt.get(9)  * sig.volTrend +
+     wt.get(10) * sig.stDistance +
+     wt.get(11) * sig.trendDuration +
+     wt.get(12) * sig.rsiFeat +
+     wt.get(13) * sig.bbPosFeat +
+     wt.get(14)
+
+trainModel(wt, data, window, decay, lr, ep) =>
+    int total = data.size()
+    if total >= 2
+        resolved = array.new<int>()
+        for i = 0 to total - 1
+            if data.get(i).result != -1
+                resolved.push(i)
+
+        int numResolved = resolved.size()
+        if numResolved >= 2
+            sampleWeights = array.new<float>(numResolved)
+            peak = 0.0
+
+            for k = 0 to numResolved - 1
+                age = float(total - 1 - resolved.get(k))
+                w   = math.pow(decay, age)
+                sampleWeights.set(k, w)
+                peak := math.max(peak, w)
+
+            if peak > 0
+                for k = 0 to numResolved - 1
+                    sampleWeights.set(k, sampleWeights.get(k) / peak)
+
+            tw0  = wt.get(0),  tw1  = wt.get(1),  tw2  = wt.get(2)
+            tw3  = wt.get(3),  tw4  = wt.get(4),  tw5  = wt.get(5)
+            tw6  = wt.get(6),  tw7  = wt.get(7),  tw8  = wt.get(8)
+            tw9  = wt.get(9),  tw10 = wt.get(10), tw11 = wt.get(11)
+            tw12 = wt.get(12), tw13 = wt.get(13), twBias = wt.get(14)
+
+            for e = 0 to ep - 1
+                g0  = 0.0, g1  = 0.0, g2  = 0.0, g3  = 0.0
+                g4  = 0.0, g5  = 0.0, g6  = 0.0, g7  = 0.0
+                g8  = 0.0, g9  = 0.0, g10 = 0.0, g11 = 0.0
+                g12 = 0.0, g13 = 0.0, gBias = 0.0, wSum = 0.0
+
+                int startAt = math.max(0, numResolved - window)
+                for k = startAt to numResolved - 1
+                    sig = data.get(resolved.get(k))
+                    sw  = sampleWeights.get(k)
+
+                    pred = sigmoid(
+                         tw0  * sig.bodyRatio    + tw1  * sig.upperWick   + tw2  * sig.lowerWick +
+                         tw3  * sig.rangeRatio   + tw4  * sig.volumeRatio + tw5  * sig.momentum +
+                         tw6  * sig.deltaVolume  + tw7  * sig.trendMom    + tw8  * sig.atrSlope +
+                         tw9  * sig.volTrend     + tw10 * sig.stDistance  + tw11 * sig.trendDuration +
+                         tw12 * sig.rsiFeat      + tw13 * sig.bbPosFeat   + twBias
+                     )
+
+                    err = (pred - float(sig.result)) * sw
+
+                    g0  += err * sig.bodyRatio,    g1  += err * sig.upperWick
+                    g2  += err * sig.lowerWick,    g3  += err * sig.rangeRatio
+                    g4  += err * sig.volumeRatio,  g5  += err * sig.momentum
+                    g6  += err * sig.deltaVolume,  g7  += err * sig.trendMom
+                    g8  += err * sig.atrSlope,     g9  += err * sig.volTrend
+                    g10 += err * sig.stDistance,    g11 += err * sig.trendDuration
+                    g12 += err * sig.rsiFeat,      g13 += err * sig.bbPosFeat
+                    gBias += err, wSum += sw
+
+                if wSum > 0
+                    step = lr / wSum
+                    tw0  -= step * (g0  + LAMBDA * tw0),  tw1  -= step * (g1  + LAMBDA * tw1)
+                    tw2  -= step * (g2  + LAMBDA * tw2),  tw3  -= step * (g3  + LAMBDA * tw3)
+                    tw4  -= step * (g4  + LAMBDA * tw4),  tw5  -= step * (g5  + LAMBDA * tw5)
+                    tw6  -= step * (g6  + LAMBDA * tw6),  tw7  -= step * (g7  + LAMBDA * tw7)
+                    tw8  -= step * (g8  + LAMBDA * tw8),  tw9  -= step * (g9  + LAMBDA * tw9)
+                    tw10 -= step * (g10 + LAMBDA * tw10), tw11 -= step * (g11 + LAMBDA * tw11)
+                    tw12 -= step * (g12 + LAMBDA * tw12), tw13 -= step * (g13 + LAMBDA * tw13)
+                    twBias -= step * gBias
+
+            wt.set(0,  math.max(-CLIP, math.min(CLIP, tw0)))
+            wt.set(1,  math.max(-CLIP, math.min(CLIP, tw1)))
+            wt.set(2,  math.max(-CLIP, math.min(CLIP, tw2)))
+            wt.set(3,  math.max(-CLIP, math.min(CLIP, tw3)))
+            wt.set(4,  math.max(-CLIP, math.min(CLIP, tw4)))
+            wt.set(5,  math.max(-CLIP, math.min(CLIP, tw5)))
+            wt.set(6,  math.max(-CLIP, math.min(CLIP, tw6)))
+            wt.set(7,  math.max(-CLIP, math.min(CLIP, tw7)))
+            wt.set(8,  math.max(-CLIP, math.min(CLIP, tw8)))
+            wt.set(9,  math.max(-CLIP, math.min(CLIP, tw9)))
+            wt.set(10, math.max(-CLIP, math.min(CLIP, tw10)))
+            wt.set(11, math.max(-CLIP, math.min(CLIP, tw11)))
+            wt.set(12, math.max(-CLIP, math.min(CLIP, tw12)))
+            wt.set(13, math.max(-CLIP, math.min(CLIP, tw13)))
+            wt.set(14, math.max(-CLIP, math.min(CLIP, twBias)))
+
+predictProbability(wt, sig) =>
+    sigmoid(dotProduct(wt, sig))
+
+countResolved(data) =>
+    count = 0
+    for i = 0 to data.size() - 1
+        if data.get(i).result != -1
+            count += 1
+    count
+//#endregion
+
+//#region Calculations
+[stLine, stDir] = ta.supertrend(stFactor, stPeriod)
+
+bullFlip = stDir == -1 and stDir[1] ==  1
+bearFlip = stDir ==  1 and stDir[1] == -1
+bullish  = stDir < 0
+bearish  = stDir > 0
+isFlip   = bullFlip or bearFlip
+
+// Raw candle values
+bodySize      = math.abs(close - open)
+candleRange   = high - low
+upperWickSize = high - math.max(close, open)
+lowerWickSize = math.min(close, open) - low
+
+// Recent averages
+avgBody      = ta.sma(math.abs(close - open), featureLookback)
+avgUpperWick = ta.sma(high - math.max(close, open), featureLookback)
+avgLowerWick = ta.sma(math.min(close, open) - low, featureLookback)
+avgRange     = ta.sma(high - low, featureLookback)
+avgVol       = ta.sma(volume, featureLookback)
+
+// Candle features (centered -1 to +1)
+bodyFeat      = normalizeCentered(bodySize, avgBody)
+upperWickFeat = normalizeCentered(upperWickSize, avgUpperWick)
+lowerWickFeat = normalizeCentered(lowerWickSize, avgLowerWick)
+rangeFeat     = normalizeCentered(candleRange, avgRange)
+volumeFeat    = normalizeCentered(volume, avgVol)
+
+// Signed momentum
+var int consecDir = 0
+if close > open
+    consecDir := consecDir > 0 ? consecDir + 1 : 1
+else if close < open
+    consecDir := consecDir < 0 ? consecDir - 1 : -1
+else
+    consecDir := 0
+momentumFeat = math.max(-1.0, math.min(1.0, consecDir / 10.0))
+
+// Delta volume from 1m LTF
+[deltaBullVol, deltaBearVol] = calcDeltaVolume()
+totalDeltaVol = deltaBullVol + deltaBearVol
+deltaFeat = totalDeltaVol > 0 ? (deltaBullVol / totalDeltaVol) * 2.0 - 1.0 : 0.0
+
+// Trend features
+avgSignedBody = ta.sma(close - open, featureLookback)
+trendMomFeat  = avgRange > 0 ? math.max(-1.0, math.min(1.0, avgSignedBody / avgRange)) : 0.0
+
+atrNow       = ta.atr(stPeriod)
+atrPrev      = atrNow[featureLookback]
+atrSlopeFeat = atrPrev > 0 ? math.max(-1.0, math.min(1.0, (atrNow / atrPrev) - 1.0)) : 0.0
+
+volRecent     = ta.sma(volume, featureLookback)
+volPrev       = ta.sma(volume[featureLookback], featureLookback)
+volTrendFeat  = volPrev > 0 ? math.max(-1.0, math.min(1.0, (volRecent / volPrev) - 1.0)) : 0.0
+
+stDistRaw    = atrNow > 0 ? (close - stLine) / atrNow : 0.0
+stDistFeat   = math.max(-1.0, math.min(1.0, stDistRaw / 3.0))
+
+trendLenBars = bar_index - lastFlipBar
+trendLenFeat = math.max(-1.0, math.min(1.0, (trendLenBars / 50.0) - 1.0))
+
+// Technical features
+rsiRaw    = ta.rsi(close, featureLookback)
+rsiFeat   = math.max(-1.0, math.min(1.0, (nz(rsiRaw, 50) - 50.0) / 50.0))
+
+bbBasis   = ta.sma(close, featureLookback)
+bbDev     = ta.stdev(close, featureLookback)
+bbPosFeat = bbDev > 0 ? math.max(-1.0, math.min(1.0, (close - bbBasis) / (2.0 * bbDev))) : 0.0
+
+// Resolve previous signal on flip
+if isFlip and bullSignals.size() > 0
+    last = bullSignals.last()
+    if last.result == -1
+        last.result := close > last.entryPrice ? 1 : 0
+
+if isFlip and bearSignals.size() > 0
+    last = bearSignals.last()
+    if last.result == -1
+        last.result := close < last.entryPrice ? 1 : 0
+
+// Signal processing
+bullAlert = false
+bearAlert = false
+
+var float peakBull = na
+var float peakBear = na
+peakBull := math.max(close, nz(peakBull, 0))
+peakBear := math.min(close, nz(peakBear, 1E10))
+
+if isFlip
+    peakBull := na
+    peakBear := na
+    lastFlipBar := bar_index
+
+    newSig = Signal.new(
+         entryPrice    = close,
+         barIdx        = bar_index,
+         bodyRatio     = useBody     ? bodyFeat       : 0.0,
+         upperWick     = useUpperW   ? upperWickFeat  : 0.0,
+         lowerWick     = useLowerW   ? lowerWickFeat  : 0.0,
+         rangeRatio    = useRange    ? rangeFeat      : 0.0,
+         volumeRatio   = useVolume   ? volumeFeat     : 0.0,
+         momentum      = useMomentum ? momentumFeat   : 0.0,
+         deltaVolume   = useDelta    ? deltaFeat      : 0.0,
+         trendMom      = useTrendMom ? trendMomFeat   : 0.0,
+         atrSlope      = useAtrSlope ? atrSlopeFeat   : 0.0,
+         volTrend      = useVolTrend ? volTrendFeat   : 0.0,
+         stDistance     = useStDist   ? stDistFeat     : 0.0,
+         trendDuration = useTrendLen ? trendLenFeat   : 0.0,
+         rsiFeat       = useRsi      ? rsiFeat        : 0.0,
+         bbPosFeat     = useBbPos    ? bbPosFeat      : 0.0
+     )
+
+    if bullFlip
+        bullSignals.push(newSig)
+        if bullSignals.size() > MAX_HISTORY
+            bullSignals.shift()
+
+        trainModel(bullWeights, bullSignals, trainWindow, decayFactor, learningRate, epochs)
+
+        if countResolved(bullSignals) >= minSamples
+            prob = predictProbability(bullWeights, newSig) * 100.0
+            newSig.probability := prob
+
+            if prob >= minProb
+                bullAlert := true
+                label.new(
+                     bar_index, low, str.tostring(math.round(prob)) + "%",
+                     color = color.new(stColorBull, 50), textcolor = chart.fg_color,
+                     style = label.style_triangleup, size = 10, yloc = yloc.belowbar
+                 )
+
+    if bearFlip
+        bearSignals.push(newSig)
+        if bearSignals.size() > MAX_HISTORY
+            bearSignals.shift()
+
+        trainModel(bearWeights, bearSignals, trainWindow, decayFactor, learningRate, epochs)
+
+        if countResolved(bearSignals) >= minSamples
+            prob = predictProbability(bearWeights, newSig) * 100.0
+            newSig.probability := prob
+
+            if prob >= minProb
+                bearAlert := true
+                label.new(
+                     bar_index, high, str.tostring(math.round(prob)) + "%",
+                     color = color.new(stColorBear, 50), textcolor = chart.fg_color,
+                     style = label.style_triangledown, size = 10, yloc = yloc.abovebar
+                 )
+
+alertcondition(bullAlert, "Bull Flip", "Bull Flip")
+alertcondition(bearAlert, "Bear Flip", "Bear Flip")
+//#endregion
+
+//#region Visuals
+upTrend    = plot(stDir == -1 ? stLine : na, "Up Trend",   color = color.from_gradient(close, stLine, peakBull, color.new(stColorBull, 100), color.new(stColorBull, 80)), style = plot.style_linebr, linewidth = 2, display = display.pane)
+downTrend  = plot(stDir == -1 ? na : stLine, "Down Trend", color = color.from_gradient(close, peakBear, stLine, color.new(stColorBear, 80), color.new(stColorBear, 100)), style = plot.style_linebr, linewidth = 2, display = display.pane)
+
+plot(bullish and showMomDots ? stLine : na, "Up Trend",   color = color.from_gradient(close, stLine, peakBull, color.new(dotColorMid, 20), color.new(dotColorBull, 20)), style = plot.style_circles, linewidth = 2, display = display.pane)
+plot(bearish and showMomDots ? stLine : na, "Down Trend", color = color.from_gradient(close, peakBear, stLine, color.new(dotColorBear, 20), color.new(dotColorMid, 20)), style = plot.style_circles, linewidth = 2, display = display.pane)
+bodyMiddle = plot(barstate.isfirst ? na : (open + close) / 2, "Body Middle", display = display.none)
+
+fill(bodyMiddle, upTrend,   title = "Uptrend background",   color = color.from_gradient(close, stLine, peakBull, color.new(stColorBull, 100), color.new(stColorBull, 80)), fillgaps = false)
+fill(bodyMiddle, downTrend, title = "Downtrend background", color = color.from_gradient(close, peakBear, stLine, color.new(stColorBear, 80), color.new(stColorBear, 100)), fillgaps = false)
+
+if showWeights and barstate.islast
+    var table dbgTable = table.new(position.top_right, 3, 16, bgcolor = color.new(#1a1a2e, 5), border_color = color.new(#ffffff, 85), border_width = 1)
+    headerBg = color.new(#16213e, 0)
+
+    table.cell(dbgTable, 0, 0, "Weight", text_color = color.gray,  text_size = size.tiny, bgcolor = headerBg)
+    table.cell(dbgTable, 1, 0, "Bull",   text_color = color.green, text_size = size.tiny, bgcolor = headerBg)
+    table.cell(dbgTable, 2, 0, "Bear",   text_color = color.red,   text_size = size.tiny, bgcolor = headerBg)
+
+    names = array.from("Body Ratio", "Upper Wick", "Lower Wick", "Range Ratio", "Volume", "Momentum", "Delta Vol", "Trend Mom", "ATR Slope", "Vol Trend", "ST Distance", "Trend Len", "RSI", "BB Position", "Bias")
+    for i = 0 to 14
+        rowBg = color.new(#1a1a2e, 10)
+        table.cell(dbgTable, 0, i + 1, names.get(i), text_color = color.white, text_size = size.tiny, bgcolor = rowBg)
+        table.cell(dbgTable, 1, i + 1, str.tostring(bullWeights.get(i), "#.####"), text_color = color.green, text_size = size.tiny, bgcolor = rowBg)
+        table.cell(dbgTable, 2, i + 1, str.tostring(bearWeights.get(i), "#.####"), text_color = color.red, text_size = size.tiny, bgcolor = rowBg)
+//#endregion

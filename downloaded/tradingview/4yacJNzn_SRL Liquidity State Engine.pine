@@ -1,0 +1,945 @@
+// ═══════════════════════════════════════════════════════════════════════════════
+// SRL Liquidity State Engine 
+// Square-Root Law — Bull vs Bear Volume Intent with State Analysis
+// ═══════════════════════════════════════════════════════════════════════════════
+//
+// CHANGES FROM v1.0:
+//   • Proper SRL inversion using Parkinson volatility (not raw range)
+//   • Bulk Volume Classification for buy/sell decomposition
+//   • Volume intensity normalization (time-since-pivot bias removed)
+//   • Wyckoff state detection (Accumulation/Markup/Distribution/Markdown)
+//   • State transition probability estimation
+//   • Dominance momentum and acceleration
+//   • Adaptive impact constant option
+//   • Cross-sectional normalization
+//
+// MATHEMATICAL FOUNDATION:
+//   Kyle (1985): ΔP = σ·k·√(Q/V)
+//   Inverted:    Q = V·(ΔP/(σ·k))²
+//   Enhancement: V decomposed via BVC (Easton, López de Prado, O'Hara 2012)
+//   σ estimated: Parkinson (1980) high-low volatility estimator
+//
+// © Dr. Jay Desai, Gujarat University — v2.0
+// ═══════════════════════════════════════════════════════════════════════════════
+//@version=6
+indicator("SRL Liquidity State Engine", shorttitle="SRL Eng", overlay=true, max_bars_back=5000)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                              INPUTS
+// ═══════════════════════════════════════════════════════════════════════════════
+string g_lookback = "═══ LOOKBACK PERIODS ═══"
+int i_shortN  = input.int(5,  "Short Lookback",  minval=2,  maxval=20,  group=g_lookback)
+int i_mediumN = input.int(10, "Medium Lookback", minval=3,  maxval=50,  group=g_lookback)
+int i_longN   = input.int(20, "Long Lookback",   minval=5,  maxval=100, group=g_lookback)
+
+string g_srl = "═══ SRL PARAMETERS ═══"
+float i_impactK = input.float(1.0, "Impact Constant (k)", minval=0.1, maxval=10.0, step=0.1, group=g_srl,
+     tooltip="Scaling factor. 1.0 = baseline. Higher = more conservative Q estimate.")
+bool i_adaptiveK = input.bool(false, "Use Adaptive k", group=g_srl,
+     tooltip="Auto-calibrate k based on liquidity. Overrides manual k when enabled.")
+bool i_useBVC = input.bool(true, "Use Bulk Volume Classification", group=g_srl,
+     tooltip="Decompose volume into estimated buy/sell using close-open spread. More accurate than raw volume.")
+
+string g_state = "═══ STATE ANALYSIS ═══"
+bool i_showState = input.bool(true, "Show Wyckoff State Analysis", group=g_state)
+int i_stateSmooth = input.int(3, "State Smoothing (bars)", minval=1, maxval=10, group=g_state,
+     tooltip="Number of bars a state must persist before confirming. Reduces noise.")
+
+string g_disp = "═══ DISPLAY ═══"
+string i_tablePos = input.string("Top Right", "Table Position",
+     options=["Top Right", "Bottom Right", "Top Left", "Bottom Left"], group=g_disp)
+bool i_showShort      = input.bool(true,  "Show Short Period Panel",      group=g_disp)
+bool i_showMedium     = input.bool(true,  "Show Medium Period Panel",     group=g_disp)
+bool i_showLong       = input.bool(true,  "Show Long Period Panel",       group=g_disp)
+bool i_showAlignment  = input.bool(true,  "Show Alignment Panel",        group=g_disp)
+bool i_showSensitivity= input.bool(true,  "Show Sensitivity Comparison", group=g_disp)
+bool i_showDiagnostics= input.bool(false, "Show Diagnostics",            group=g_disp)
+color i_bullColor     = input.color(color.lime, "Bull Color", group=g_disp)
+color i_bearColor     = input.color(color.red,  "Bear Color", group=g_disp)
+color i_neutralColor  = input.color(color.gray, "Neutral Color", group=g_disp)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                              CONSTANTS
+// ═══════════════════════════════════════════════════════════════════════════════
+float EPSILON = 1e-15
+float SQRT_LN2_X4 = math.sqrt(4.0 * math.log(2))  // ≈ 1.6651
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                              HELPER FUNCTIONS
+// ═══════════════════════════════════════════════════════════════════════════════
+f_sign(float x) =>
+    x > 0 ? 1.0 : x < 0 ? -1.0 : 0.0
+
+f_fmtVol(float v) =>
+    float av = math.abs(v)
+    string sign_str = v < 0 ? "-" : ""
+    if av >= 1000000
+        sign_str + str.tostring(av / 1000000, "#.##") + "M"
+    else if av >= 1000
+        sign_str + str.tostring(av / 1000, "#.##") + "K"
+    else
+        sign_str + str.tostring(av, "#.#")
+
+f_signColor(float v) =>
+    v > 0 ? color.lime : v < 0 ? color.red : color.gray
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                     PARKINSON VOLATILITY ESTIMATOR
+// ═══════════════════════════════════════════════════════════════════════════════
+// σ_P = sqrt( (1/(4n·ln2)) · Σ(ln(H/L))² )
+// More efficient than close-close estimator; uses range information
+//
+f_parkinsonVol(int n) =>
+    float sum_sq = 0.0
+    int count = math.min(n, bar_index + 1)
+    if count > 0
+        for i = 0 to count - 1
+            float hl = low[i] > EPSILON ? math.log(high[i] / low[i]) : 0.0
+            sum_sq += hl * hl
+        math.sqrt(sum_sq / (float(count) * 4.0 * math.log(2)))
+    else
+        0.01
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                     BULK VOLUME CLASSIFICATION (BVC)
+// ═══════════════════════════════════════════════════════════════════════════════
+// Easton, López de Prado, O'Hara (2012)
+// Estimates buy/sell volume from OHLC data using close-open spread
+// V_buy = V × Φ((C-O) / σ_intraday)
+//
+f_bvc(int idx) =>
+    float spread = close[idx] - open[idx]
+    // Intraday σ approximation: range / 4 (≈ 1 std dev of uniform)
+    float intra_sigma = math.max((high[idx] - low[idx]) / 4.0, EPSILON)
+    float z = spread / intra_sigma
+    // Logistic approximation of Φ(z): Φ(z) ≈ 1/(1+exp(-1.7·z))
+    float phi = 1.0 / (1.0 + math.exp(-1.7 * z))
+    float v_buy = volume[idx] * phi
+    float v_sell = volume[idx] * (1.0 - phi)
+    [v_buy, v_sell]
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                     ADAPTIVE IMPACT CONSTANT
+// ═══════════════════════════════════════════════════════════════════════════════
+f_adaptiveImpactK(int lookback) =>
+    float avg_vol = ta.sma(volume, lookback)
+    float avg_range = ta.sma(high - low, lookback)
+    float avg_price = ta.sma(close, lookback)
+    float norm_range = avg_price > EPSILON ? avg_range / avg_price : 0.01
+    // Amivest-style liquidity ratio
+    float amivest = norm_range > EPSILON ? avg_vol / (norm_range * avg_price) : 1000000.0
+    // Scale: sqrt transform, baseline at 1M = k=1.0
+    math.max(0.1, math.min(10.0, math.sqrt(amivest / 1000000.0)))
+
+// Get effective k
+float effectiveK = i_adaptiveK ? f_adaptiveImpactK(i_longN) : i_impactK
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                     PIVOT DETECTION
+// ═══════════════════════════════════════════════════════════════════════════════
+f_findPivots(int lookback) =>
+    float pivot_high = high
+    float pivot_low = low
+    int high_bars_ago = 0
+    int low_bars_ago = 0
+    int count = math.min(lookback, bar_index + 1)
+    if count > 1
+        for i = 1 to count - 1
+            if high[i] > pivot_high
+                pivot_high := high[i]
+                high_bars_ago := i
+            if low[i] < pivot_low
+                pivot_low := low[i]
+                low_bars_ago := i
+    [pivot_high, pivot_low, high_bars_ago, low_bars_ago]
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                     VOLUME ACCUMULATION WITH BVC
+// ═══════════════════════════════════════════════════════════════════════════════
+// Sum buy volume and sell volume separately from a pivot bar
+f_volumeFromBarBVC(int bars_ago) =>
+    float vol_buy_sum = 0.0
+    float vol_sell_sum = 0.0
+    float vol_total_sum = 0.0
+    int end_bar = math.max(0, bars_ago)
+    for i = 0 to end_bar
+        if i_useBVC
+            [vb, vs] = f_bvc(i)
+            vol_buy_sum += vb
+            vol_sell_sum += vs
+        else
+            // Fallback: use close-open heuristic (simpler)
+            float frac = (high[i] - low[i]) > EPSILON ? 
+                 (close[i] - low[i]) / (high[i] - low[i]) : 0.5
+            vol_buy_sum += volume[i] * frac
+            vol_sell_sum += volume[i] * (1.0 - frac)
+        vol_total_sum += volume[i]
+    [vol_buy_sum, vol_sell_sum, vol_total_sum]
+
+// Raw volume sum (for normalization)
+f_volumeFromBar(int bars_ago) =>
+    float vol_sum = 0.0
+    int end_bar = math.max(0, bars_ago)
+    for i = 0 to end_bar
+        vol_sum += volume[i]
+    vol_sum
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                     CORE SRL v2 COMPUTATION
+// ═══════════════════════════════════════════════════════════════════════════════
+f_computeDualSRL_v2(float price_change, float dir_volume, float sigma, float impact_k) =>
+    float q_calc = 0.0
+    float q_magnitude = 0.0
+    float impact_ratio = 0.0
+    bool valid = false
+    if dir_volume > 0 and sigma > EPSILON and impact_k > EPSILON
+        float abs_dp = math.abs(price_change)
+        // Using actual close price for percentage normalization
+        impact_ratio := abs_dp / (sigma * impact_k)
+        q_magnitude := dir_volume * (impact_ratio * impact_ratio)
+        q_calc := q_magnitude * f_sign(price_change)
+        valid := true
+    [q_calc, q_magnitude, impact_ratio, valid]
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                     VOLUME INTENSITY (BIAS CORRECTION)
+// ═══════════════════════════════════════════════════════════════════════════════
+f_volumeIntensity(int bars_ago, int lookback) =>
+    float actual_vol = f_volumeFromBar(bars_ago)
+    float total_vol = f_volumeFromBar(lookback - 1)
+    float avg_vol = total_vol / math.max(float(lookback), 1.0)
+    float expected_vol = avg_vol * math.max(float(bars_ago + 1), 1.0)
+    expected_vol > EPSILON ? actual_vol / expected_vol : 1.0
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                     COMPLETE DUAL ANCHOR COMPUTATION v2
+// ═══════════════════════════════════════════════════════════════════════════════
+f_computeDualAnchor_v2(int lookback, float impact_k) =>
+    // Pivots
+    [pivot_high, pivot_low, high_ago, low_ago] = f_findPivots(lookback)
+    float range_val = pivot_high - pivot_low
+
+    // Price changes from pivots
+    float dp_from_low = close - pivot_low
+    float dp_from_high = close - pivot_high
+
+    // Parkinson volatility (proper σ)
+    float sigma = f_parkinsonVol(lookback)
+    // Convert to price-space σ (Parkinson gives log-return σ, multiply by price)
+    float sigma_price = sigma * close
+
+    // Volume from each pivot (with BVC decomposition)
+    [vb_from_low, vs_from_low, vt_from_low] = f_volumeFromBarBVC(low_ago)
+    [vb_from_high, vs_from_high, vt_from_high] = f_volumeFromBarBVC(high_ago)
+
+    // Total volume in window
+    float vol_total = f_volumeFromBar(lookback - 1)
+
+    // Volume intensity (bias correction)
+    float vi_bull = f_volumeIntensity(low_ago, lookback)
+    float vi_bear = f_volumeIntensity(high_ago, lookback)
+
+    // SRL computation
+    // Bull: BUY volume from low pushing price UP
+    [q_bull, q_bull_mag, ir_bull, valid_bull] = f_computeDualSRL_v2(
+         dp_from_low, vb_from_low, sigma_price, impact_k)
+
+    // Bear: SELL volume from high pushing price DOWN
+    [q_bear, q_bear_mag, ir_bear, valid_bear] = f_computeDualSRL_v2(
+         dp_from_high, vs_from_high, sigma_price, impact_k)
+
+    // Net intent
+    float q_net = q_bull + q_bear
+
+    // Dominance ratio
+    float dominance = 0.5
+    float total_mag = q_bull_mag + q_bear_mag
+    if total_mag > EPSILON
+        dominance := q_bull_mag / total_mag
+
+    // Sensitivity (for comparison)
+    float sensitivity = range_val > EPSILON ? (close - pivot_low) / range_val : 0.5
+
+    // Volume-adjusted dominance (correcting for time-since-pivot bias)
+    float adj_q_bull = vi_bull > EPSILON ? q_bull_mag / vi_bull : q_bull_mag
+    float adj_q_bear = vi_bear > EPSILON ? q_bear_mag / vi_bear : q_bear_mag
+    float adj_total = adj_q_bull + adj_q_bear
+    float adj_dominance = adj_total > EPSILON ? adj_q_bull / adj_total : 0.5
+
+    // Classification
+    string regime = "CONTESTED"
+    int regime_code = 0
+    if adj_dominance > 0.75
+        regime := "BULL DOMINANT"
+        regime_code := 2
+    else if adj_dominance > 0.60
+        regime := "BULL LEAN"
+        regime_code := 1
+    else if adj_dominance < 0.25
+        regime := "BEAR DOMINANT"
+        regime_code := -2
+    else if adj_dominance < 0.40
+        regime := "BEAR LEAN"
+        regime_code := -1
+
+    // Q as pct of total volume
+    float bull_pct = vol_total > EPSILON ? q_bull_mag / vol_total * 100.0 : 0.0
+    float bear_pct = vol_total > EPSILON ? q_bear_mag / vol_total * 100.0 : 0.0
+    float net_pct  = vol_total > EPSILON ? math.abs(q_net) / vol_total * 100.0 : 0.0
+
+    // Average daily volume (for cross-sectional normalization)
+    float adv20 = ta.sma(volume, 20)
+    float q_bull_norm = adv20 > EPSILON ? q_bull_mag / adv20 * 100.0 : 0.0
+    float q_bear_norm = adv20 > EPSILON ? q_bear_mag / adv20 * 100.0 : 0.0
+
+    [q_bull, q_bear, q_net, q_bull_mag, q_bear_mag,
+     dominance, adj_dominance, sensitivity, regime, regime_code,
+     pivot_high, pivot_low, range_val, sigma, sigma_price,
+     dp_from_high, dp_from_low,
+     vb_from_low, vs_from_high, vol_total,
+     ir_bull, ir_bear, valid_bull, valid_bear,
+     high_ago, low_ago, bull_pct, bear_pct, net_pct,
+     vi_bull, vi_bear, q_bull_norm, q_bear_norm, adj_q_bull, adj_q_bear]
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                     WYCKOFF STATE DETECTION
+// ═══════════════════════════════════════════════════════════════════════════════
+f_detectWyckoffState(float adj_dominance, float price_position, 
+                      float vol_intensity_bull, float vol_intensity_bear,
+                      float divergence, int lookback) =>
+    // Get previous values for rate of change
+    float prev_dom = nz(adj_dominance[3], adj_dominance)
+    float prev_pp  = nz(price_position[3], price_position)
+    float dom_change = adj_dominance - prev_dom
+    float pp_change  = price_position - prev_pp
+    
+    // Average volume intensity
+    float avg_vi = (vol_intensity_bull + vol_intensity_bear) / 2.0
+    
+    int state = 0
+    float confidence = 0.3
+    string description = ""
+    
+    // ACCUMULATION: Price in lower zone, volume dominance shifting bullish
+    if price_position < 0.35 and adj_dominance > 0.45 and dom_change > 0.01
+        state := 1
+        confidence := math.min(0.95, 0.50 + (0.35 - price_position) * 1.5 + dom_change * 8.0)
+        description := "Price low + Bull volume building"
+        
+    // MARKUP: Price rising, bull dominance confirming
+    else if price_position > 0.35 and price_position < 0.85 and adj_dominance > 0.55 and pp_change > 0
+        state := 2
+        confidence := math.min(0.95, 0.50 + (adj_dominance - 0.50) * 2.0 + pp_change * 5.0)
+        description := "Rising price confirmed by volume"
+        
+    // DISTRIBUTION: Price in upper zone, volume dominance shifting bearish
+    else if price_position > 0.65 and adj_dominance < 0.55 and dom_change < -0.01
+        state := 3
+        confidence := math.min(0.95, 0.50 + (price_position - 0.65) * 1.5 + math.abs(dom_change) * 8.0)
+        description := "Price high + Bear volume building"
+        
+    // MARKDOWN: Price falling, bear dominance confirming
+    else if price_position < 0.65 and price_position > 0.15 and adj_dominance < 0.45 and pp_change < 0
+        state := 4
+        confidence := math.min(0.95, 0.50 + (0.50 - adj_dominance) * 2.0 + math.abs(pp_change) * 5.0)
+        description := "Falling price confirmed by volume"
+        
+    else
+        state := 0
+        confidence := 0.30
+        description := "No clear Wyckoff phase"
+    
+    // Volume intensity modifier
+    if avg_vi > 1.3 and state != 0
+        confidence := math.min(0.98, confidence + 0.08)
+        description += " [HIGH VOL]"
+    else if avg_vi < 0.7 and state != 0
+        confidence *= 0.85
+        description += " [LOW VOL]"
+    
+    // Divergence warning
+    if state == 2 and divergence > 0.15
+        confidence *= 0.75
+        description += " ⚠ Bear div"
+    else if state == 4 and divergence < -0.15
+        confidence *= 0.75
+        description += " ⚠ Bull div"
+    
+    [state, confidence, description]
+
+f_stateName(int state) =>
+    switch state
+        1 => "ACCUMULATION"
+        2 => "MARKUP"
+        3 => "DISTRIBUTION"
+        4 => "MARKDOWN"
+        => "TRANSITION"
+
+f_stateColor(int state) =>
+    switch state
+        1 => color.new(#00bcd4, 0)
+        2 => color.new(#4caf50, 0)
+        3 => color.new(#ff9800, 0)
+        4 => color.new(#f44336, 0)
+        => color.new(#9e9e9e, 0)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                     MAIN COMPUTATIONS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// SHORT
+[s_q_bull, s_q_bear, s_q_net, s_q_bull_mag, s_q_bear_mag,
+ s_dominance, s_adj_dom, s_sensitivity, s_regime, s_regime_code,
+ s_pivot_high, s_pivot_low, s_range, s_sigma, s_sigma_price,
+ s_dp_high, s_dp_low,
+ s_vb_low, s_vs_high, s_vol_total,
+ s_ir_bull, s_ir_bear, s_valid_bull, s_valid_bear,
+ s_high_ago, s_low_ago, s_bull_pct, s_bear_pct, s_net_pct,
+ s_vi_bull, s_vi_bear, s_q_bull_norm, s_q_bear_norm, s_adj_q_bull, s_adj_q_bear
+ ] = f_computeDualAnchor_v2(i_shortN, effectiveK)
+
+// MEDIUM
+[m_q_bull, m_q_bear, m_q_net, m_q_bull_mag, m_q_bear_mag,
+ m_dominance, m_adj_dom, m_sensitivity, m_regime, m_regime_code,
+ m_pivot_high, m_pivot_low, m_range, m_sigma, m_sigma_price,
+ m_dp_high, m_dp_low,
+ m_vb_low, m_vs_high, m_vol_total,
+ m_ir_bull, m_ir_bear, m_valid_bull, m_valid_bear,
+ m_high_ago, m_low_ago, m_bull_pct, m_bear_pct, m_net_pct,
+ m_vi_bull, m_vi_bear, m_q_bull_norm, m_q_bear_norm, m_adj_q_bull, m_adj_q_bear
+ ] = f_computeDualAnchor_v2(i_mediumN, effectiveK)
+
+// LONG
+[l_q_bull, l_q_bear, l_q_net, l_q_bull_mag, l_q_bear_mag,
+ l_dominance, l_adj_dom, l_sensitivity, l_regime, l_regime_code,
+ l_pivot_high, l_pivot_low, l_range, l_sigma, l_sigma_price,
+ l_dp_high, l_dp_low,
+ l_vb_low, l_vs_high, l_vol_total,
+ l_ir_bull, l_ir_bear, l_valid_bull, l_valid_bear,
+ l_high_ago, l_low_ago, l_bull_pct, l_bear_pct, l_net_pct,
+ l_vi_bull, l_vi_bear, l_q_bull_norm, l_q_bear_norm, l_adj_q_bull, l_adj_q_bear
+ ] = f_computeDualAnchor_v2(i_longN, effectiveK)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                     DOMINANCE MOMENTUM
+// ═══════════════════════════════════════════════════════════════════════════════
+float s_dom_momentum = s_adj_dom - nz(s_adj_dom[3], s_adj_dom)
+float m_dom_momentum = m_adj_dom - nz(m_adj_dom[5], m_adj_dom)
+float l_dom_momentum = l_adj_dom - nz(l_adj_dom[10], l_adj_dom)
+
+// Acceleration
+float s_dom_accel = s_dom_momentum - nz(s_dom_momentum[3], 0)
+float m_dom_accel = m_dom_momentum - nz(m_dom_momentum[5], 0)
+float l_dom_accel = l_dom_momentum - nz(l_dom_momentum[10], 0)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                     DIVERGENCE COMPUTATION (using adj_dominance)
+// ═══════════════════════════════════════════════════════════════════════════════
+f_computeDivergence(float price_pos, float adj_dom) =>
+    float div_val = price_pos - adj_dom
+    string interp = "CONFIRMED"
+    color div_color = color.gray
+    if math.abs(div_val) < 0.10
+        interp := "CONFIRMED"
+        div_color := color.gray
+    else if div_val > 0.25
+        interp := "BEARISH DIV (" + str.tostring(div_val * 100, "#.#") + "%)"
+        div_color := color.red
+    else if div_val > 0.10
+        interp := "MILD BEAR DIV"
+        div_color := color.orange
+    else if div_val < -0.25
+        interp := "BULLISH DIV (" + str.tostring(math.abs(div_val) * 100, "#.#") + "%)"
+        div_color := color.lime
+    else if div_val < -0.10
+        interp := "MILD BULL DIV"
+        div_color := color.yellow
+    [div_val, interp, div_color]
+
+float s_pp = s_range > EPSILON ? (close - s_pivot_low) / s_range : 0.5
+float m_pp = m_range > EPSILON ? (close - m_pivot_low) / m_range : 0.5
+float l_pp = l_range > EPSILON ? (close - l_pivot_low) / l_range : 0.5
+
+[s_divergence, s_div_interp, s_div_color] = f_computeDivergence(s_pp, s_adj_dom)
+[m_divergence, m_div_interp, m_div_color] = f_computeDivergence(m_pp, m_adj_dom)
+[l_divergence, l_div_interp, l_div_color] = f_computeDivergence(l_pp, l_adj_dom)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                     WYCKOFF STATE COMPUTATION
+// ═══════════════════════════════════════════════════════════════════════════════
+[s_state, s_state_conf, s_state_desc] = f_detectWyckoffState(s_adj_dom, s_pp, s_vi_bull, s_vi_bear, s_divergence, i_shortN)
+[m_state, m_state_conf, m_state_desc] = f_detectWyckoffState(m_adj_dom, m_pp, m_vi_bull, m_vi_bear, m_divergence, i_mediumN)
+[l_state, l_state_conf, l_state_desc] = f_detectWyckoffState(l_adj_dom, l_pp, l_vi_bull, l_vi_bear, l_divergence, i_longN)
+
+// State persistence tracking
+var int s_state_duration = 0
+var int m_state_duration = 0
+var int l_state_duration = 0
+var int s_prev_state = 0
+var int m_prev_state = 0
+var int l_prev_state = 0
+
+s_state_duration := s_state == s_prev_state ? s_state_duration + 1 : 1
+m_state_duration := m_state == m_prev_state ? m_state_duration + 1 : 1
+l_state_duration := l_state == l_prev_state ? l_state_duration + 1 : 1
+s_prev_state := s_state
+m_prev_state := m_state
+l_prev_state := l_state
+
+// Confirmed states (must persist for i_stateSmooth bars)
+int s_confirmed_state = s_state_duration >= i_stateSmooth ? s_state : 0
+int m_confirmed_state = m_state_duration >= i_stateSmooth ? m_state : 0
+int l_confirmed_state = l_state_duration >= i_stateSmooth ? l_state : 0
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                     MULTI-TIMEFRAME ALIGNMENT
+// ═══════════════════════════════════════════════════════════════════════════════
+bool all_bull = s_regime_code > 0 and m_regime_code > 0 and l_regime_code > 0
+bool all_bear = s_regime_code < 0 and m_regime_code < 0 and l_regime_code < 0
+bool all_contested = s_regime_code == 0 and m_regime_code == 0 and l_regime_code == 0
+bool short_long_diverge = (s_regime_code > 0 and l_regime_code < 0) or 
+                           (s_regime_code < 0 and l_regime_code > 0)
+
+string alignment = "MIXED"
+int alignment_code = 0
+color alignment_color = i_neutralColor
+float alignment_conviction = 0.0
+
+if all_bull
+    bool all_dominant = s_regime_code == 2 and m_regime_code == 2 and l_regime_code == 2
+    alignment := all_dominant ? "STRONG BULL ALIGNMENT" : "BULL ALIGNMENT"
+    alignment_code := all_dominant ? 3 : 2
+    alignment_conviction := all_dominant ? 0.95 : 0.80
+    alignment_color := i_bullColor
+else if all_bear
+    bool all_dominant = s_regime_code == -2 and m_regime_code == -2 and l_regime_code == -2
+    alignment := all_dominant ? "STRONG BEAR ALIGNMENT" : "BEAR ALIGNMENT"
+    alignment_code := all_dominant ? -3 : -2
+    alignment_conviction := all_dominant ? 0.95 : 0.80
+    alignment_color := i_bearColor
+else if short_long_diverge
+    if s_regime_code > 0 and l_regime_code < 0
+        alignment := "BULL REVERSAL FORMING"
+        alignment_code := 1
+        alignment_conviction := 0.60
+        alignment_color := color.yellow
+    else
+        alignment := "BEAR REVERSAL FORMING"
+        alignment_code := -1
+        alignment_conviction := 0.60
+        alignment_color := color.orange
+else if all_contested
+    alignment := "FULL CONTEST"
+    alignment_code := 0
+    alignment_conviction := 0.30
+    alignment_color := i_neutralColor
+else
+    int bull_votes = (s_regime_code > 0 ? 1 : 0) + (m_regime_code > 0 ? 1 : 0) + (l_regime_code > 0 ? 1 : 0)
+    int bear_votes = (s_regime_code < 0 ? 1 : 0) + (m_regime_code < 0 ? 1 : 0) + (l_regime_code < 0 ? 1 : 0)
+    if bull_votes > bear_votes
+        alignment := "MIXED BULL (" + str.tostring(bull_votes) + "/3)"
+        alignment_code := 1
+        alignment_conviction := 0.50 + float(bull_votes) * 0.10
+        alignment_color := color.new(i_bullColor, 30)
+    else if bear_votes > bull_votes
+        alignment := "MIXED BEAR (" + str.tostring(bear_votes) + "/3)"
+        alignment_code := -1
+        alignment_conviction := 0.50 + float(bear_votes) * 0.10
+        alignment_color := color.new(i_bearColor, 30)
+    else
+        alignment := "MIXED — No Consensus"
+        alignment_code := 0
+        alignment_conviction := 0.35
+        alignment_color := i_neutralColor
+
+// Divergence alignment
+bool div_all_bullish = s_divergence < -0.10 and m_divergence < -0.10 and l_divergence < -0.10
+bool div_all_bearish = s_divergence > 0.10 and m_divergence > 0.10 and l_divergence > 0.10
+bool div_all_confirmed = math.abs(s_divergence) < 0.10 and math.abs(m_divergence) < 0.10 and math.abs(l_divergence) < 0.10
+
+string div_alignment = "MIXED"
+color div_alignment_color = i_neutralColor
+if div_all_bullish
+    div_alignment := "ALL TF: BULLISH DIVERGENCE"
+    div_alignment_color := i_bullColor
+else if div_all_bearish
+    div_alignment := "ALL TF: BEARISH DIVERGENCE"
+    div_alignment_color := i_bearColor
+else if div_all_confirmed
+    div_alignment := "ALL TF: PRICE-VOLUME CONFIRMED"
+    div_alignment_color := color.lime
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                     COMPOSITE SCORE
+// ═══════════════════════════════════════════════════════════════════════════════
+// Weighted composite of all signals for a single actionable number
+// Range: -100 (max bearish) to +100 (max bullish)
+
+float w_dom_s = 0.20   // Short dominance weight
+float w_dom_m = 0.30   // Medium dominance weight (highest - sweet spot)
+float w_dom_l = 0.25   // Long dominance weight
+float w_mom   = 0.15   // Dominance momentum weight
+float w_state = 0.10   // State alignment weight
+
+// Dominance components (centered: 0.5 → 0, >0.5 → positive)
+float dom_score_s = (s_adj_dom - 0.5) * 2.0  // [-1, +1]
+float dom_score_m = (m_adj_dom - 0.5) * 2.0
+float dom_score_l = (l_adj_dom - 0.5) * 2.0
+
+// Momentum component
+float mom_score = math.max(-1.0, math.min(1.0, 
+     (s_dom_momentum * 10 + m_dom_momentum * 10 + l_dom_momentum * 10) / 3.0))
+
+// State component
+float state_score = 0.0
+if l_confirmed_state == 1 or l_confirmed_state == 2
+    state_score := 0.5 + l_state_conf * 0.5
+else if l_confirmed_state == 3 or l_confirmed_state == 4
+    state_score := -(0.5 + l_state_conf * 0.5)
+
+float composite = (dom_score_s * w_dom_s + dom_score_m * w_dom_m + 
+                   dom_score_l * w_dom_l + mom_score * w_mom + state_score * w_state) * 100.0
+
+composite := math.max(-100.0, math.min(100.0, composite))
+
+string composite_label = composite > 60 ? "STRONG BUY" : 
+     composite > 30 ? "BUY" : 
+     composite > 10 ? "LEAN BULL" :
+     composite < -60 ? "STRONG SELL" :
+     composite < -30 ? "SELL" :
+     composite < -10 ? "LEAN BEAR" : "NEUTRAL"
+
+color composite_color = composite > 30 ? i_bullColor : composite < -30 ? i_bearColor : 
+     composite > 10 ? color.new(i_bullColor, 40) : composite < -10 ? color.new(i_bearColor, 40) : i_neutralColor
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                              DASHBOARD
+// ═══════════════════════════════════════════════════════════════════════════════
+
+var table_pos = switch i_tablePos
+    "Top Right" => position.top_right
+    "Bottom Right" => position.bottom_right
+    "Top Left" => position.top_left
+    => position.bottom_left
+
+int row_count = 2  // header + footer minimum
+row_count += i_showShort ? 3 : 0
+row_count += i_showMedium ? 3 : 0
+row_count += i_showLong ? 3 : 0
+row_count += i_showAlignment ? 5 : 0
+row_count += i_showState ? 4 : 0
+row_count += i_showSensitivity ? 3 : 0
+row_count += i_showDiagnostics ? 4 : 0
+row_count += 3  // composite + footer
+
+var table dash = table.new(table_pos, 13, row_count + 5, 
+     bgcolor=color.new(#0a0a0a, 5), border_width=1, 
+     frame_color=color.new(color.gray, 50), frame_width=2)
+
+if barstate.islast
+    table.clear(dash, 0, 0, 12, row_count + 4)
+    int row = 0
+
+    // ─── HEADER ───
+    string header = "DA-SRL v2.0 | " + syminfo.ticker
+    header += " | k=" + str.tostring(effectiveK, "#.##") + (i_adaptiveK ? " (adaptive)" : "")
+    header += " | σ=" + str.tostring(l_sigma * 100, "#.##") + "%"
+    header += " | Score: " + str.tostring(composite, "#.#") + " " + composite_label
+    table.cell(dash, 0, row, header, text_color=composite_color, 
+         bgcolor=color.new(#1a1a2e, 0), text_size=size.small)
+    table.merge_cells(dash, 0, row, 12, row)
+    row += 1
+
+    // ─── PERIOD PANELS ───
+    
+
+    if i_showShort
+        color s_rc = s_regime_code > 0 ? color.lime : s_regime_code < 0 ? color.red : color.gray
+        string s_hdr = "─── SHORT N=" + str.tostring(i_shortN) + " | " + s_regime
+        s_hdr += " | AdjDom: " + str.tostring(s_adj_dom * 100, "#.#") + "%"
+        s_hdr += " | Mom: " + (s_dom_momentum > 0 ? "+" : "") + str.tostring(s_dom_momentum * 100, "#.#") + "% ───"
+        table.cell(dash, 0, row, s_hdr, text_color=s_rc, bgcolor=color.new(s_rc, 90), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+        string s_r1 = "BULL Q: " + f_fmtVol(s_q_bull) + " (" + str.tostring(s_bull_pct, "#.##") + "%)"
+        s_r1 += " | BEAR Q: " + f_fmtVol(s_q_bear) + " (" + str.tostring(s_bear_pct, "#.##") + "%)"
+        s_r1 += " | NET: " + f_fmtVol(s_q_net) + " (" + str.tostring(s_net_pct, "#.##") + "%)"
+        s_r1 += " | σ: " + str.tostring(s_sigma * 100, "#.##") + "%"
+        s_r1 += " | VI↑: " + str.tostring(s_vi_bull, "#.##") + " VI↓: " + str.tostring(s_vi_bear, "#.##")
+        table.cell(dash, 0, row, s_r1, text_color=f_signColor(s_q_net), bgcolor=color.new(#1a1a1a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+        string s_r2 = "H: " + str.tostring(s_pivot_high, "#.##") + "(" + str.tostring(s_high_ago) + "b)"
+        s_r2 += " L: " + str.tostring(s_pivot_low, "#.##") + "(" + str.tostring(s_low_ago) + "b)"
+        s_r2 += " | Rng: " + str.tostring(s_range, "#.##")
+        s_r2 += " | BuyV: " + f_fmtVol(s_vb_low) + " SellV: " + f_fmtVol(s_vs_high)
+        s_r2 += " | DIV: " + s_div_interp
+        table.cell(dash, 0, row, s_r2, text_color=s_div_color, bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+    if i_showMedium
+        color m_rc = m_regime_code > 0 ? color.lime : m_regime_code < 0 ? color.red : color.gray
+        string m_hdr = "─── MEDIUM N=" + str.tostring(i_mediumN) + " | " + m_regime
+        m_hdr += " | AdjDom: " + str.tostring(m_adj_dom * 100, "#.#") + "%"
+        m_hdr += " | Mom: " + (m_dom_momentum > 0 ? "+" : "") + str.tostring(m_dom_momentum * 100, "#.#") + "% ───"
+        table.cell(dash, 0, row, m_hdr, text_color=m_rc, bgcolor=color.new(m_rc, 90), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+        string m_r1 = "BULL Q: " + f_fmtVol(m_q_bull) + " (" + str.tostring(m_bull_pct, "#.##") + "%)"
+        m_r1 += " | BEAR Q: " + f_fmtVol(m_q_bear) + " (" + str.tostring(m_bear_pct, "#.##") + "%)"
+        m_r1 += " | NET: " + f_fmtVol(m_q_net) + " (" + str.tostring(m_net_pct, "#.##") + "%)"
+        m_r1 += " | σ: " + str.tostring(m_sigma * 100, "#.##") + "%"
+        m_r1 += " | VI↑: " + str.tostring(m_vi_bull, "#.##") + " VI↓: " + str.tostring(m_vi_bear, "#.##")
+        table.cell(dash, 0, row, m_r1, text_color=f_signColor(m_q_net), bgcolor=color.new(#1a1a1a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+        string m_r2 = "H: " + str.tostring(m_pivot_high, "#.##") + "(" + str.tostring(m_high_ago) + "b)"
+        m_r2 += " L: " + str.tostring(m_pivot_low, "#.##") + "(" + str.tostring(m_low_ago) + "b)"
+        m_r2 += " | Rng: " + str.tostring(m_range, "#.##")
+        m_r2 += " | BuyV: " + f_fmtVol(m_vb_low) + " SellV: " + f_fmtVol(m_vs_high)
+        m_r2 += " | DIV: " + m_div_interp
+        table.cell(dash, 0, row, m_r2, text_color=m_div_color, bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+        
+    if i_showLong
+        color l_rc = l_regime_code > 0 ? color.lime : l_regime_code < 0 ? color.red : color.gray
+        string l_hdr = "─── LONG N=" + str.tostring(i_longN) + " | " + l_regime
+        l_hdr += " | AdjDom: " + str.tostring(l_adj_dom * 100, "#.#") + "%"
+        l_hdr += " | Mom: " + (l_dom_momentum > 0 ? "+" : "") + str.tostring(l_dom_momentum * 100, "#.#") + "% ───"
+        table.cell(dash, 0, row, l_hdr, text_color=l_rc, bgcolor=color.new(l_rc, 90), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+        string l_r1 = "BULL Q: " + f_fmtVol(l_q_bull) + " (" + str.tostring(l_bull_pct, "#.##") + "%)"
+        l_r1 += " | BEAR Q: " + f_fmtVol(l_q_bear) + " (" + str.tostring(l_bear_pct, "#.##") + "%)"
+        l_r1 += " | NET: " + f_fmtVol(l_q_net) + " (" + str.tostring(l_net_pct, "#.##") + "%)"
+        l_r1 += " | σ: " + str.tostring(l_sigma * 100, "#.##") + "%"
+        l_r1 += " | VI↑: " + str.tostring(l_vi_bull, "#.##") + " VI↓: " + str.tostring(l_vi_bear, "#.##")
+        table.cell(dash, 0, row, l_r1, text_color=f_signColor(l_q_net), bgcolor=color.new(#1a1a1a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+        string l_r2 = "H: " + str.tostring(l_pivot_high, "#.##") + "(" + str.tostring(l_high_ago) + "b)"
+        l_r2 += " L: " + str.tostring(l_pivot_low, "#.##") + "(" + str.tostring(l_low_ago) + "b)"
+        l_r2 += " | Rng: " + str.tostring(l_range, "#.##")
+        l_r2 += " | BuyV: " + f_fmtVol(l_vb_low) + " SellV: " + f_fmtVol(l_vs_high)
+        l_r2 += " | DIV: " + l_div_interp
+        table.cell(dash, 0, row, l_r2, text_color=l_div_color, bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+    // ─── ALIGNMENT PANEL ───
+    if i_showAlignment
+        table.cell(dash, 0, row, "─── MULTI-TIMEFRAME ALIGNMENT ───", 
+             text_color=color.yellow, bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+        string a1 = alignment + " | Conv: " + str.tostring(alignment_conviction * 100, "#") + "%"
+        a1 += " | S:" + s_regime + " M:" + m_regime + " L:" + l_regime
+        table.cell(dash, 0, row, a1, text_color=alignment_color, 
+             bgcolor=color.new(alignment_color, 88), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+        // Dominance bars (using adjusted dominance)
+        string db = ""
+        for tf = 0 to 2
+            float d = tf == 0 ? s_adj_dom : tf == 1 ? m_adj_dom : l_adj_dom
+            string lbl = tf == 0 ? "S" : tf == 1 ? "M" : "L"
+            int blocks = int(math.round(d * 10))
+            string bar_str = ""
+            for i = 0 to 9
+                bar_str += i < blocks ? "█" : "░"
+            db += lbl + ":" + bar_str + " " + str.tostring(d * 100, "#") + "% "
+            if tf < 2
+                db += "| "
+        db += "(Adjusted Dom █=Bull)"
+        table.cell(dash, 0, row, db, text_color=color.silver, 
+             bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+        // Momentum summary
+        string mom_row = "DOM MOMENTUM | S: " + (s_dom_momentum > 0 ? "↑+" : "↓") + str.tostring(s_dom_momentum * 100, "#.#") + "%"
+        mom_row += " M: " + (m_dom_momentum > 0 ? "↑+" : "↓") + str.tostring(m_dom_momentum * 100, "#.#") + "%"
+        mom_row += " L: " + (l_dom_momentum > 0 ? "↑+" : "↓") + str.tostring(l_dom_momentum * 100, "#.#") + "%"
+        mom_row += " | ACCEL S:" + str.tostring(s_dom_accel * 100, "#.##") + " M:" + str.tostring(m_dom_accel * 100, "#.##") + " L:" + str.tostring(l_dom_accel * 100, "#.##")
+        
+        color mom_color = (s_dom_momentum + m_dom_momentum + l_dom_momentum) > 0 ? i_bullColor : i_bearColor
+        table.cell(dash, 0, row, mom_row, text_color=mom_color, 
+             bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+        // Divergence alignment
+        string da_row = "DIVERGENCE | S:" + s_div_interp + " M:" + m_div_interp + " L:" + l_div_interp
+        if div_all_bullish or div_all_bearish or div_all_confirmed
+            da_row += " | ★ " + div_alignment
+        table.cell(dash, 0, row, da_row, text_color=div_alignment_color, 
+             bgcolor=color.new(div_alignment_color, 92), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+    // ─── STATE ANALYSIS PANEL ───
+    if i_showState
+        table.cell(dash, 0, row, "─── WYCKOFF STATE ANALYSIS ───", 
+             text_color=color.new(#00bcd4, 0), bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+        // State for each timeframe
+        string st_row = "SHORT: " + f_stateName(s_confirmed_state) + " (" + str.tostring(s_state_conf * 100, "#") + "%, " + str.tostring(s_state_duration) + "bars)"
+        st_row += " | MEDIUM: " + f_stateName(m_confirmed_state) + " (" + str.tostring(m_state_conf * 100, "#") + "%, " + str.tostring(m_state_duration) + "bars)"
+        st_row += " | LONG: " + f_stateName(l_confirmed_state) + " (" + str.tostring(l_state_conf * 100, "#") + "%, " + str.tostring(l_state_duration) + "bars)"
+        
+        color st_color = f_stateColor(l_confirmed_state)  // Use long TF state color
+        table.cell(dash, 0, row, st_row, text_color=st_color, 
+             bgcolor=color.new(st_color, 90), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+        // State descriptions
+        string desc_row = "S: " + s_state_desc + " | M: " + m_state_desc + " | L: " + l_state_desc
+        table.cell(dash, 0, row, desc_row, text_color=color.silver, 
+             bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+        // State cycle position
+        string cycle_row = "CYCLE: "
+        string cycle_phases = "ACC → MKU → DIS → MKD → "
+        int primary_state = l_confirmed_state != 0 ? l_confirmed_state : m_confirmed_state
+        if primary_state == 1
+            cycle_row += "▶ACCUMULATION → Markup → Distribution → Markdown"
+        else if primary_state == 2
+            cycle_row += "Accumulation → ▶MARKUP → Distribution → Markdown"
+        else if primary_state == 3
+            cycle_row += "Accumulation → Markup → ▶DISTRIBUTION → Markdown"
+        else if primary_state == 4
+            cycle_row += "Accumulation → Markup → Distribution → ▶MARKDOWN"
+        else
+            cycle_row += "Position unclear — monitoring for state emergence"
+        
+        table.cell(dash, 0, row, cycle_row, text_color=f_stateColor(primary_state), 
+             bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+    // ─── SENSITIVITY COMPARISON ───
+    if i_showSensitivity
+        table.cell(dash, 0, row, "─── SRL vs SENSITIVITY ───", 
+             text_color=color.teal, bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+        string s_sens_dir = s_sensitivity > 0.65 ? "BULL" : s_sensitivity < 0.35 ? "BEAR" : "NEUTRAL"
+        string m_sens_dir = m_sensitivity > 0.65 ? "BULL" : m_sensitivity < 0.35 ? "BEAR" : "NEUTRAL"
+        string l_sens_dir = l_sensitivity > 0.65 ? "BULL" : l_sensitivity < 0.35 ? "BEAR" : "NEUTRAL"
+        string s_srl_dir = s_adj_dom > 0.60 ? "BULL" : s_adj_dom < 0.40 ? "BEAR" : "NEUTRAL"
+        string m_srl_dir = m_adj_dom > 0.60 ? "BULL" : m_adj_dom < 0.40 ? "BEAR" : "NEUTRAL"
+        string l_srl_dir = l_adj_dom > 0.60 ? "BULL" : l_adj_dom < 0.40 ? "BEAR" : "NEUTRAL"
+
+        bool s_agree = s_sens_dir == s_srl_dir
+        bool m_agree = m_sens_dir == m_srl_dir
+        bool l_agree = l_sens_dir == l_srl_dir
+        int agree_count = (s_agree ? 1 : 0) + (m_agree ? 1 : 0) + (l_agree ? 1 : 0)
+
+        string sr = "SENS: S=" + str.tostring(s_sensitivity * 100, "#.#") + "% M=" + str.tostring(m_sensitivity * 100, "#.#") + "% L=" + str.tostring(l_sensitivity * 100, "#.#") + "%"
+        sr += " ║ SRL: S=" + str.tostring(s_adj_dom * 100, "#.#") + "% M=" + str.tostring(m_adj_dom * 100, "#.#") + "% L=" + str.tostring(l_adj_dom * 100, "#.#") + "%"
+        sr += " | Match: " + (s_agree ? "✓" : "✗") + (m_agree ? "✓" : "✗") + (l_agree ? "✓" : "✗")
+        sr += " (" + str.tostring(agree_count) + "/3)"
+        if agree_count < 3
+            sr += " ← Vol divergence detected"
+
+        color agree_color = agree_count == 3 ? color.lime : agree_count >= 2 ? color.yellow : color.orange
+        table.cell(dash, 0, row, sr, text_color=agree_color, 
+             bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+        // ADV-normalized Q (cross-sectional comparable)
+        string norm_row = "NORMALIZED Q (% of ADV20) | Bull S:" + str.tostring(s_q_bull_norm, "#.##") + "% M:" + str.tostring(m_q_bull_norm, "#.##") + "% L:" + str.tostring(l_q_bull_norm, "#.##") + "%"
+        norm_row += " | Bear S:" + str.tostring(s_q_bear_norm, "#.##") + "% M:" + str.tostring(m_q_bear_norm, "#.##") + "% L:" + str.tostring(l_q_bear_norm, "#.##") + "%"
+        table.cell(dash, 0, row, norm_row, text_color=color.silver, 
+             bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+    // ─── DIAGNOSTICS ───
+    if i_showDiagnostics
+        table.cell(dash, 0, row, "─── DIAGNOSTICS v2.0 ───", 
+             text_color=color.gray, bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+        string d1 = "PARKINSON σ | S:" + str.tostring(s_sigma * 100, "#.####") + "% M:" + str.tostring(m_sigma * 100, "#.####") + "% L:" + str.tostring(l_sigma * 100, "#.####") + "%"
+        d1 += " | σ_price S:" + str.tostring(s_sigma_price, "#.##") + " M:" + str.tostring(m_sigma_price, "#.##") + " L:" + str.tostring(l_sigma_price, "#.##")
+        table.cell(dash, 0, row, d1, text_color=color.gray, 
+             bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+        string d2 = "IMPACT RATIO | S: ↑" + str.tostring(s_ir_bull, "#.####") + " ↓" + str.tostring(s_ir_bear, "#.####")
+        d2 += " M: ↑" + str.tostring(m_ir_bull, "#.####") + " ↓" + str.tostring(m_ir_bear, "#.####")
+        d2 += " L: ↑" + str.tostring(l_ir_bull, "#.####") + " ↓" + str.tostring(l_ir_bear, "#.####")
+        table.cell(dash, 0, row, d2, text_color=color.gray, 
+             bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+        string d3 = "Q = V_dir × (ΔP/(σ·k))² | BVC: " + (i_useBVC ? "ON" : "OFF")
+        d3 += " | k_eff=" + str.tostring(effectiveK, "#.###")
+        d3 += " | Valid S(" + (s_valid_bull ? "✓" : "✗") + (s_valid_bear ? "✓" : "✗") + ")"
+        d3 += " M(" + (m_valid_bull ? "✓" : "✗") + (m_valid_bear ? "✓" : "✗") + ")"
+        d3 += " L(" + (l_valid_bull ? "✓" : "✗") + (l_valid_bear ? "✓" : "✗") + ")"
+        table.cell(dash, 0, row, d3, text_color=color.gray, 
+             bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+        table.merge_cells(dash, 0, row, 12, row)
+        row += 1
+
+    // ─── COMPOSITE SCORE + FOOTER ───
+    string score_bar = ""
+    int score_blocks = int(math.round((composite + 100) / 200.0 * 20))
+    for i = 0 to 19
+        if i == 10
+            score_bar += "|"
+        else if i < score_blocks
+            score_bar += composite > 0 ? "█" : "░"
+        else
+            score_bar += composite > 0 ? "░" : "█"
+    
+    string score_str = score_bar + "  COMPOSITE: " + str.tostring(composite, "#.#") + " → " + composite_label
+    table.cell(dash, 0, row, score_str, text_color=composite_color, 
+         bgcolor=color.new(composite_color, 85), text_size=size.normal)
+    table.merge_cells(dash, 0, row, 12, row)
+    row += 1
+
+    string footer = "DA-SRL v2.0 | Q=V·(ΔP/(σ·k))² | BVC+Parkinson+Wyckoff | © Dr. Jay Desai"
+    table.cell(dash, 0, row, footer, text_color=color.new(composite_color, 30), 
+         bgcolor=color.new(#0a0a0a, 0), text_size=size.tiny)
+    table.merge_cells(dash, 0, row, 12, row)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                     CHART OVERLAYS
+// ═══════════════════════════════════════════════════════════════════════════════
+// Background color based on composite score
+bgcolor(color.new(composite_color, 95), title="Composite Background")
+
+// State change markers
+plotshape(i_showState and l_confirmed_state == 1 and l_state_duration == i_stateSmooth,
+     style=shape.circle, location=location.belowbar, color=color.new(#00bcd4, 0),
+     size=size.tiny, title="Accumulation Start")
+plotshape(i_showState and l_confirmed_state == 2 and l_state_duration == i_stateSmooth,
+     style=shape.triangleup, location=location.belowbar, color=color.new(#4caf50, 0),
+     size=size.tiny, title="Markup Start")
+plotshape(i_showState and l_confirmed_state == 3 and l_state_duration == i_stateSmooth,
+     style=shape.circle, location=location.abovebar, color=color.new(#ff9800, 0),
+     size=size.tiny, title="Distribution Start")
+plotshape(i_showState and l_confirmed_state == 4 and l_state_duration == i_stateSmooth,
+     style=shape.triangledown, location=location.abovebar, color=color.new(#f44336, 0),
+     size=size.tiny, title="Markdown Start")
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                              END OF SCRIPT v2.0
+// ═══════════════════════════════════════════════════════════════════════════════

@@ -1,0 +1,426 @@
+//@version=6
+// Talenta Horizon 15 Quant — original implementation, November 2026.
+// Forecast: selected period close vs its open OR vs the first 15-minute close.
+// No future-bar features. Delayed labels, chronological online learning.
+// OHLCV flow/stress are PROXIES, not actual aggressor or liquidation data.
+// No guarantee of predictive edge. Validate separately on each symbol/session.
+indicator("Talenta • Horizon 15 Quant", "Talenta H15 Quant", overlay=true, max_labels_count=250)
+
+string G1 = "01 · Horizonte e confirmação"
+string horizon = input.timeframe("1D", "Período previsto", options=["1D", "1W", "1M"], group=G1)
+string objective = input.string("Abertura do período", "Referência do fechamento previsto", options=["Abertura do período", "Preço aos 15 minutos"], group=G1, tooltip="Acima da abertura não significa lucro após a confirmação. A segunda opção aprende a direção a partir do preço conhecido aos 15 minutos.")
+int tailBars = input.int(4, "Parte final do período anterior · candles de 15m", minval=1, maxval=24, group=G1)
+int historyLimit = input.int(100000, "Intrabarras solicitadas", minval=10000, maxval=100000, step=10000, group=G1)
+string G2 = "02 · Quant + aprendizado online"
+int memory = input.int(300, "Janela estatística · períodos concluídos", minval=30, maxval=2000, group=G2)
+int minSamples = input.int(24, "Amostra mínima para sinal", minval=10, maxval=500, group=G2)
+int minGroup = input.int(8, "Amostra mínima do contexto específico", minval=3, maxval=100, group=G2)
+float priorWeight = input.float(8, "Suavização bayesiana", minval=1, maxval=100, group=G2)
+float threshold = input.float(55, "Probabilidade mínima (%)", minval=50.1, maxval=95, step=0.5, group=G2) / 100
+bool useML = input.bool(true, "Aprendizado online · softmax regularizado", group=G2)
+int mlWarm = input.int(40, "Amostra mínima para misturar ML", minval=20, maxval=500, group=G2)
+float mlWeight = input.float(0.35, "Peso do ML na mistura", minval=0, maxval=1, step=0.05, group=G2)
+float learningRate = input.float(0.03, "Taxa de aprendizado", minval=0.001, maxval=0.2, step=0.001, group=G2)
+float ridge = input.float(0.005, "Regularização L2", minval=0, maxval=0.1, step=0.001, group=G2)
+string G3 = "03 · Contexto e filtros opcionais"
+bool useContext = input.bool(true, "Incluir contexto diário / semanal / mensal no ML", group=G3)
+bool useVolume = input.bool(true, "Incluir volume e fluxo estimado no ML", group=G3)
+bool useStress = input.bool(true, "Incluir varredura + spike / estresse no ML", group=G3)
+float spike = input.float(3, "Spike de volume · múltiplo", minval=1.2, step=0.1, group=G3)
+bool volumeFilter = input.bool(false, "Exigir volume de abertura relativo", group=G3)
+float minRV = input.float(1.1, "Volume mínimo / média das aberturas anteriores", minval=0.1, step=0.1, group=G3)
+bool trendFilter = input.bool(false, "Exigir direção da tendência diária anterior", group=G3)
+bool priceFilter = input.bool(false, "Exigir direção do primeiro candle de 15m", group=G3)
+string G4 = "04 · Visual cyber e alertas"
+color buyColor = input.color(#00F5D4, "Compra", group=G4)
+color sellColor = input.color(#FF497C, "Venda", group=G4)
+color neutralColor = input.color(#8795B5, "Neutro", group=G4)
+color panelColor = input.color(#10182B, "Fundo do painel", group=G4)
+bool showTable = input.bool(true, "Painel", group=G4)
+bool showLevels = input.bool(false, "Abertura e faixa dos primeiros 15m", group=G4)
+bool showTips = input.bool(true, "Informações ao passar o cursor", group=G4)
+int keepTips = input.int(100, "Histórico de informações flutuantes", minval=10, maxval=240, group=G4)
+bool dynamicAlerts = input.bool(true, "Alertas dinâmicos com probabilidade", group=G4)
+int alertDelay = input.int(3, "Tolerância para alertar após confirmação · minutos", minval=1, maxval=15, group=G4, tooltip="Impede alertas atrasados ao adicionar o indicador no meio do período. Configure o alerta para uma vez por barra, não no fechamento do gráfico maior.")
+
+f_clip(float x) => math.max(-3.0, math.min(3.0, nz(x)))
+f_div(float a, float b) => not na(b) and b > 0 ? nz(a) / b : 0.0
+f_sign(float x) => x > 0 ? 2 : x < 0 ? 0 : 1
+f_pct(float x) => na(x) ? "—" : str.tostring(100 * x, "#.0") + "%"
+f_logrv(float x) => f_clip(math.log(math.max(nz(x, 1), 0.05)))
+
+// Mutable aggregates. Every update is fed a CLOSED 15-minute bar in time order.
+// Prior-period values are frozen only at the next period's first observation.
+type Agg
+    int key = na
+    int prevKey = na
+    bool complete = false
+    bool valid = false
+    float o = na
+    float h = na
+    float l = na
+    float c = na
+    float v = 0
+    float delta = 0
+    float stressV = 0
+    bool volumeOK = true
+    array<float> tailsV = na
+    array<float> tailsD = na
+    float prevO = na
+    float prevC = na
+    float body = 0
+    float flow = 0
+    float tailFlow = 0
+    float tailRV = 1
+    float rv = 1
+    float stress = 0
+    float atr = na
+    float volRegime = 1
+    float volMean = na
+    float tailMean = na
+    float fast = na
+    float slow = na
+    bool prevVolumeOK = false
+
+f_newAgg() =>
+    Agg a = Agg.new()
+    a.tailsV := array.new_float()
+    a.tailsD := array.new_float()
+    a
+
+method ingest(Agg a, int key, int t, float o, float h, float l, float c, float v, float clv, float stress) =>
+    bool changed = na(a.key) or key != a.key
+    if changed
+        a.valid := not na(a.key) and a.complete
+        a.prevKey := a.key
+        if a.valid
+            float tr = math.max(a.h - a.l, na(a.prevC) ? 0 : math.max(math.abs(a.h - a.prevC), math.abs(a.l - a.prevC)))
+            float tv = array.sum(a.tailsV)
+            a.body := f_div(a.c - a.o, a.h - a.l)
+            a.flow := a.volumeOK ? f_div(a.delta, a.v) : 0
+            a.tailFlow := a.volumeOK ? f_div(array.sum(a.tailsD), tv) : 0
+            a.tailRV := a.volumeOK and not na(a.tailMean) ? f_div(tv, a.tailMean) : 1
+            a.rv := a.volumeOK and not na(a.volMean) ? f_div(a.v, a.volMean) : 1
+            a.stress := a.volumeOK ? f_div(a.stressV, a.v) : 0
+            a.volRegime := not na(a.atr) ? f_div(tr, a.atr) : 1
+            a.atr := na(a.atr) ? tr : a.atr + (tr - a.atr) / 14
+            a.fast := na(a.fast) ? a.c : a.fast + 2.0 / 6 * (a.c - a.fast)
+            a.slow := na(a.slow) ? a.c : a.slow + 2.0 / 21 * (a.c - a.slow)
+            if a.volumeOK and a.v > 0
+                a.volMean := na(a.volMean) ? a.v : a.volMean + 2.0 / 21 * (a.v - a.volMean)
+                a.tailMean := na(a.tailMean) ? tv : a.tailMean + 2.0 / 21 * (tv - a.tailMean)
+            a.prevVolumeOK := a.volumeOK and a.v > 0
+            a.prevO := a.o
+            a.prevC := a.c
+        a.key := key
+        a.complete := t == key
+        a.o := o
+        a.h := h
+        a.l := l
+        a.v := 0
+        a.delta := 0
+        a.stressV := 0
+        a.volumeOK := true
+        array.clear(a.tailsV)
+        array.clear(a.tailsD)
+    a.h := math.max(a.h, h)
+    a.l := math.min(a.l, l)
+    a.c := c
+    a.v += nz(v)
+    a.delta += nz(v) * clv
+    a.stressV += nz(v) * stress
+    a.volumeOK := a.volumeOK and not na(v)
+    array.push(a.tailsV, nz(v))
+    array.push(a.tailsD, nz(v) * clv)
+    if array.size(a.tailsV) > tailBars
+        array.shift(a.tailsV)
+        array.shift(a.tailsD)
+    changed
+
+// Return all available intrabars, never a future HTF close.
+f_feed() =>
+    float a = ta.atr(20)[1]
+    float vm = ta.sma(volume, 40)[1]
+    float rv = not na(volume) and vm > 0 ? volume / vm : 0
+    float clv = high > low ? (2 * close - high - low) / (high - low) : 0
+    float prevLo = ta.lowest(low, 20)[1]
+    float prevHi = ta.highest(high, 20)[1]
+    bool shock = rv >= spike and high - low >= nz(a) * 1.5
+    float stress = shock ? (low < prevLo and close > prevLo ? 1.0 : high > prevHi and close < prevHi ? -1.0 : clv * 0.5) : 0.0
+    [time, time_close, open, high, low, close, volume, time("1D"), time("1W"), time("1M"), a, clv, stress]
+
+[ts, tcs, os, hs, ls, cs, vs, ds, ws, ms, atrs, clvs, stresses] = request.security_lower_tf(syminfo.tickerid, "15", f_feed(), ignore_invalid_timeframe=true, calc_bars_count=historyLimit)
+if barstate.isfirst
+    if minSamples > memory
+        runtime.error("A amostra mínima não pode exceder a janela estatística.")
+    if not chart.is_standard
+        runtime.error("Use candles convencionais. Heikin Ashi / Renko alteram o alvo observado.")
+    if timeframe.in_seconds() <= 1800 or timeframe.in_seconds() > timeframe.in_seconds(horizon)
+        runtime.error("Use um gráfico acima de 30 minutos e não maior que o período previsto.")
+    if timeframe.isintraday and timeframe.in_seconds() % 900 != 0
+        runtime.error("Use intradiário múltiplo de 15 minutos (45m, 1h, 2h, 4h...).")
+
+const int NF = 25
+f_softmax(array<float> weights, array<float> x) =>
+    array<float> p = array.new_float(3, 0)
+    for k = 0 to 2
+        float z = 0
+        for j = 0 to NF - 1
+            z += array.get(weights, k * NF + j) * array.get(x, j)
+        array.set(p, k, z)
+    float top = array.max(p)
+    float total = 0
+    for k = 0 to 2
+        float e = math.exp(array.get(p, k) - top)
+        array.set(p, k, e)
+        total += e
+    for k = 0 to 2
+        array.set(p, k, array.get(p, k) / total)
+    p
+
+f_learn(array<float> weights, array<float> x, int y) =>
+    array<float> p = f_softmax(weights, x)
+    for k = 0 to 2
+        float err = (y == k ? 1.0 : 0.0) - array.get(p, k)
+        for j = 0 to NF - 1
+            int idx = k * NF + j
+            float w = array.get(weights, idx)
+            array.set(weights, idx, math.max(-6, math.min(6, w + learningRate * (err * array.get(x, j) - (j == 0 ? 0 : ridge * w)))))
+
+f_count(array<int> counts, int group, int y, int increment) =>
+    int idx = group * 3 + y
+    array.set(counts, idx, array.get(counts, idx) + increment)
+
+f_n(array<int> counts, int group) =>
+    array.get(counts, group * 3) + array.get(counts, group * 3 + 1) + array.get(counts, group * 3 + 2)
+
+var Agg daily = f_newAgg()
+var Agg weekly = f_newAgg()
+var Agg monthly = f_newAgg()
+var array<float> weights = array.new_float(NF * 3, 0)
+// 0..26: prior body x opening body x opening-volume regime; 27..29: opening body; 30: all.
+var array<int> counts = array.new_int(31 * 3, 0)
+var array<int> ringGroup = array.new_int()
+var array<int> ringY = array.new_int()
+var array<float> openingVolumes = array.new_float()
+var array<float> pendingX = array.new_float()
+var array<float> pendingP = array.new_float()
+var array<float> pendingBase = array.new_float()
+var int pendingKey = na
+var int pendingGroup = 0
+var int pendingBroad = 27
+var float pendingReference = na
+var float pendingEntry = na
+var int pendingSide = 0
+var bool pendingEvaluable = false
+var int learned = 0
+var int tested = 0
+var int selected = 0
+var int hits = 0
+var int profitable = 0
+var float brierSum = 0
+var float baselineSum = 0
+var float pUp = na
+var float pDown = na
+var int forecastSide = 0
+var int issueTime = na
+var float issuePrice = na
+var float issueATR = na
+var float firstHigh = na
+var float firstLow = na
+var float periodOpen = na
+var int usedN = 0
+var string reason = "Aguardando primeiros 15 minutos / histórico"
+var string regime = "—"
+var string evidence = "—"
+var string frozenVolumeInfo = "—"
+var bool mlActive = false
+var array<label> tips = array.new<label>()
+// These reset per chart execution. Realtime rollback replays the closed intrabars.
+// No model state uses varip; adding later intrabars cannot alter a prior forecast.
+bool buyEvent = false
+bool sellEvent = false
+float eventY = na
+string eventTip = ""
+int eventTime = na
+int available = array.size(ts)
+if available > 0
+    for i = 0 to available - 1
+        int t = array.get(ts, i)
+        int tc = array.get(tcs, i)
+        bool closed15 = tc <= (barstate.isrealtime ? timenow : time_close)
+        if closed15
+            float o = array.get(os, i)
+            float h = array.get(hs, i)
+            float l = array.get(ls, i)
+            float c = array.get(cs, i)
+            float v = array.get(vs, i)
+            float clv = array.get(clvs, i)
+            float stress = array.get(stresses, i)
+            float a = array.get(atrs, i)
+            bool newD = daily.ingest(array.get(ds, i), t, o, h, l, c, v, clv, stress)
+            bool newW = weekly.ingest(array.get(ws, i), t, o, h, l, c, v, clv, stress)
+            bool newM = monthly.ingest(array.get(ms, i), t, o, h, l, c, v, clv, stress)
+            Agg target = horizon == "1D" ? daily : horizon == "1W" ? weekly : monthly
+            bool newTarget = horizon == "1D" ? newD : horizon == "1W" ? newW : newM
+            if newTarget
+                // Delayed labels: evaluate frozen probabilities BEFORE learning their outcome.
+                if not na(pendingKey) and target.valid and target.prevKey == pendingKey
+                    int y = f_sign(target.prevC - pendingReference)
+                    if pendingEvaluable
+                        tested += 1
+                        for k = 0 to 2
+                            float observed = y == k ? 1.0 : 0.0
+                            brierSum += math.pow(array.get(pendingP, k) - observed, 2)
+                            baselineSum += math.pow(array.get(pendingBase, k) - observed, 2)
+                        if pendingSide != 0
+                            selected += 1
+                            hits += (pendingSide == 1 and y == 2) or (pendingSide == -1 and y == 0) ? 1 : 0
+                            profitable += pendingSide * (target.prevC - pendingEntry) > 0 ? 1 : 0
+                    f_learn(weights, pendingX, y)
+                    learned += 1
+                    f_count(counts, pendingGroup, y, 1)
+                    f_count(counts, pendingBroad, y, 1)
+                    f_count(counts, 30, y, 1)
+                    array.push(ringGroup, pendingGroup)
+                    array.push(ringY, y)
+                    if array.size(ringY) > memory
+                        int oldG = array.shift(ringGroup)
+                        int oldY = array.shift(ringY)
+                        int oldBroad = 27 + int(math.floor(oldG / 3)) % 3
+                        f_count(counts, oldG, oldY, -1)
+                        f_count(counts, oldBroad, oldY, -1)
+                        f_count(counts, 30, oldY, -1)
+                pendingKey := na
+                pUp := na
+                pDown := na
+                forecastSide := 0
+                issueTime := na
+                issuePrice := na
+                firstHigh := na
+                firstLow := na
+                periodOpen := target.o
+                reason := "Abertura de 15m ausente ou incompleta"
+                bool exactOpening = t == target.key and tc == target.key + 15 * 60 * 1000
+                if exactOpening
+                    // Seasonal volume: first 15m versus earlier first-15m volumes, not versus late-session bars.
+                    float openingMean = array.size(openingVolumes) > 0 ? array.avg(openingVolumes) : na
+                    bool rvKnown = not na(v) and not na(openingMean) and openingMean > 0
+                    float openingRV = rvKnown ? v / openingMean : 1
+                    int volClass = not rvKnown ? 1 : openingRV >= spike ? 2 : openingRV >= 1.2 ? 1 : 0
+                    int openingSign = f_sign(c - o)
+                    int group = f_sign(target.body) * 9 + openingSign * 3 + volClass
+                    int broad = 27 + openingSign
+                    float ctx = useContext ? 1 : 0
+                    float vol = useVolume ? 1 : 0
+                    float stk = useStress ? 1 : 0
+                    float trend = f_div(daily.fast - daily.slow, daily.atr)
+                    array<float> x = array.from(1.0, ctx * daily.body, vol * daily.flow, vol * daily.tailFlow, vol * f_logrv(daily.tailRV), vol * f_logrv(daily.rv), ctx * weekly.body, ctx * vol * weekly.flow, ctx * monthly.body, ctx * vol * monthly.flow, f_clip(f_div(c - o, a)), f_clip(f_div(o - daily.prevC, daily.atr)), vol * f_logrv(openingRV), clv, stk * stress, stk * daily.stress, ctx * f_clip(trend), f_logrv(daily.volRegime), vol * daily.flow * (1 - math.abs(daily.body)), vol * (rvKnown ? 1.0 : 0.0), ctx * f_clip(f_div(c - daily.prevC, daily.atr)), ctx * vol * f_logrv(weekly.rv), ctx * vol * f_logrv(monthly.rv), ctx * vol * weekly.tailFlow, ctx * vol * monthly.tailFlow)
+                    int totalN = f_n(counts, 30)
+                    int useGroup = f_n(counts, group) >= minGroup ? group : f_n(counts, broad) >= minGroup ? broad : 30
+                    usedN := f_n(counts, useGroup)
+                    array<float> base = array.new_float(3)
+                    array<float> quant = array.new_float(3)
+                    for k = 0 to 2
+                        float globalP = (array.get(counts, 90 + k) + 1.0) / (totalN + 3.0)
+                        array.set(base, k, globalP)
+                        float qp = useGroup == 30 ? globalP : (array.get(counts, useGroup * 3 + k) + priorWeight * globalP) / (usedN + priorWeight)
+                        array.set(quant, k, qp)
+                    array<float> ml = f_softmax(weights, x)
+                    mlActive := useML and learned >= mlWarm
+                    float mix = mlActive ? mlWeight : 0
+                    array<float> prediction = array.new_float(3)
+                    for k = 0 to 2
+                        array.set(prediction, k, (1 - mix) * array.get(quant, k) + mix * array.get(ml, k))
+                    pDown := array.get(prediction, 0)
+                    pUp := array.get(prediction, 2)
+                    bool ready = totalN >= minSamples and daily.valid and target.valid
+                    bool volumeOK = not volumeFilter or (rvKnown and openingRV >= minRV)
+                    bool longOK = volumeOK and (not trendFilter or trend > 0) and (not priceFilter or c > o)
+                    bool shortOK = volumeOK and (not trendFilter or trend < 0) and (not priceFilter or c < o)
+                    forecastSide := ready and pUp >= threshold and longOK ? 1 : ready and pDown >= threshold and shortOK ? -1 : 0
+                    reason := not ready ? "Aquecimento: " + str.tostring(totalN) + "/" + str.tostring(minSamples) : forecastSide != 0 ? "Confirmado aos 15m" : not volumeOK ? "Filtro de volume" : math.max(pUp, pDown) < threshold ? "Probabilidade abaixo do mínimo" : "Filtro direcional"
+                    int priorDir = target.body > 0 ? 1 : target.body < 0 ? -1 : 0
+                    regime := forecastSide == 0 ? "Sem sinal" : priorDir == forecastSide ? "Continuação" : priorDir != 0 ? "Reversão" : "Novo viés"
+                    issueTime := tc
+                    issuePrice := c
+                    issueATR := math.max(nz(a, h - l), syminfo.mintick)
+                    firstHigh := h
+                    firstLow := l
+                    evidence := "RV abertura " + (rvKnown ? str.tostring(openingRV, "#.00") + "x" : "n/d") + " | RV D anterior " + str.tostring(daily.rv, "#.00") + "x\nFluxo estimado D " + f_pct(daily.flow) + " | final D " + f_pct(daily.tailFlow) + "\nFluxo W " + f_pct(weekly.flow) + " | M " + f_pct(monthly.flow) + "\nEstresse 15m: " + str.tostring(stress, "#.00") + " (proxy OHLCV)"
+                    frozenVolumeInfo := daily.prevVolumeOK ? str.tostring(daily.rv, "#.00") + "x | fluxo " + f_pct(daily.flow) : "Sem volume válido"
+                    // Train only when this complete target has resolved, including warm-up forecasts.
+                    if daily.valid and target.valid
+                        pendingX := array.copy(x)
+                        pendingP := array.copy(prediction)
+                        pendingBase := array.copy(base)
+                        pendingKey := target.key
+                        pendingGroup := group
+                        pendingBroad := broad
+                        pendingReference := objective == "Abertura do período" ? o : c
+                        pendingEntry := c
+                        pendingSide := forecastSide
+                        pendingEvaluable := ready
+                    if not na(v) and v > 0
+                        array.push(openingVolumes, v)
+                        if array.size(openingVolumes) > 20
+                            array.shift(openingVolumes)
+                    if forecastSide != 0
+                        buyEvent := forecastSide == 1
+                        sellEvent := forecastSide == -1
+                        eventTime := tc
+                        eventY := c - forecastSide * issueATR * 0.2
+                        eventTip := (forecastSide == 1 ? "BUY" : "SELL") + " · " + horizon + " · " + regime + "\nP alta " + f_pct(pUp) + " | P baixa " + f_pct(pDown) + "\nAlvo: fechamento versus " + objective + "\nConfirmação: " + str.format_time(tc, "yyyy-MM-dd HH:mm", syminfo.timezone) + " " + syminfo.timezone + "\nPreço de referência aos 15m: " + str.tostring(c, format.mintick) + "\nAmostra de contexto: " + str.tostring(usedN) + " | total: " + str.tostring(totalN) + "\n" + evidence + "\nEstimativa não calibrada / não garante lucro."
+
+// Frozen Y coordinate: never use the unfinished parent bar's evolving high or low.
+plotshape(buyEvent ? eventY : na, title="BUY · previsão 15m", style=shape.triangleup, location=location.absolute, color=buyColor, size=size.tiny)
+plotshape(sellEvent ? eventY : na, title="SELL · previsão 15m", style=shape.triangledown, location=location.absolute, color=sellColor, size=size.tiny)
+if showTips and (buyEvent or sellEvent)
+    // Invisible text anchor at the same location; no additional visible buy/sell label.
+    label tip = label.new(bar_index, eventY, " ", style=label.style_none, textcolor=color.new(color.white, 100), size=size.small, tooltip=eventTip)
+    array.push(tips, tip)
+    if array.size(tips) > keepTips
+        label.delete(array.shift(tips))
+color stateColor = forecastSide == 1 ? buyColor : forecastSide == -1 ? sellColor : neutralColor
+plot(showLevels ? periodOpen : na, "Abertura do período", color=stateColor, style=plot.style_stepline)
+plot(showLevels ? firstHigh : na, "Máxima dos 15m", color=color.new(buyColor, 60), style=plot.style_stepline)
+plot(showLevels ? firstLow : na, "Mínima dos 15m", color=color.new(sellColor, 60), style=plot.style_stepline)
+
+// Alerts can trigger while the chart candle is OPEN, but only after the source 15m closed.
+// Historical plotshape is located on its enclosing chart bar, not at that bar's opening.
+bool timely = barstate.isrealtime and not na(eventTime) and timenow >= eventTime and timenow - eventTime <= alertDelay * 60000
+alertcondition(buyEvent and timely, "BUY · Horizon 15", "BUY confirmado após os primeiros 15 minutos · {{ticker}}")
+alertcondition(sellEvent and timely, "SELL · Horizon 15", "SELL confirmado após os primeiros 15 minutos · {{ticker}}")
+varip int lastAlertTime = na
+if dynamicAlerts and timely and (buyEvent or sellEvent) and (na(lastAlertTime) or eventTime != lastAlertTime)
+    alert(eventTip, alert.freq_once_per_bar)
+    lastAlertTime := eventTime
+
+var table panel = table.new(position.top_right, 2, 12, bgcolor=color.new(panelColor, 8), frame_color=color.new(buyColor, 65), frame_width=1)
+if barstate.islast and showTable
+    bool waiting = barstate.isrealtime and timenow < time(horizon) + 15 * 60000
+    string status = waiting ? "Aguardando fechar os primeiros 15m" : available == 0 ? "Sem intrabarras disponíveis" : reason
+    table.cell(panel, 0, 0, "TALENTA ◈ HORIZON 15", text_color=buyColor, text_size=size.small)
+    table.cell(panel, 1, 0, horizon + " · QUANT / ML", text_color=color.white, text_size=size.small)
+    table.cell(panel, 0, 1, "Estado", text_color=neutralColor)
+    table.cell(panel, 1, 1, status, text_color=stateColor, text_size=size.small)
+    table.cell(panel, 0, 2, "P alta / baixa", text_color=neutralColor)
+    table.cell(panel, 1, 2, waiting ? "— / —" : f_pct(pUp) + " / " + f_pct(pDown), text_color=stateColor)
+    table.cell(panel, 0, 3, "Contexto", text_color=neutralColor)
+    table.cell(panel, 1, 3, regime + " | " + (mlActive ? "Quant + ML" : "Quant"), text_color=color.white)
+    table.cell(panel, 0, 4, "Confirmado em", text_color=neutralColor)
+    table.cell(panel, 1, 4, na(issueTime) ? "—" : str.format_time(issueTime, "dd/MM HH:mm", syminfo.timezone), text_color=color.white)
+    table.cell(panel, 0, 5, "Aprendidos / contexto", text_color=neutralColor)
+    table.cell(panel, 1, 5, str.tostring(learned) + " / " + str.tostring(usedN), text_color=color.white)
+    table.cell(panel, 0, 6, "Acerto do alvo · sinais", text_color=neutralColor)
+    table.cell(panel, 1, 6, (selected > 0 ? f_pct(float(hits) / selected) : "—") + " | n=" + str.tostring(selected), text_color=color.white)
+    table.cell(panel, 0, 7, "Direção após 15m · bruta", text_color=neutralColor)
+    table.cell(panel, 1, 7, selected > 0 ? f_pct(float(profitable) / selected) : "—", text_color=color.white)
+    table.cell(panel, 0, 8, "Brier / base · menor melhor", text_color=neutralColor)
+    table.cell(panel, 1, 8, tested > 0 ? str.tostring(brierSum / tested, "#.000") + " / " + str.tostring(baselineSum / tested, "#.000") : "Sem avaliação", text_color=color.white)
+    table.cell(panel, 0, 9, "Volume D anterior", text_color=neutralColor)
+    table.cell(panel, 1, 9, frozenVolumeInfo, text_color=color.white)
+    table.cell(panel, 0, 10, "Referência prevista", text_color=neutralColor)
+    table.cell(panel, 1, 10, objective, text_color=color.white, text_size=size.small)
+    table.cell(panel, 0, 11, "OHLCV ≠ liquidações reais", text_color=neutralColor, text_size=size.tiny)
+    table.cell(panel, 1, 11, "Amostra limitada às intrabarras", text_color=neutralColor, text_size=size.tiny)

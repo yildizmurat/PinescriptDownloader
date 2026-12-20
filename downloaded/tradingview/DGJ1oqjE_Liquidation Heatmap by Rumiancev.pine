@@ -1,0 +1,467 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0
+// https://mozilla.org/MPL/2.0/
+// © Rumiancev
+// Improved version
+
+//@version=5
+indicator("Liquidation Heatmap by Rumiancev 0.2", overlay=true, max_boxes_count=500, max_lines_count=1, max_labels_count=1, max_bars_back=5000)
+
+//──────────────────────────────────────────────────────────────────────────────
+// INPUTS
+//──────────────────────────────────────────────────────────────────────────────
+groupSrc = "Source"
+srcMode = input.string("OI", "Source Mode", options=["AUTO","VOL","OI"], group=groupSrc, tooltip="AUTO: uses OI delta if available, otherwise Volume.\nVOL: volume only.\nOI: futures Open Interest delta.")
+oiOverride = input.string("", "OI Symbol Override", group=groupSrc, tooltip="Examples:\nBINANCE:BTCUSDT.P_OI\nBYBIT:BTCUSDT.P_OI")
+autoOiExchange = input.string("BINANCE", "Auto OI Exchange", options=["BINANCE","BYBIT"], group=groupSrc)
+autoOiQuote = input.string("USDT", "Auto OI Quote", options=["USDT","USD"], group=groupSrc)
+oiAttribution = input.string("Aggressive", "OI Attribution Mode", options=["Aggressive","Conservative"], group=groupSrc, tooltip="Aggressive: OI expansion builds new zones; OI contraction still contributes reduced weight.\nConservative: OI contraction does not build new zones.")
+
+groupEvent = "Event (Spike) Filter"
+lookback  = input.int(100, "Spike Lookback", minval=20, maxval=2000, group=groupEvent)
+sens      = input.int(10, "Sensitivity (1=more, 20=less)", minval=1, maxval=20, group=groupEvent)
+spikeMethod = input.string("ZScore", "Spike Method", options=["ZScore","EMA ZScore","Average Multiple"], group=groupEvent)
+useWicks  = input.bool(true, "Use high/low for touch test", group=groupEvent)
+minBarGap = input.int(0, "Min bars between events (0=off)", minval=0, maxval=500, group=groupEvent, tooltip="Debounce: prevents creating clusters too frequently.")
+
+groupLevels = "Liquidation Levels (bins)"
+refPL = input.string("close", "Reference Price", options=["open","close","oc2","hl2","hlc3","ohlc4","hlcc4"], group=groupLevels)
+lev1  = input.int(100, "Leverage 1", minval=0, group=groupLevels)
+lev2  = input.int(50,  "Leverage 2", minval=0, group=groupLevels)
+lev3  = input.int(25,  "Leverage 3", minval=0, group=groupLevels)
+
+scaleTicks = input.int(600, "Bin Scale (ticks)", minval=10, maxval=50000, group=groupLevels, tooltip="Bin height = syminfo.mintick * scaleTicks. Larger = fewer, thicker bins.")
+extendBars = input.int(100, "Extend (bars)", minval=10, maxval=2000, group=groupLevels)
+storage    = input.int(240, "Max active bins per side", minval=20, maxval=260, group=groupLevels, tooltip="Active long bins + active short bins. Frozen bins stay on chart but stop updating.")
+dispPct = input.float(20, "Dispersion (%)", minval=0, maxval=100, step=1, group=groupLevels, tooltip="Splits part of flow to opposite side to mimic mixed positioning.") / 100.0
+
+localOnly = input.bool(false, "Keep only local range bins", group=groupLevels, tooltip="Deletes active bins far away from recent range.")
+localBars = input.int(250, "Local range lookback", minval=50, maxval=2000, group=groupLevels)
+
+evictionMode = input.string("Weakest", "Eviction Mode", options=["Oldest","Weakest","Farthest"], group=groupLevels, tooltip="Which active bin to remove when storage limit is reached.")
+weightMode = input.string("Raw", "Weight Normalization", options=["Raw","Relative to Average","Positive ZScore"], group=groupLevels, tooltip="Normalizes flow before assigning weight to bins.")
+
+groupVis = "Visual"
+topColor = input.color(color.rgb(187, 255, 0), "High density", group=groupVis)
+btmColor = input.color(#228B22, "Low density", group=groupVis)
+frozenAlpha = input.int(80, "Frozen alpha (0..100)", minval=0, maxval=100, group=groupVis)
+showLegend = input.bool(false, "Show legend", group=groupVis)
+showSpikeMarker = input.bool(false, "Show spike marker (debug)", group=groupVis)
+
+//──────────────────────────────────────────────────────────────────────────────
+// HELPERS
+//──────────────────────────────────────────────────────────────────────────────
+f_gSRC(_s) =>
+    float out = close
+    if _s == "open"
+        out := open
+    else if _s == "close"
+        out := close
+    else if _s == "hl2"
+        out := hl2
+    else if _s == "oc2"
+        out := math.avg(open, close)
+    else if _s == "hlc3"
+        out := hlc3
+    else if _s == "ohlc4"
+        out := ohlc4
+    else
+        out := hlcc4
+    out
+
+f_liq_price(_ref, _lev, _isLongSide) =>
+    float out = na
+    if _lev > 0
+        if _isLongSide
+            out := _ref * (1.0 - 1.0 / _lev)
+        else
+            out := _ref * (1.0 + 1.0 / _lev)
+    out
+
+f_step() =>
+    syminfo.mintick * scaleTicks
+
+f_bin_id(_price) =>
+    step = f_step()
+    int(math.floor(_price / step))
+
+f_bin_extremes_from_id(_id) =>
+    step = f_step()
+    btm = float(_id) * step
+    top = btm + step
+    [top, btm]
+
+f_grad(_w, _maxW) =>
+    color out = color.new(btmColor, 85)
+    if _maxW > 0
+        out := color.from_gradient(_w, 0.0, _maxW, color.new(btmColor, 85), color.new(topColor, 15))
+    out
+
+f_touches(_top, _btm) =>
+    hi = useWicks ? high : close
+    lo = useWicks ? low  : close
+    hi > _btm and lo < _top
+
+f_maxW(_wArr) =>
+    float mx = 0.0
+    if array.size(_wArr) > 0
+        for i = 0 to array.size(_wArr) - 1
+            mx := math.max(mx, array.get(_wArr, i))
+    mx
+
+f_find_min_w_idx(_wArr) =>
+    int idx = 0
+    if array.size(_wArr) > 0
+        float mn = array.get(_wArr, 0)
+        if array.size(_wArr) > 1
+            for i = 1 to array.size(_wArr) - 1
+                v = array.get(_wArr, i)
+                if v < mn
+                    mn := v
+                    idx := i
+    idx
+
+f_find_farthest_idx(_bArr) =>
+    int idx = 0
+    float far = -1.0
+    if array.size(_bArr) > 0
+        for i = 0 to array.size(_bArr) - 1
+            bb = array.get(_bArr, i)
+            mid = (box.get_top(bb) + box.get_bottom(bb)) * 0.5
+            d = math.abs(mid - close)
+            if d > far
+                far := d
+                idx := i
+    idx
+
+f_pick_eviction_idx(_wArr, _bArr) =>
+    int idx = 0
+    if evictionMode == "Oldest"
+        idx := 0
+    else if evictionMode == "Weakest"
+        idx := f_find_min_w_idx(_wArr)
+    else
+        idx := f_find_farthest_idx(_bArr)
+    idx
+
+f_update_colors(_wArr, _bArr) =>
+    if array.size(_wArr) > 0 and array.size(_bArr) > 0
+        mx = f_maxW(_wArr)
+        for i = 0 to array.size(_wArr) - 1
+            ww = array.get(_wArr, i)
+            bb = array.get(_bArr, i)
+            col = f_grad(ww, mx)
+            box.set_bgcolor(bb, col)
+            box.set_border_color(bb, col)
+
+f_add_bin(_ids, _wArr, _bArr, _binId, _weight) =>
+    int changed = 0
+    if _weight > 0 and not na(_binId)
+        idx = array.indexof(_ids, _binId)
+        [top, btm] = f_bin_extremes_from_id(_binId)
+
+        if idx >= 0
+            newW = array.get(_wArr, idx) + _weight
+            array.set(_wArr, idx, newW)
+            bb = array.get(_bArr, idx)
+            box.set_right(bb, bar_index + extendBars)
+            changed := 1
+        else
+            if array.size(_ids) >= storage
+                killIdx = f_pick_eviction_idx(_wArr, _bArr)
+                old = array.get(_bArr, killIdx)
+                box.delete(old)
+                array.remove(_ids, killIdx)
+                array.remove(_wArr, killIdx)
+                array.remove(_bArr, killIdx)
+
+            col = f_grad(_weight, _weight)
+            bb = box.new(bar_index, top, bar_index + extendBars, btm, border_color=col, bgcolor=col, border_width=1)
+            array.push(_ids, _binId)
+            array.push(_wArr, _weight)
+            array.push(_bArr, bb)
+            changed := 1
+    changed
+
+f_freeze_touched(_ids, _wArr, _bArr) =>
+    int frozenN = 0
+    if array.size(_ids) > 0 and array.size(_bArr) > 0
+        for i = array.size(_ids) - 1 to 0
+            bb  = array.get(_bArr, i)
+            top = box.get_top(bb)
+            btm = box.get_bottom(bb)
+            if f_touches(top, btm)
+                box.set_right(bb, bar_index)
+                box.set_bgcolor(bb, color.new(chart.fg_color, frozenAlpha))
+                box.set_border_color(bb, color.new(chart.fg_color, frozenAlpha))
+                box.set_border_style(bb, line.style_dotted)
+
+                array.remove(_ids, i)
+                array.remove(_wArr, i)
+                array.remove(_bArr, i)
+                frozenN += 1
+    frozenN
+
+f_extend_active(_bArr) =>
+    if array.size(_bArr) > 0
+        for i = 0 to array.size(_bArr) - 1
+            bb = array.get(_bArr, i)
+            box.set_right(bb, bar_index + extendBars)
+
+f_local_trim(_ids, _wArr, _bArr) =>
+    int changed = 0
+    if localOnly and array.size(_ids) > 0 and array.size(_bArr) > 0
+        hi = ta.highest(high, localBars)
+        lo = ta.lowest(low, localBars)
+        for i = array.size(_ids) - 1 to 0
+            bb  = array.get(_bArr, i)
+            top = box.get_top(bb)
+            btm = box.get_bottom(bb)
+            outside = top < lo or btm > hi
+            if outside
+                box.delete(bb)
+                array.remove(_ids, i)
+                array.remove(_wArr, i)
+                array.remove(_bArr, i)
+                changed := 1
+    changed
+
+//──────────────────────────────────────────────────────────────────────────────
+// SOURCE: OI (delta) + VOL fallback
+//──────────────────────────────────────────────────────────────────────────────
+base = syminfo.basecurrency
+autoOiSym = autoOiExchange + ":" + base + autoOiQuote + ".P_OI"
+oiSym = str.length(oiOverride) > 0 ? oiOverride : autoOiSym
+
+oiClose = request.security(oiSym, timeframe.period, close, ignore_invalid_symbol=true)
+oiDelta = oiClose - nz(oiClose[1])
+haveOI  = not na(oiClose) and not na(oiDelta)
+
+refP = f_gSRC(refPL)
+
+bool useOI = false
+if srcMode == "OI"
+    useOI := true
+else if srcMode == "VOL"
+    useOI := false
+else
+    useOI := haveOI
+
+rawStream = useOI ? oiDelta : volume
+streamAbs = math.abs(rawStream)
+
+//──────────────────────────────────────────────────────────────────────────────
+// SPIKE ENGINE
+//──────────────────────────────────────────────────────────────────────────────
+thr = 1.0 + (sens - 1) * (2.0 / 19.0)
+
+muSma = ta.sma(streamAbs, lookback)
+muEma = ta.ema(streamAbs, lookback)
+sd    = ta.stdev(streamAbs, lookback)
+
+zSma = sd > 0 ? (streamAbs - muSma) / sd : 0.0
+zEma = sd > 0 ? (streamAbs - muEma) / sd : 0.0
+avgMult = muSma > 0 ? streamAbs / muSma : 0.0
+
+float metric = na
+if spikeMethod == "ZScore"
+    metric := zSma
+else if spikeMethod == "EMA ZScore"
+    metric := zEma
+else
+    metric := avgMult
+
+bool isMetricSpike = false
+if spikeMethod == "Average Multiple"
+    isMetricSpike := metric > (1.0 + thr * 0.5)
+else
+    isMetricSpike := metric > thr
+
+var int lastEventBar = na
+canEvent = na(lastEventBar) ? true : (minBarGap <= 0 ? true : (bar_index - lastEventBar >= minBarGap))
+
+isSpike = canEvent and isMetricSpike
+if isSpike
+    lastEventBar := bar_index
+
+//──────────────────────────────────────────────────────────────────────────────
+// WEIGHT NORMALIZATION
+//──────────────────────────────────────────────────────────────────────────────
+float normW = na
+if weightMode == "Raw"
+    normW := streamAbs
+else if weightMode == "Relative to Average"
+    normW := muSma > 0 ? streamAbs / muSma : 0.0
+else
+    normW := math.max(0.0, zSma)
+
+w = na(normW) ? 0.0 : normW
+
+//──────────────────────────────────────────────────────────────────────────────
+// FLOW ATTRIBUTION
+//──────────────────────────────────────────────────────────────────────────────
+float longW = 0.0
+float shortW = 0.0
+
+if useOI
+    priceUp = close >= close[1]
+    oiUp = oiDelta >= 0
+
+    if oiUp
+        if priceUp
+            longW := w * (1.0 - dispPct)
+            shortW := w * dispPct
+        else
+            shortW := w * (1.0 - dispPct)
+            longW := w * dispPct
+    else
+        if oiAttribution == "Aggressive"
+            if priceUp
+                shortW := w * 0.50
+                longW := w * dispPct * 0.25
+            else
+                longW := w * 0.50
+                shortW := w * dispPct * 0.25
+        else
+            longW := 0.0
+            shortW := 0.0
+else
+    isUp = close >= open
+    mainFrac = 1.0 - dispPct
+    altFrac  = dispPct
+    if isUp
+        longW := w * mainFrac
+        shortW := w * altFrac
+    else
+        longW := w * altFrac
+        shortW := w * mainFrac
+
+//──────────────────────────────────────────────────────────────────────────────
+// DATA STRUCTS
+//──────────────────────────────────────────────────────────────────────────────
+var int[]   L_ids = array.new_int()
+var float[] L_w   = array.new_float()
+var box[]   L_box = array.new_box()
+
+var int[]   S_ids = array.new_int()
+var float[] S_w   = array.new_float()
+var box[]   S_box = array.new_box()
+
+var int frozenCount = 0
+var bool dirtyL = false
+var bool dirtyS = false
+
+//──────────────────────────────────────────────────────────────────────────────
+// BUILD LEVELS ON EVENT
+//──────────────────────────────────────────────────────────────────────────────
+if isSpike
+    lp1 = f_liq_price(refP, lev1, true)
+    lp2 = f_liq_price(refP, lev2, true)
+    lp3 = f_liq_price(refP, lev3, true)
+
+    sp1 = f_liq_price(refP, lev1, false)
+    sp2 = f_liq_price(refP, lev2, false)
+    sp3 = f_liq_price(refP, lev3, false)
+
+    levCount = (lev1 > 0 ? 1 : 0) + (lev2 > 0 ? 1 : 0) + (lev3 > 0 ? 1 : 0)
+
+    perLevLong  = levCount > 0 ? (longW / levCount) : 0.0
+    perLevShort = levCount > 0 ? (shortW / levCount) : 0.0
+
+    if lev1 > 0
+        id1 = f_bin_id(lp1)
+        add1 = f_add_bin(L_ids, L_w, L_box, id1, perLevLong)
+        if add1 > 0
+            dirtyL := true
+
+        id2 = f_bin_id(sp1)
+        add2 = f_add_bin(S_ids, S_w, S_box, id2, perLevShort)
+        if add2 > 0
+            dirtyS := true
+
+    if lev2 > 0
+        id3 = f_bin_id(lp2)
+        add3 = f_add_bin(L_ids, L_w, L_box, id3, perLevLong)
+        if add3 > 0
+            dirtyL := true
+
+        id4 = f_bin_id(sp2)
+        add4 = f_add_bin(S_ids, S_w, S_box, id4, perLevShort)
+        if add4 > 0
+            dirtyS := true
+
+    if lev3 > 0
+        id5 = f_bin_id(lp3)
+        add5 = f_add_bin(L_ids, L_w, L_box, id5, perLevLong)
+        if add5 > 0
+            dirtyL := true
+
+        id6 = f_bin_id(sp3)
+        add6 = f_add_bin(S_ids, S_w, S_box, id6, perLevShort)
+        if add6 > 0
+            dirtyS := true
+
+//──────────────────────────────────────────────────────────────────────────────
+// UPDATE
+//──────────────────────────────────────────────────────────────────────────────
+f_extend_active(L_box)
+f_extend_active(S_box)
+
+frL = f_freeze_touched(L_ids, L_w, L_box)
+frS = f_freeze_touched(S_ids, S_w, S_box)
+
+if frL > 0
+    dirtyL := true
+if frS > 0
+    dirtyS := true
+
+frozenCount += frL + frS
+
+trimL = f_local_trim(L_ids, L_w, L_box)
+trimS = f_local_trim(S_ids, S_w, S_box)
+
+if trimL > 0
+    dirtyL := true
+if trimS > 0
+    dirtyS := true
+
+if dirtyL
+    f_update_colors(L_w, L_box)
+    dirtyL := false
+
+if dirtyS
+    f_update_colors(S_w, S_box)
+    dirtyS := false
+
+//──────────────────────────────────────────────────────────────────────────────
+// LEGEND
+//──────────────────────────────────────────────────────────────────────────────
+if showLegend and barstate.islast
+    var table leg = table.new(position.middle_right, 1, 12)
+    table.clear(leg, 0, 0, 0, 11)
+
+    lmx = f_maxW(L_w)
+    smx = f_maxW(S_w)
+    mx = math.max(lmx, smx)
+
+    modeTxt = useOI ? "OI" : "VOL"
+
+    table.cell(leg, 0, 0, "Est. Liq Map (" + modeTxt + ")", text_color=chart.fg_color, bgcolor=color.new(color.black, 100))
+    table.cell(leg, 0, 1, "Spike > " + str.tostring(thr, format.mintick), text_color=color.new(chart.fg_color, 20), bgcolor=color.new(color.black, 100))
+    table.cell(leg, 0, 2, "Long bins: " + str.tostring(array.size(L_ids)), text_color=chart.fg_color, bgcolor=color.new(color.black, 100))
+    table.cell(leg, 0, 3, "Short bins: " + str.tostring(array.size(S_ids)), text_color=chart.fg_color, bgcolor=color.new(color.black, 100))
+    table.cell(leg, 0, 4, "Frozen: " + str.tostring(frozenCount), text_color=chart.fg_color, bgcolor=color.new(color.black, 100))
+
+    for i = 0 to 6
+        wv = mx * (6 - i) / 6.0
+        col = f_grad(wv, mx)
+        labelTxt = ""
+        if i == 0
+            labelTxt := "MAX"
+        else if i == 6
+            labelTxt := "MIN"
+        table.cell(leg, 0, i + 5, labelTxt, bgcolor=col, text_color=chart.fg_color)
+
+//──────────────────────────────────────────────────────────────────────────────
+// DEBUG
+//──────────────────────────────────────────────────────────────────────────────
+plotchar(showSpikeMarker and isSpike ? 1 : na, title="Spike", char="•", location=location.top, size=size.tiny, color=color.new(chart.fg_color, 0))

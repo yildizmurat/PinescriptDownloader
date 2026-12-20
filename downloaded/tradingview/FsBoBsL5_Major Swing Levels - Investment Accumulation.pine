@@ -1,0 +1,390 @@
+//@version=6
+// ─────────────────────────────────────────────────────────────────────────────
+// Major Swing Levels — INDICATOR
+// Same level logic as the "Major Swing Levels" strategy, without orders:
+//   • Major lows / highs are marked once price breaks out of a consolidation and a new
+//     consolidation forms, including the fake-out (CHoCH then new high) case.
+//   • Levels are mitigated the first time price trades through them.
+//   • Same-side entries must be at least N × ATR apart. Closer levels are drawn dotted ("no order").
+//   • Big doji at the swing candle → extra entry at a fib of the WICK only.
+//   • A paper position is simulated: buys fill at major lows, sells fill at major highs
+//     only above the average price. Long-only by default, so it never goes short.
+//   • Alerts (JSON): level armed (place your limit) and simulated fills.
+// ─────────────────────────────────────────────────────────────────────────────
+indicator("Major Swing Levels", shorttitle = "MSL", overlay = true,
+     max_lines_count = 500, max_labels_count = 500)
+
+// ───── Inputs ────────────────────────────────────────────────────────────────
+G_S = "Structure"
+pivLeft     = input.int(2, "Swing left bars", minval = 1, group = G_S)
+pivRight    = input.int(2, "Swing right bars (confirmation lag)", minval = 1, group = G_S)
+breakSrc    = input.string("Close", "Breakout confirmed by", options = ["Close", "Wick"], group = G_S)
+atrLen      = input.int(14, "ATR length", minval = 1, group = G_S)
+spacingMult = input.float(1.0, "Min distance between same-side entries (× ATR)", minval = 0, step = 0.25, group = G_S)
+maxActive   = input.int(20, "Max active levels per side", minval = 1, group = G_S)
+
+G_T = "Paper position"
+MODE_LONG = "Long only (sells only reduce longs)"
+MODE_BOTH = "Long and short"
+sideMode  = input.string(MODE_LONG, "Mode", options = [MODE_LONG, MODE_BOTH], group = G_T)
+qtyIn    = input.float(0, "Qty per level (0 = auto)", minval = 0, group = G_T,
+     tooltip = "0 = auto: 1 for futures, 100 for stocks/ETFs. Any other number overrides it.")
+unitQty  = qtyIn > 0 ? qtyIn : (syminfo.type == "stock" or syminfo.type == "fund" or syminfo.type == "dr") ? 100.0 : 1.0
+maxUnits  = input.int(2, "Max levels held at once", minval = 1, group = G_T)
+useSells  = input.bool(true, "Sell at major swing highs", group = G_T)
+sellSize  = input.string("One level's qty", "Sell size", options = ["One level's qty", "Whole long position"], group = G_T)
+avgBufAtr = input.float(0.0, "Sell must be above avg price by (× ATR)", minval = 0, step = 0.25, group = G_T)
+
+G_D = "Big doji at the swing candle"
+useDoji    = input.bool(true, "Add a fib entry inside a big swing doji", group = G_D)
+dojiAtr    = input.float(1.5, "Min candle range (× ATR)", minval = 0.1, step = 0.1, group = G_D)
+dojiBody   = input.float(35, "Max body (% of range)", minval = 1, maxval = 100, group = G_D)
+dojiWick   = input.float(30, "Min rejection wick (% of range)", minval = 0, maxval = 100, group = G_D)
+fibEntry   = input.float(0.5, "Entry at wick fib", minval = 0, maxval = 1, step = 0.05, group = G_D)
+fibSpacing = input.bool(true, "Doji entry also obeys the ATR distance rule", group = G_D)
+showFib    = input.bool(true, "Draw wick fib on qualifying doji", group = G_D)
+fibLen     = input.int(40, "Fib line length (bars)", minval = 5, maxval = 400, group = G_D)
+
+G_V = "Visuals & alerts"
+colBuy     = input.color(color.new(#26a69a, 0), "Active buy level", group = G_V)
+colSell    = input.color(color.new(#ef5350, 0), "Active sell level", group = G_V)
+colMit     = input.color(color.new(color.white, 30), "Mitigated level", group = G_V)
+colSkip    = input.color(color.new(color.gray, 20), "Marked, no order", group = G_V)
+showLabels = input.bool(true, "Level labels", group = G_V)
+showFills  = input.bool(true, "Buy / sell markers", group = G_V)
+showHeld   = input.bool(false, "Mark sells held back (below avg)", group = G_V)
+showAvg    = input.bool(false, "Average price line", group = G_V)
+showTable  = input.bool(true, "Position table", group = G_V)
+showRange  = input.bool(false, "Plot consolidation top / bottom", group = G_V)
+alertArm   = input.bool(true, "alert() when a level is armed", group = G_V)
+alertFill  = input.bool(true, "alert() on simulated buy / sell", group = G_V)
+
+// ───── Types & state ─────────────────────────────────────────────────────────
+type Swing
+    int   bar
+    float o
+    float h
+    float l
+    float c
+    float a
+
+type Level
+    string id
+    float  price
+    bool   isBuy
+    bool   isFib
+    bool   hasOrder
+    int    swingBar
+    int    armBar
+    line   ln
+    label  lb
+
+var array<Level> levels = array.new<Level>()
+var array<float> lotPx  = array.new<float>()     // open paper lots (FIFO), all the same sign
+var array<float> lotQty = array.new<float>()
+var array<float> stats  = array.from(0.0, 0.0, 0.0)   // realized pts, buys, sells
+array<bool> ev = array.new<bool>(4, false)            // this bar: armed buy, armed sell, filled buy, filled sell
+
+atrV     = ta.atr(atrLen)
+longOnly = sideMode == MODE_LONG
+ph       = ta.pivothigh(high, pivLeft, pivRight)
+pl       = ta.pivotlow(low, pivLeft, pivRight)
+pivBar   = bar_index - pivRight
+
+// ───── Paper position helpers ────────────────────────────────────────────────
+f_pos() =>
+    float q   = 0.0
+    float cst = 0.0
+    for [i, lq] in lotQty
+        q   += lq
+        cst += lotPx.get(i) * math.abs(lq)
+    float aq = math.abs(q)
+    [q, aq > 0 ? cst / aq : na]
+
+// dq > 0 buy, dq < 0 sell; closes opposite lots FIFO, books realized points
+f_trade(float dq, float px) =>
+    float rem = dq
+    while rem != 0 and lotQty.size() > 0 and math.sign(lotQty.get(0)) != math.sign(rem)
+        float lq     = lotQty.get(0)
+        float closed = math.min(math.abs(lq), math.abs(rem))
+        stats.set(0, stats.get(0) + (px - lotPx.get(0)) * closed * math.sign(lq))
+        if math.abs(lq) <= math.abs(rem)
+            rem += lq
+            lotQty.shift()
+            lotPx.shift()
+        else
+            lotQty.set(0, lq + rem)
+            rem := 0.0
+    if rem != 0
+        lotQty.push(rem)
+        lotPx.push(px)
+    stats.set(dq > 0 ? 1 : 2, stats.get(dq > 0 ? 1 : 2) + 1)
+
+f_msg(string action, float q, float p, string id) =>
+    '{"action":"' + action + '","symbol":"' + syminfo.ticker + '","qty":' + str.tostring(q) +
+     ',"price":' + str.tostring(p) + ',"level":"' + id + '"}'
+
+// closer than dist to a pending same-side level or an open same-side paper lot
+f_tooClose(float p, bool isBuy, float dist) =>
+    bool res = false
+    for lv in levels
+        if lv.isBuy == isBuy and lv.hasOrder and math.abs(lv.price - p) < dist
+            res := true
+    for [i, lq] in lotQty
+        if (isBuy ? lq > 0 : lq < 0) and math.abs(lotPx.get(i) - p) < dist
+            res := true
+    res
+
+f_addLevel(float p, bool isBuy, bool isFib, bool hasOrder, int swingBar, string tag) =>
+    color c  = not hasOrder ? colSkip : isBuy ? colBuy : colSell
+    line  ln = line.new(swingBar, p, bar_index, p, color = c, width = isFib ? 1 : 2,
+                 style = hasOrder ? line.style_dashed : line.style_dotted)
+    label lb = showLabels ? label.new(bar_index, p, tag + (hasOrder ? "" : " (no order)"),
+                 style = label.style_label_left, color = color(na), textcolor = c, size = size.small) : na
+    string id = (isBuy ? "B" : "S") + (isFib ? "F" : "") + str.tostring(swingBar)
+    levels.push(Level.new(id = id, price = p, isBuy = isBuy, isFib = isFib, hasOrder = hasOrder,
+                 swingBar = swingBar, armBar = bar_index, ln = ln, lb = lb))
+    if hasOrder
+        ev.set(isBuy ? 0 : 1, true)
+        if alertArm
+            alert('{"event":"level_armed","side":"' + (isBuy ? "buy" : "sell") + '","symbol":"' + syminfo.ticker +
+                 '","price":' + str.tostring(p) + ',"level":"' + id + '"}', alert.freq_once_per_bar_close)
+
+// Wick-only fib: buy side 0 = low, 1 = body bottom; sell side 0 = high, 1 = body top
+f_drawFib(Swing s, bool isBuy) =>
+    float zero = isBuy ? s.l : s.h
+    float one  = isBuy ? math.min(s.o, s.c) : math.max(s.o, s.c)
+    for f in array.from(1.0, 0.75, 0.618, 0.5, 0.25, 0.0, -0.272)
+        float p = zero + (one - zero) * f
+        color c = f == 0.618 ? color.new(#e0b000, 0) : f == -0.272 ? color.new(color.green, 40) :
+                  (f == 1.0 or f == 0.0) ? color.new(color.gray, 30) : color.new(color.white, 10)
+        line.new(s.bar, p, s.bar + fibLen, p, color = c, width = 1)
+        label.new(s.bar + fibLen, p, str.tostring(f) + " (" + str.tostring(p, format.mintick) + ")",
+             style = label.style_label_left, color = color(na), textcolor = c, size = size.tiny)
+
+f_arm(Swing s, float extAfter, bool isBuy) =>
+    float p        = isBuy ? s.l : s.h
+    float dist     = spacingMult * atrV
+    bool  sideOn   = isBuy or useSells
+    bool  parentOk = not f_tooClose(p, isBuy, dist)
+    float rng  = s.h - s.l
+    float body = math.abs(s.c - s.o)
+    float wick = isBuy ? math.min(s.o, s.c) - s.l : s.h - math.max(s.o, s.c)
+    bool  isDoji = useDoji and not na(s.a) and rng >= dojiAtr * s.a and
+                   body <= dojiBody / 100.0 * rng and wick >= dojiWick / 100.0 * rng
+    float fp       = isBuy ? s.l + fibEntry * wick : s.h - fibEntry * wick
+    bool  fibAlive = na(extAfter) or (isBuy ? extAfter > fp : extAfter < fp)
+    bool  fibOk    = isDoji and fibAlive and (not fibSpacing or not f_tooClose(fp, isBuy, dist))
+    f_addLevel(p, isBuy, false, parentOk and sideOn, s.bar, isBuy ? "Major low" : "Major high")
+    if isDoji
+        if showFib
+            f_drawFib(s, isBuy)
+        if fibAlive
+            f_addLevel(fp, isBuy, true, fibOk and sideOn, s.bar, "Doji wick " + str.tostring(fibEntry))
+
+f_prune(bool isBuy) =>
+    int cnt = 0
+    for lv in levels
+        if lv.isBuy == isBuy
+            cnt += 1
+    while cnt > maxActive
+        int idx = -1
+        for [i, lv] in levels
+            if lv.isBuy == isBuy
+                idx := i
+                break
+        Level old = levels.remove(idx)
+        line.set_style(old.ln, line.style_dotted)
+        line.set_color(old.ln, colSkip)
+        if not na(old.lb)
+            label.delete(old.lb)
+        cnt -= 1
+
+// ───── 1. Mitigation + simulated fills (state as of last bar's close) ─────────
+[pos0, avg0] = f_pos()
+float maxPos   = maxUnits * unitQty
+float avgGap   = nz(avgBufAtr * atrV[1])
+float buyRoom  = math.max(maxPos - pos0, 0)
+float sellRoom = longOnly ? math.max(pos0, 0) : math.max(maxPos + pos0, 0)
+
+array<float>  hitBuyPx  = array.new<float>()
+array<string> hitBuyId  = array.new<string>()
+array<float>  hitSellPx = array.new<float>()
+array<string> hitSellId = array.new<string>()
+
+if levels.size() > 0
+    for i = levels.size() - 1 to 0
+        Level lv = levels.get(i)
+        if bar_index > lv.armBar and (lv.isBuy ? low <= lv.price : high >= lv.price)
+            line.set_x2(lv.ln, bar_index)
+            line.set_color(lv.ln, colMit)
+            if not na(lv.lb)
+                label.delete(lv.lb)
+            if lv.hasOrder
+                if lv.isBuy
+                    hitBuyPx.push(lv.price)
+                    hitBuyId.push(lv.id)
+                else
+                    hitSellPx.push(lv.price)
+                    hitSellId.push(lv.id)
+            levels.remove(i)
+        else
+            line.set_x2(lv.ln, bar_index)
+            if not na(lv.lb)
+                label.set_x(lv.lb, bar_index)
+
+// buys: nearest (highest) first
+if hitBuyPx.size() > 0
+    for k in hitBuyPx.sort_indices(order.descending)
+        float p = hitBuyPx.get(k)
+        bool  belowAvg = pos0 >= 0 or p < avg0 - avgGap
+        float q = belowAvg ? math.min(unitQty, buyRoom) : 0.0
+        if q > 0
+            buyRoom -= q
+            f_trade(q, p)
+            ev.set(2, true)
+            if showFills
+                label.new(bar_index, low, "BUY " + str.tostring(q) + "\n" + str.tostring(p, format.mintick),
+                     style = label.style_label_up, color = color.new(colBuy, 10), textcolor = color.white, size = size.small)
+            if alertFill
+                alert(f_msg("buy", q, p, hitBuyId.get(k)), alert.freq_once_per_bar_close)
+
+// sells: nearest (lowest) first, only above the average price
+if hitSellPx.size() > 0
+    for k in hitSellPx.sort_indices(order.ascending)
+        float p    = hitSellPx.get(k)
+        float want = sellSize == "Whole long position" ? math.max(pos0, 0) + (longOnly ? 0.0 : unitQty) : unitQty
+        bool  aboveAvg = pos0 <= 0 or p > avg0 + avgGap
+        float q = aboveAvg ? math.min(want, sellRoom) : 0.0
+        if q > 0
+            sellRoom -= q
+            f_trade(-q, p)
+            ev.set(3, true)
+            if showFills
+                label.new(bar_index, high, "SELL " + str.tostring(q) + "\n" + str.tostring(p, format.mintick),
+                     style = label.style_label_down, color = color.new(colSell, 10), textcolor = color.white, size = size.small)
+            if alertFill
+                alert(f_msg("sell", q, p, hitSellId.get(k)), alert.freq_once_per_bar_close)
+        else if showHeld and pos0 > 0 and not aboveAvg
+            label.new(bar_index, high, "held: below avg", style = label.style_label_down,
+                 color = color.new(color.gray, 60), textcolor = color.white, size = size.tiny)
+
+// ───── 2. Consolidation tracking since the last structural break ─────────────
+var int   lastBreak  = 0
+var float pivTop     = na
+var float pivBot     = na
+var float carriedTop = na
+var float carriedBot = na
+
+var Swing segLo = na
+var float segLoAfter = na
+var Swing segHi = na
+var float segHiAfter = na
+
+if na(segLo) or low < segLo.l
+    segLo := Swing.new(bar_index, open, high, low, close, atrV)
+    segLoAfter := na
+else
+    segLoAfter := na(segLoAfter) ? low : math.min(segLoAfter, low)
+
+if na(segHi) or high > segHi.h
+    segHi := Swing.new(bar_index, open, high, low, close, atrV)
+    segHiAfter := na
+else
+    segHiAfter := na(segHiAfter) ? high : math.max(segHiAfter, high)
+
+// ───── 3. Pending candidates ─────────────────────────────────────────────────
+var Swing bullCand = na
+var float bullCandAfter = na
+var int   bullBreakBar = na
+var Swing bearCand = na
+var float bearCandAfter = na
+var int   bearBreakBar = na
+
+if not na(bullCand)
+    bullCandAfter := na(bullCandAfter) ? low : math.min(bullCandAfter, low)
+    if bullCandAfter <= bullCand.l
+        bullCand := na
+if not na(bearCand)
+    bearCandAfter := na(bearCandAfter) ? high : math.max(bearCandAfter, high)
+    if bearCandAfter >= bearCand.h
+        bearCand := na
+
+// ───── 4. New swing confirmations: arm candidates, build the range ────────────
+if not na(ph)
+    if not na(bullCand) and pivBar >= bullBreakBar
+        f_arm(bullCand, bullCandAfter, true)
+        bullCand := na
+    if pivBar >= lastBreak
+        pivTop := na(pivTop) ? ph : math.max(pivTop, ph)
+
+if not na(pl)
+    if not na(bearCand) and pivBar >= bearBreakBar
+        f_arm(bearCand, bearCandAfter, false)
+        bearCand := na
+    if pivBar >= lastBreak
+        pivBot := na(pivBot) ? pl : math.min(pivBot, pl)
+
+// ───── 5. Breakouts ──────────────────────────────────────────────────────────
+float effTop = na(pivTop) ? carriedTop : pivTop
+float effBot = na(pivBot) ? carriedBot : pivBot
+float upSrc  = breakSrc == "Close" ? close : high
+float dnSrc  = breakSrc == "Close" ? close : low
+
+bool bullBreak = not na(effTop) and upSrc > effTop
+bool bearBreak = not bullBreak and not na(effBot) and dnSrc < effBot
+
+if bullBreak and not na(segLo)
+    bullCand      := segLo
+    bullCandAfter := segLoAfter
+    bullBreakBar  := bar_index
+    carriedBot    := segLo.l
+    carriedTop    := na
+if bearBreak and not na(segHi)
+    bearCand      := segHi
+    bearCandAfter := segHiAfter
+    bearBreakBar  := bar_index
+    carriedTop    := segHi.h
+    carriedBot    := na
+if bullBreak or bearBreak
+    lastBreak  := bar_index
+    pivTop     := na
+    pivBot     := na
+    segLo      := Swing.new(bar_index, open, high, low, close, atrV)
+    segLoAfter := na
+    segHi      := Swing.new(bar_index, open, high, low, close, atrV)
+    segHiAfter := na
+
+f_prune(true)
+f_prune(false)
+
+// ───── 6. Position display ───────────────────────────────────────────────────
+[posN, avgN] = f_pos()
+plot(showAvg and posN != 0 ? avgN : na, "Average price", color.new(color.yellow, 20), 2, plot.style_linebr)
+plot(showRange ? effTop : na, "Consolidation top",    color.new(color.orange, 0), 1, plot.style_linebr)
+plot(showRange ? effBot : na, "Consolidation bottom", color.new(color.aqua, 0),   1, plot.style_linebr)
+plot(posN, "Position units", display = display.data_window)
+plot(stats.get(0), "Realised pts", display = display.data_window)
+plot(stats.get(1), "Buys", display = display.data_window)
+plot(stats.get(2), "Sells", display = display.data_window)
+
+var table tb = table.new(position.top_right, 2, 5, bgcolor = color.new(color.black, 30), border_width = 1)
+if showTable and barstate.islast
+    float unreal = posN != 0 ? (close - avgN) * posN : 0.0
+    table.cell(tb, 0, 0, "Paper position", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 0, posN == 0 ? "flat" : str.tostring(posN) + " @ " + str.tostring(avgN, format.mintick),
+         text_color = posN > 0 ? colBuy : posN < 0 ? colSell : color.gray, text_size = size.small)
+    table.cell(tb, 0, 1, "Unrealised (pts × qty)", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 1, str.tostring(unreal, format.mintick), text_color = unreal >= 0 ? colBuy : colSell, text_size = size.small)
+    table.cell(tb, 0, 2, "Realised (pts × qty)", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 2, str.tostring(stats.get(0), format.mintick), text_color = stats.get(0) >= 0 ? colBuy : colSell, text_size = size.small)
+    table.cell(tb, 0, 3, "Buys / sells", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 3, str.tostring(stats.get(1)) + " / " + str.tostring(stats.get(2)), text_color = color.white, text_size = size.small)
+    table.cell(tb, 0, 4, "Mode", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 4, longOnly ? "Long only" : "Long & short", text_color = color.white, text_size = size.small)
+
+// ───── 7. Alert conditions (for the alert dialog) ────────────────────────────
+alertcondition(ev.get(0), "Major low armed",  "{{ticker}}: new major low armed — buy limit level")
+alertcondition(ev.get(1), "Major high armed", "{{ticker}}: new major high armed — sell limit level")
+alertcondition(ev.get(2), "Paper buy",        "{{ticker}}: major low hit — buy")
+alertcondition(ev.get(3), "Paper sell",       "{{ticker}}: major high hit above average — sell")

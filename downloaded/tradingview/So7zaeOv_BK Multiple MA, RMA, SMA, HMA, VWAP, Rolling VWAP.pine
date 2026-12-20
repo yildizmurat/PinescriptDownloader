@@ -1,0 +1,967 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © Ki11a_B
+
+//@version=6
+indicator("BK AK-IWI Negev", overlay=true, max_lines_count=500, max_polylines_count=100)
+
+// ════════════════════════════════════════════════════════════════════════════
+// RENDERING ARCHITECTURE NOTE
+// ════════════════════════════════════════════════════════════════════════════
+// The VWAP curves are drawn as POLYLINES, not as one line object per bar.
+//
+// Why: Pine's line ceiling is a hard 500 objects. The previous segment-chain
+// approach requested up to 1500 segments per VWAP against that 500 cap, so
+// TradingView silently destroyed the oldest lines and the VWAP quietly
+// truncated its own history — with no error, and with both VWAPs competing for
+// the same pool. Polylines draw from their own separate budget
+// (max_polylines_count) and each one holds thousands of points, so the entire
+// 500-line pool is now free for the MA tails, band extensions, and anchor
+// markers, and the VWAP renders its full requested history.
+//
+// ANCHOR LEGS: a polyline cannot contain a break, and connecting across a
+// re-anchor would draw a false vertical jump between two unrelated VWAPs. So
+// each anchored leg gets its OWN polyline. When the anchor resets, the current
+// leg is finalized into a persistent polyline and a fresh point array starts.
+// Only the live leg is rebuilt each tick; completed legs are drawn once and
+// left alone.
+//
+// The accumulators (pv / pv2 / v) are untouched by any of this. Anchor
+// detection, accumulation, reset, and the σ maths are identical to before —
+// only the drawing layer changed.
+// ════════════════════════════════════════════════════════════════════════════
+
+//---------------------------
+// Session TWAP core (daily)
+//---------------------------
+isNewSession = ta.change(time("D")) != 0
+var float _twapCum = na
+var float _twapCnt = na
+_twapCum := isNewSession ? close : nz(_twapCum[1]) + close
+_twapCnt := isNewSession ? 1.0  : nz(_twapCnt[1]) + 1.0
+sessionTWAP = _twapCum / _twapCnt
+
+//---------------------------
+// Price source helper for VWAPs
+//---------------------------
+vwapSrcFrom(p) =>
+    if p == "hl2"
+        hl2
+    else if p == "hlc3"
+        hlc3
+    else if p == "ohlc4"
+        ohlc4
+    else if p == "typical"
+        (high + low + close) / 3.0
+    else if p == "median"
+        (high + low) / 2.0
+    else
+        close
+
+//---------------------------
+// Style resolver
+//---------------------------
+f_lineStyle(string s) =>
+    s == "Solid" ? line.style_solid : s == "Dashed" ? line.style_dashed : line.style_dotted
+
+//---------------------------
+// Forward-extension helper (VWAP mid + band rails)
+//---------------------------
+// plot() series and the historical VWAP polylines cannot give ONLY the future
+// segment an independent line style. The projected centerline and band rails
+// therefore use persistent line objects, created once and re-pointed on every
+// last bar. Fixed cost: 7 lines per VWAP (1 mid + 6 bands), not one per bar.
+//
+// The extension is DRAWING ONLY. It never touches the cumulative pv / pv2 / v
+// accumulators, so the VWAP and σ values at the last real bar are final and
+// unaffected by any projection setting.
+f_updExtLine(line _ln, bool _show, float _y0, float _y1, int _n, color _col, int _w, string _sty) =>
+    line _out = _ln
+    if barstate.islast
+        if _show and _n > 0 and not na(_y0) and not na(_y1)
+            if na(_out)
+                _out := line.new(bar_index, _y0, bar_index + _n, _y1, xloc=xloc.bar_index, extend=extend.none, color=_col, width=_w, style=f_lineStyle(_sty))
+            else
+                line.set_xy1(_out, bar_index, _y0)
+                line.set_xy2(_out, bar_index + _n, _y1)
+                line.set_color(_out, _col)
+                line.set_width(_out, _w)
+                line.set_style(_out, f_lineStyle(_sty))
+        else
+            if not na(_out)
+                line.delete(_out)
+                _out := na
+    _out
+
+//---------------------------
+// Anchor vertical-line helper
+//---------------------------
+// A vertical line is x1 == x2 with y1 != y2 and extend.both, which projects it
+// to full chart height regardless of the price scale or zoom. Re-pointed on
+// every last bar so it always sits on the CURRENT anchor bar of its VWAP.
+f_updAnchorLine(line _ln, bool _show, int _bar, color _col, int _w, string _sty) =>
+    line _out = _ln
+    if barstate.islast
+        if _show and not na(_bar)
+            if na(_out)
+                _out := line.new(_bar, low, _bar, high, xloc=xloc.bar_index, extend=extend.both, color=_col, width=_w, style=f_lineStyle(_sty))
+            else
+                line.set_xy1(_out, _bar, low)
+                line.set_xy2(_out, _bar, high)
+                line.set_color(_out, _col)
+                line.set_width(_out, _w)
+                line.set_style(_out, f_lineStyle(_sty))
+        else
+            if not na(_out)
+                line.delete(_out)
+                _out := na
+    _out
+
+//---------------------------
+// Weekly high/low pivot tracking (shared by both VWAPs)
+//---------------------------
+var int   wk_id       = na
+var float wk_high     = na
+var float wk_low      = na
+var int   wk_high_bar = na
+var int   wk_low_bar  = na
+
+curWeek = weekofyear(time)
+
+if na(wk_id) or curWeek != wk_id
+    wk_id       := curWeek
+    wk_high     := high
+    wk_low      := low
+    wk_high_bar := bar_index
+    wk_low_bar  := bar_index
+else
+    if high > wk_high
+        wk_high     := high
+        wk_high_bar := bar_index
+    if low < wk_low
+        wk_low      := low
+        wk_low_bar  := bar_index
+
+//====================================================
+// VWAP 1 (independent)
+//====================================================
+groupV1   = "VWAP 1"
+show_v1   = input.bool(true,  "Show VWAP 1", group=groupV1)
+v1_mode   = input.string("Session", "VWAP 1 Mode", options=["Session","Manual Anchor","Weekly High Pivot","Weekly Low Pivot"], group=groupV1)
+v1_srcType= input.string("hlc3", "VWAP 1 Source", options=["close","hl2","hlc3","ohlc4","typical","median"], group=groupV1)
+v1_color  = input.color(color.new(color.white, 0), "VWAP 1 Color", group=groupV1)
+v1_width  = input.int(2, "VWAP 1 Line Width", minval=1, maxval=5, group=groupV1)
+v1_showB1 = input.bool(true,  "Show VWAP 1 ±1σ", group=groupV1)
+v1_showB2 = input.bool(true,  "Show VWAP 1 ±2σ", group=groupV1)
+v1_showB3 = input.bool(false, "Show VWAP 1 ±3σ", group=groupV1)
+v1_U1Col  = input.color(color.new(#a5d6a7, 0), "VWAP 1 Band +1σ", group=groupV1)
+v1_L1Col  = input.color(color.new(#a5d6a7, 0), "VWAP 1 Band -1σ", group=groupV1)
+v1_U2Col  = input.color(color.new(#fff176, 0), "VWAP 1 Band +2σ", group=groupV1)
+v1_L2Col  = input.color(color.new(#fff176, 0), "VWAP 1 Band -2σ", group=groupV1)
+v1_U3Col  = input.color(color.new(#90bff9, 0), "VWAP 1 Band +3σ", group=groupV1)
+v1_L3Col  = input.color(color.new(#90bff9, 0), "VWAP 1 Band -3σ", group=groupV1)
+v1_bandTrans = input.int(60, "VWAP 1 Bands Transparency", minval=0, maxval=100, group=groupV1)
+v1_bandWidth = input.int(1, "VWAP 1 Bands Width", minval=1, maxval=5, group=groupV1)
+v1_maxPoints = input.int(1500, "VWAP 1 Max Points Per Leg", minval=100, maxval=5000, group=groupV1, tooltip="Bars of VWAP curve kept in the CURRENT anchored leg. Polylines render this fully — unlike the old segment chain, which was silently capped at Pine's 500-line ceiling. The live leg is rebuilt every tick, so very large values cost real CPU on fast timeframes.")
+v1_maxLegs   = input.int(10, "VWAP 1 Max Anchor Legs", minval=1, maxval=30, group=groupV1, tooltip="How many COMPLETED anchored legs stay on the chart behind the live one. In Session mode each leg is one day; in Weekly Pivot mode a new leg starts every time the weekly extreme is taken out. Oldest legs are deleted first.")
+// Forward projection of VWAP 1 and its bands. Drawing only — projected bars are
+// NEVER folded into the cumulative accumulators.
+v1_extBars   = input.int(3, "VWAP 1 Extend N Bars", minval=0, maxval=100, group=groupV1, tooltip="Forward projection of the VWAP 1 curve and every enabled band, in bars. Drawing/projection ONLY — projected bars are never included in the cumulative VWAP calculation. 0 = no forward extension.")
+v1_extStyle  = input.string("Solid", "VWAP 1 Extension Line Style", options=["Solid","Dashed","Dotted"], group=groupV1, tooltip="Line style used only for the projected N-bar VWAP centerline and its enabled σ-band extensions. The historical VWAP remains solid.")
+v1_extSlope  = input.bool(true, "VWAP 1 Sloped Extension", group=groupV1, tooltip="ON = project the VWAP and the σ envelope forward along their own recent slopes, so the extension continues the current trajectory and the bands keep fanning. OFF = flat carry-forward of the last real values.\n\nNOTE: a sloped extension is an EXTRAPOLATION, not an anchored-VWAP value. Only the next bar's volume defines the true forward VWAP. Treat the projected segment as trajectory guidance, not as a computed level.")
+v1_slopeLen  = input.int(5, "VWAP 1 Extension Slope Lookback", minval=2, maxval=50, group=groupV1, tooltip="How many real bars back the extension slope is measured over, for both the VWAP and the σ envelope. Shorter = more reactive and noisier; longer = smoother and slower to turn.")
+// Anchor marker
+v1_showAnchor    = input.bool(true, "VWAP 1 Show Anchor Line", group=groupV1, tooltip="Full-height vertical line marking the bar the VWAP is currently anchored to. In Session mode it sits on the session open; in Manual Anchor mode on the anchor bar; in Weekly Pivot mode it MOVES each time a new weekly high/low is printed, because that genuinely re-anchors the VWAP.")
+v1_anchorColor   = input.color(color.new(color.white, 0), "VWAP 1 Anchor Color", group=groupV1, inline="v1anc")
+v1_anchorTransp  = input.int(40, "Transp", minval=0, maxval=100, group=groupV1, inline="v1anc")
+v1_anchorWidth   = input.int(1, "VWAP 1 Anchor Width", minval=1, maxval=5, group=groupV1, inline="v1anc2")
+v1_anchorStyle   = input.string("Dashed", "Style", options=["Solid","Dashed","Dotted"], group=groupV1, inline="v1anc2")
+// Manual anchor default (2025-11-01 09:30 New York) as literal epoch ms
+v1_manualAnchorTime = input.time(1762003800000, "VWAP 1 Manual Anchor Time", group=groupV1)
+
+v1_src = vwapSrcFrom(v1_srcType)
+
+var float v1_pv  = na
+var float v1_pv2 = na
+var float v1_v   = na
+
+float vwap1   = na
+float vwap1SD = na
+
+bool newDay = isNewSession
+
+// Anchor-reset flag + anchor bar, hoisted out of the mode branches so the
+// polyline leg logic and the anchor marker can both read them regardless of
+// which branch ran. This is the SAME condition that resets the accumulators,
+// so the marker can never disagree with where the VWAP actually starts.
+bool    v1_anchorReset = false
+var int v1_anchorBar   = na
+
+if v1_mode == "Session"
+    if newDay
+        v1_pv  := v1_src * volume
+        v1_pv2 := v1_src * v1_src * volume
+        v1_v   := volume
+    else
+        v1_pv  := nz(v1_pv[1])  + v1_src * volume
+        v1_pv2 := nz(v1_pv2[1]) + v1_src * v1_src * volume
+        v1_v   := nz(v1_v[1])   + volume
+    v1_anchorReset := newDay
+    vwap1 := v1_v > 0 ? v1_pv / v1_v : na
+
+else if v1_mode == "Manual Anchor"
+    bool inRange1 = time >= v1_manualAnchorTime
+    bool anchorStart1 = inRange1 and not inRange1[1]
+    if anchorStart1
+        v1_pv  := v1_src * volume
+        v1_pv2 := v1_src * v1_src * volume
+        v1_v   := volume
+    else if inRange1
+        v1_pv  := nz(v1_pv[1])  + v1_src * volume
+        v1_pv2 := nz(v1_pv2[1]) + v1_src * v1_src * volume
+        v1_v   := nz(v1_v[1])   + volume
+    else
+        v1_pv  := v1_pv[1]
+        v1_pv2 := v1_pv2[1]
+        v1_v   := v1_v[1]
+    v1_anchorReset := anchorStart1
+    vwap1 := inRange1 and v1_v > 0 ? v1_pv / v1_v : na
+
+else if v1_mode == "Weekly High Pivot"
+    bool inRange1 = bar_index >= wk_high_bar
+    bool anchorStart1 = bar_index == wk_high_bar
+    if anchorStart1
+        v1_pv  := v1_src * volume
+        v1_pv2 := v1_src * v1_src * volume
+        v1_v   := volume
+    else if inRange1
+        v1_pv  := nz(v1_pv[1])  + v1_src * volume
+        v1_pv2 := nz(v1_pv2[1]) + v1_src * v1_src * volume
+        v1_v   := nz(v1_v[1])   + volume
+    else
+        v1_pv  := v1_pv[1]
+        v1_pv2 := v1_pv2[1]
+        v1_v   := v1_v[1]
+    v1_anchorReset := anchorStart1
+    vwap1 := inRange1 and v1_v > 0 ? v1_pv / v1_v : na
+
+else
+    // Weekly Low Pivot
+    bool inRange1 = bar_index >= wk_low_bar
+    bool anchorStart1 = bar_index == wk_low_bar
+    if anchorStart1
+        v1_pv  := v1_src * volume
+        v1_pv2 := v1_src * v1_src * volume
+        v1_v   := volume
+    else if inRange1
+        v1_pv  := nz(v1_pv[1])  + v1_src * volume
+        v1_pv2 := nz(v1_pv2[1]) + v1_src * v1_src * volume
+        v1_v   := nz(v1_v[1])   + volume
+    else
+        v1_pv  := v1_pv[1]
+        v1_pv2 := v1_pv2[1]
+        v1_v   := v1_v[1]
+    v1_anchorReset := anchorStart1
+    vwap1 := inRange1 and v1_v > 0 ? v1_pv / v1_v : na
+
+if v1_anchorReset
+    v1_anchorBar := bar_index
+
+// Variance / SD for VWAP 1
+if not na(v1_v) and v1_v > 0 and not na(v1_pv2) and not na(vwap1)
+    float v1_var = v1_pv2 / v1_v - vwap1 * vwap1
+    vwap1SD := v1_var > 0 ? math.sqrt(v1_var) : na
+else
+    vwap1SD := na
+
+// ── VWAP 1 polyline leg store ───────────────────────────────────────────────
+// v1_curPts  = points of the LIVE anchored leg (appended every bar)
+// v1_donePly = polylines of COMPLETED legs (created once when a leg closes)
+// v1_curPly  = polyline of the live leg (deleted + rebuilt each last bar)
+var array<chart.point> v1_curPts  = array.new<chart.point>()
+var array<polyline>    v1_donePly = array.new<polyline>()
+var polyline           v1_curPly  = na
+
+// A leg ends the bar the anchor resets. Finalize it BEFORE this bar's point is
+// added, so the closing leg ends on the last bar of the old anchor and the new
+// leg starts cleanly on the anchor bar itself — no connecting line drawn
+// between two unrelated VWAPs.
+if v1_anchorReset
+    // Only materialize the finished leg if the VWAP is actually being SHOWN.
+    // Completed legs are PERSISTENT polyline objects, so creating them while the
+    // toggle was off left the entire leg history painted on the chart with the
+    // VWAP "hidden". Every other draw path — bands, live leg, band extensions,
+    // anchor line — was already gated on show_v1; this one was not.
+    if show_v1 and array.size(v1_curPts) >= 2
+        array.push(v1_donePly, polyline.new(array.copy(v1_curPts), curved=false, line_color=v1_color, line_width=v1_width))
+        while array.size(v1_donePly) > v1_maxLegs
+            polyline.delete(array.shift(v1_donePly))
+    array.clear(v1_curPts)
+
+// Safety purge: while hidden, no completed leg may survive on the chart.
+if not show_v1 and array.size(v1_donePly) > 0
+    for _p1 in v1_donePly
+        polyline.delete(_p1)
+    array.clear(v1_donePly)
+
+if not na(vwap1)
+    array.push(v1_curPts, chart.point.from_index(bar_index, vwap1))
+    while array.size(v1_curPts) > v1_maxPoints
+        array.shift(v1_curPts)
+
+// Bands around VWAP 1
+plot(show_v1 and v1_showB1 and not na(vwap1) and not na(vwap1SD) ? vwap1 + vwap1SD : na,
+     title="VWAP 1 +1σ", color=color.new(v1_U1Col, v1_bandTrans), linewidth=v1_bandWidth)
+plot(show_v1 and v1_showB1 and not na(vwap1) and not na(vwap1SD) ? vwap1 - vwap1SD : na,
+     title="VWAP 1 -1σ", color=color.new(v1_L1Col, v1_bandTrans), linewidth=v1_bandWidth)
+
+plot(show_v1 and v1_showB2 and not na(vwap1) and not na(vwap1SD) ? vwap1 + 2.0 * vwap1SD : na,
+     title="VWAP 1 +2σ", color=color.new(v1_U2Col, v1_bandTrans), linewidth=v1_bandWidth)
+plot(show_v1 and v1_showB2 and not na(vwap1) and not na(vwap1SD) ? vwap1 - 2.0 * vwap1SD : na,
+     title="VWAP 1 -2σ", color=color.new(v1_L2Col, v1_bandTrans), linewidth=v1_bandWidth)
+
+plot(show_v1 and v1_showB3 and not na(vwap1) and not na(vwap1SD) ? vwap1 + 3.0 * vwap1SD : na,
+     title="VWAP 1 +3σ", color=color.new(v1_U3Col, v1_bandTrans), linewidth=v1_bandWidth)
+plot(show_v1 and v1_showB3 and not na(vwap1) and not na(vwap1SD) ? vwap1 - 3.0 * vwap1SD : na,
+     title="VWAP 1 -3σ", color=color.new(v1_L3Col, v1_bandTrans), linewidth=v1_bandWidth)
+
+// ── VWAP 1 projection maths ─────────────────────────────────────────────────
+// Slopes are measured per bar over v1_slopeLen real bars. The VWAP and σ are
+// projected INDEPENDENTLY, then the bands are rebuilt as mid ± mult × σ from
+// the projected values — so a widening envelope keeps widening and all three
+// band pairs stay mathematically consistent with each other.
+//
+// Sloped OFF (or a missing reference bar) → both slopes are 0.0, which makes
+// the projection an exact flat carry-forward of the last real values.
+float v1_mSlope = 0.0
+float v1_sSlope = 0.0
+if v1_extSlope and not na(vwap1) and not na(vwap1[v1_slopeLen])
+    v1_mSlope := (vwap1 - vwap1[v1_slopeLen]) / v1_slopeLen
+if v1_extSlope and not na(vwap1SD) and not na(vwap1SD[v1_slopeLen])
+    v1_sSlope := (vwap1SD - vwap1SD[v1_slopeLen]) / v1_slopeLen
+
+float v1_mEnd = na(vwap1) ? na : vwap1 + v1_mSlope * v1_extBars
+// σ can never go negative — a steep negative σ slope clamps at zero (bands
+// collapse onto the VWAP) instead of inverting the envelope.
+float v1_sEnd = na(vwap1SD) ? na : math.max(vwap1SD + v1_sSlope * v1_extBars, 0.0)
+
+bool v1_extOK = show_v1 and v1_extBars > 0 and not na(vwap1) and not na(v1_mEnd)
+bool v1_extSD = v1_extOK and not na(vwap1SD) and not na(v1_sEnd)
+
+// ── VWAP 1 live-leg render (real bars only) ─────────────────────────────────
+// The historical/live VWAP polyline stops on the last real bar. Its projected
+// centerline is a separate line object below, allowing the N-bar forecast to
+// use a different style without changing the historical VWAP.
+if barstate.islast
+    if not na(v1_curPly)
+        polyline.delete(v1_curPly)
+        v1_curPly := na
+    if show_v1 and array.size(v1_curPts) >= 2
+        array<chart.point> v1_render = array.copy(v1_curPts)
+        v1_curPly := polyline.new(v1_render, curved=false, line_color=v1_color, line_width=v1_width)
+
+// ── VWAP 1 centerline + band-rail forward projection ────────────────────────
+var line v1_extMid = na
+var line v1_extU1 = na
+var line v1_extL1 = na
+var line v1_extU2 = na
+var line v1_extL2 = na
+var line v1_extU3 = na
+var line v1_extL3 = na
+
+v1_extMid := f_updExtLine(v1_extMid, v1_extOK,                  vwap1,                        v1_mEnd,                 v1_extBars, v1_color,                              v1_width,     v1_extStyle)
+v1_extU1  := f_updExtLine(v1_extU1,  v1_extSD and v1_showB1,    vwap1 + vwap1SD,              v1_mEnd + v1_sEnd,       v1_extBars, color.new(v1_U1Col, v1_bandTrans), v1_bandWidth, v1_extStyle)
+v1_extL1  := f_updExtLine(v1_extL1,  v1_extSD and v1_showB1,    vwap1 - vwap1SD,              v1_mEnd - v1_sEnd,       v1_extBars, color.new(v1_L1Col, v1_bandTrans), v1_bandWidth, v1_extStyle)
+v1_extU2  := f_updExtLine(v1_extU2,  v1_extSD and v1_showB2,    vwap1 + 2.0 * vwap1SD,        v1_mEnd + 2.0 * v1_sEnd, v1_extBars, color.new(v1_U2Col, v1_bandTrans), v1_bandWidth, v1_extStyle)
+v1_extL2  := f_updExtLine(v1_extL2,  v1_extSD and v1_showB2,    vwap1 - 2.0 * vwap1SD,        v1_mEnd - 2.0 * v1_sEnd, v1_extBars, color.new(v1_L2Col, v1_bandTrans), v1_bandWidth, v1_extStyle)
+v1_extU3  := f_updExtLine(v1_extU3,  v1_extSD and v1_showB3,    vwap1 + 3.0 * vwap1SD,        v1_mEnd + 3.0 * v1_sEnd, v1_extBars, color.new(v1_U3Col, v1_bandTrans), v1_bandWidth, v1_extStyle)
+v1_extL3  := f_updExtLine(v1_extL3,  v1_extSD and v1_showB3,    vwap1 - 3.0 * vwap1SD,        v1_mEnd - 3.0 * v1_sEnd, v1_extBars, color.new(v1_L3Col, v1_bandTrans), v1_bandWidth, v1_extStyle)
+
+// ── VWAP 1 anchor marker ────────────────────────────────────────────────────
+var line v1_anchorLn = na
+v1_anchorLn := f_updAnchorLine(v1_anchorLn, show_v1 and v1_showAnchor, v1_anchorBar, color.new(v1_anchorColor, v1_anchorTransp), v1_anchorWidth, v1_anchorStyle)
+
+//====================================================
+// VWAP 2 (independent)
+//====================================================
+groupV2   = "VWAP 2"
+show_v2   = input.bool(false,  "Show VWAP 2", group=groupV2)
+v2_mode   = input.string("Session", "VWAP 2 Mode", options=["Session","Manual Anchor","Weekly High Pivot","Weekly Low Pivot"], group=groupV2)
+v2_srcType= input.string("hlc3", "VWAP 2 Source", options=["close","hl2","hlc3","ohlc4","typical","median"], group=groupV2)
+v2_color  = input.color(color.new(color.yellow, 0), "VWAP 2 Color", group=groupV2)
+v2_width  = input.int(2, "VWAP 2 Line Width", minval=1, maxval=5, group=groupV2)
+v2_showB1 = input.bool(true,  "Show VWAP 2 ±1σ", group=groupV2)
+v2_showB2 = input.bool(true,  "Show VWAP 2 ±2σ", group=groupV2)
+v2_showB3 = input.bool(false, "Show VWAP 2 ±3σ", group=groupV2)
+v2_U1Col  = input.color(color.new(#a5d6a7, 0), "VWAP 2 Band +1σ", group=groupV2)
+v2_L1Col  = input.color(color.new(#a5d6a7, 0), "VWAP 2 Band -1σ", group=groupV2)
+v2_U2Col  = input.color(color.new(#fff176, 0), "VWAP 2 Band +2σ", group=groupV2)
+v2_L2Col  = input.color(color.new(#fff176, 0), "VWAP 2 Band -2σ", group=groupV2)
+v2_U3Col  = input.color(color.new(#90bff9, 0), "VWAP 2 Band +3σ", group=groupV2)
+v2_L3Col  = input.color(color.new(#90bff9, 0), "VWAP 2 Band -3σ", group=groupV2)
+v2_bandTrans = input.int(60, "VWAP 2 Bands Transparency", minval=0, maxval=100, group=groupV2)
+v2_bandWidth = input.int(1, "VWAP 2 Bands Width", minval=1, maxval=5, group=groupV2)
+v2_maxPoints = input.int(1500, "VWAP 2 Max Points Per Leg", minval=100, maxval=5000, group=groupV2, tooltip="Bars of VWAP curve kept in the CURRENT anchored leg. Polylines render this fully — unlike the old segment chain, which was silently capped at Pine's 500-line ceiling. The live leg is rebuilt every tick, so very large values cost real CPU on fast timeframes.")
+v2_maxLegs   = input.int(10, "VWAP 2 Max Anchor Legs", minval=1, maxval=30, group=groupV2, tooltip="How many COMPLETED anchored legs stay on the chart behind the live one. In Session mode each leg is one day; in Weekly Pivot mode a new leg starts every time the weekly extreme is taken out. Oldest legs are deleted first.")
+// Forward projection of VWAP 2 and its bands. Drawing only — projected bars are
+// NEVER folded into the cumulative accumulators.
+v2_extBars   = input.int(3, "VWAP 2 Extend N Bars", minval=0, maxval=100, group=groupV2, tooltip="Forward projection of the VWAP 2 curve and every enabled band, in bars. Drawing/projection ONLY — projected bars are never included in the cumulative VWAP calculation. 0 = no forward extension.")
+v2_extStyle  = input.string("Solid", "VWAP 2 Extension Line Style", options=["Solid","Dashed","Dotted"], group=groupV2, tooltip="Line style used only for the projected N-bar VWAP centerline and its enabled σ-band extensions. The historical VWAP remains solid.")
+v2_extSlope  = input.bool(true, "VWAP 2 Sloped Extension", group=groupV2, tooltip="ON = project the VWAP and the σ envelope forward along their own recent slopes, so the extension continues the current trajectory and the bands keep fanning. OFF = flat carry-forward of the last real values.\n\nNOTE: a sloped extension is an EXTRAPOLATION, not an anchored-VWAP value. Only the next bar's volume defines the true forward VWAP. Treat the projected segment as trajectory guidance, not as a computed level.")
+v2_slopeLen  = input.int(5, "VWAP 2 Extension Slope Lookback", minval=2, maxval=50, group=groupV2, tooltip="How many real bars back the extension slope is measured over, for both the VWAP and the σ envelope. Shorter = more reactive and noisier; longer = smoother and slower to turn.")
+// Anchor marker
+v2_showAnchor    = input.bool(true, "VWAP 2 Show Anchor Line", group=groupV2, tooltip="Full-height vertical line marking the bar the VWAP is currently anchored to. In Session mode it sits on the session open; in Manual Anchor mode on the anchor bar; in Weekly Pivot mode it MOVES each time a new weekly high/low is printed, because that genuinely re-anchors the VWAP.")
+v2_anchorColor   = input.color(color.new(color.yellow, 0), "VWAP 2 Anchor Color", group=groupV2, inline="v2anc")
+v2_anchorTransp  = input.int(40, "Transp", minval=0, maxval=100, group=groupV2, inline="v2anc")
+v2_anchorWidth   = input.int(1, "VWAP 2 Anchor Width", minval=1, maxval=5, group=groupV2, inline="v2anc2")
+v2_anchorStyle   = input.string("Dashed", "Style", options=["Solid","Dashed","Dotted"], group=groupV2, inline="v2anc2")
+// Manual anchor default (2025-11-01 09:30 New York) as literal epoch ms
+v2_manualAnchorTime = input.time(1762003800000, "VWAP 2 Manual Anchor Time", group=groupV2)
+
+v2_src = vwapSrcFrom(v2_srcType)
+
+var float v2_pv  = na
+var float v2_pv2 = na
+var float v2_v   = na
+
+float vwap2   = na
+float vwap2SD = na
+
+bool    v2_anchorReset = false
+var int v2_anchorBar   = na
+
+if v2_mode == "Session"
+    if newDay
+        v2_pv  := v2_src * volume
+        v2_pv2 := v2_src * v2_src * volume
+        v2_v   := volume
+    else
+        v2_pv  := nz(v2_pv[1])  + v2_src * volume
+        v2_pv2 := nz(v2_pv2[1]) + v2_src * v2_src * volume
+        v2_v   := nz(v2_v[1])   + volume
+    v2_anchorReset := newDay
+    vwap2 := v2_v > 0 ? v2_pv / v2_v : na
+
+else if v2_mode == "Manual Anchor"
+    bool inRange2 = time >= v2_manualAnchorTime
+    bool anchorStart2 = inRange2 and not inRange2[1]
+    if anchorStart2
+        v2_pv  := v2_src * volume
+        v2_pv2 := v2_src * v2_src * volume
+        v2_v   := volume
+    else if inRange2
+        v2_pv  := nz(v2_pv[1])  + v2_src * volume
+        v2_pv2 := nz(v2_pv2[1]) + v2_src * v2_src * volume
+        v2_v   := nz(v2_v[1])   + volume
+    else
+        v2_pv  := v2_pv[1]
+        v2_pv2 := v2_pv2[1]
+        v2_v   := v2_v[1]
+    v2_anchorReset := anchorStart2
+    vwap2 := inRange2 and v2_v > 0 ? v2_pv / v2_v : na
+
+else if v2_mode == "Weekly High Pivot"
+    bool inRange2 = bar_index >= wk_high_bar
+    bool anchorStart2 = bar_index == wk_high_bar
+    if anchorStart2
+        v2_pv  := v2_src * volume
+        v2_pv2 := v2_src * v2_src * volume
+        v2_v   := volume
+    else if inRange2
+        v2_pv  := nz(v2_pv[1])  + v2_src * volume
+        v2_pv2 := nz(v2_pv2[1]) + v2_src * v2_src * volume
+        v2_v   := nz(v2_v[1])   + volume
+    else
+        v2_pv  := v2_pv[1]
+        v2_pv2 := v2_pv2[1]
+        v2_v   := v2_v[1]
+    v2_anchorReset := anchorStart2
+    vwap2 := inRange2 and v2_v > 0 ? v2_pv / v2_v : na
+
+else
+    // Weekly Low Pivot
+    bool inRange2 = bar_index >= wk_low_bar
+    bool anchorStart2 = bar_index == wk_low_bar
+    if anchorStart2
+        v2_pv  := v2_src * volume
+        v2_pv2 := v2_src * v2_src * volume
+        v2_v   := volume
+    else if inRange2
+        v2_pv  := nz(v2_pv[1])  + v2_src * volume
+        v2_pv2 := nz(v2_pv2[1]) + v2_src * v2_src * volume
+        v2_v   := nz(v2_v[1])   + volume
+    else
+        v2_pv  := v2_pv[1]
+        v2_pv2 := v2_pv2[1]
+        v2_v   := v2_v[1]
+    v2_anchorReset := anchorStart2
+    vwap2 := inRange2 and v2_v > 0 ? v2_pv / v2_v : na
+
+if v2_anchorReset
+    v2_anchorBar := bar_index
+
+// Variance / SD for VWAP 2
+if not na(v2_v) and v2_v > 0 and not na(v2_pv2) and not na(vwap2)
+    float v2_var = v2_pv2 / v2_v - vwap2 * vwap2
+    vwap2SD := v2_var > 0 ? math.sqrt(v2_var) : na
+else
+    vwap2SD := na
+
+// ── VWAP 2 polyline leg store ───────────────────────────────────────────────
+var array<chart.point> v2_curPts  = array.new<chart.point>()
+var array<polyline>    v2_donePly = array.new<polyline>()
+var polyline           v2_curPly  = na
+
+if v2_anchorReset
+    // Only materialize the finished leg if the VWAP is actually being SHOWN.
+    // Completed legs are PERSISTENT polyline objects, so creating them while the
+    // toggle was off left the entire leg history painted on the chart with the
+    // VWAP "hidden". Every other draw path — bands, live leg, band extensions,
+    // anchor line — was already gated on show_v2; this one was not.
+    if show_v2 and array.size(v2_curPts) >= 2
+        array.push(v2_donePly, polyline.new(array.copy(v2_curPts), curved=false, line_color=v2_color, line_width=v2_width))
+        while array.size(v2_donePly) > v2_maxLegs
+            polyline.delete(array.shift(v2_donePly))
+    array.clear(v2_curPts)
+
+// Safety purge: while hidden, no completed leg may survive on the chart.
+if not show_v2 and array.size(v2_donePly) > 0
+    for _p2 in v2_donePly
+        polyline.delete(_p2)
+    array.clear(v2_donePly)
+
+if not na(vwap2)
+    array.push(v2_curPts, chart.point.from_index(bar_index, vwap2))
+    while array.size(v2_curPts) > v2_maxPoints
+        array.shift(v2_curPts)
+
+// Bands around VWAP 2
+plot(show_v2 and v2_showB1 and not na(vwap2) and not na(vwap2SD) ? vwap2 + vwap2SD : na,
+     title="VWAP 2 +1σ", color=color.new(v2_U1Col, v2_bandTrans), linewidth=v2_bandWidth)
+plot(show_v2 and v2_showB1 and not na(vwap2) and not na(vwap2SD) ? vwap2 - vwap2SD : na,
+     title="VWAP 2 -1σ", color=color.new(v2_L1Col, v2_bandTrans), linewidth=v2_bandWidth)
+
+plot(show_v2 and v2_showB2 and not na(vwap2) and not na(vwap2SD) ? vwap2 + 2.0 * vwap2SD : na,
+     title="VWAP 2 +2σ", color=color.new(v2_U2Col, v2_bandTrans), linewidth=v2_bandWidth)
+plot(show_v2 and v2_showB2 and not na(vwap2) and not na(vwap2SD) ? vwap2 - 2.0 * vwap2SD : na,
+     title="VWAP 2 -2σ", color=color.new(v2_L2Col, v2_bandTrans), linewidth=v2_bandWidth)
+
+plot(show_v2 and v2_showB3 and not na(vwap2) and not na(vwap2SD) ? vwap2 + 3.0 * vwap2SD : na,
+     title="VWAP 2 +3σ", color=color.new(v2_U3Col, v2_bandTrans), linewidth=v2_bandWidth)
+plot(show_v2 and v2_showB3 and not na(vwap2) and not na(vwap2SD) ? vwap2 - 3.0 * vwap2SD : na,
+     title="VWAP 2 -3σ", color=color.new(v2_L3Col, v2_bandTrans), linewidth=v2_bandWidth)
+
+// ── VWAP 2 projection maths ─────────────────────────────────────────────────
+float v2_mSlope = 0.0
+float v2_sSlope = 0.0
+if v2_extSlope and not na(vwap2) and not na(vwap2[v2_slopeLen])
+    v2_mSlope := (vwap2 - vwap2[v2_slopeLen]) / v2_slopeLen
+if v2_extSlope and not na(vwap2SD) and not na(vwap2SD[v2_slopeLen])
+    v2_sSlope := (vwap2SD - vwap2SD[v2_slopeLen]) / v2_slopeLen
+
+float v2_mEnd = na(vwap2) ? na : vwap2 + v2_mSlope * v2_extBars
+float v2_sEnd = na(vwap2SD) ? na : math.max(vwap2SD + v2_sSlope * v2_extBars, 0.0)
+
+bool v2_extOK = show_v2 and v2_extBars > 0 and not na(vwap2) and not na(v2_mEnd)
+bool v2_extSD = v2_extOK and not na(vwap2SD) and not na(v2_sEnd)
+
+// ── VWAP 2 live-leg render (real bars only) ─────────────────────────────────
+if barstate.islast
+    if not na(v2_curPly)
+        polyline.delete(v2_curPly)
+        v2_curPly := na
+    if show_v2 and array.size(v2_curPts) >= 2
+        array<chart.point> v2_render = array.copy(v2_curPts)
+        v2_curPly := polyline.new(v2_render, curved=false, line_color=v2_color, line_width=v2_width)
+
+// ── VWAP 2 centerline + band-rail forward projection ────────────────────────
+var line v2_extMid = na
+var line v2_extU1 = na
+var line v2_extL1 = na
+var line v2_extU2 = na
+var line v2_extL2 = na
+var line v2_extU3 = na
+var line v2_extL3 = na
+
+v2_extMid := f_updExtLine(v2_extMid, v2_extOK,                  vwap2,                        v2_mEnd,                 v2_extBars, v2_color,                              v2_width,     v2_extStyle)
+v2_extU1  := f_updExtLine(v2_extU1,  v2_extSD and v2_showB1,    vwap2 + vwap2SD,              v2_mEnd + v2_sEnd,       v2_extBars, color.new(v2_U1Col, v2_bandTrans), v2_bandWidth, v2_extStyle)
+v2_extL1  := f_updExtLine(v2_extL1,  v2_extSD and v2_showB1,    vwap2 - vwap2SD,              v2_mEnd - v2_sEnd,       v2_extBars, color.new(v2_L1Col, v2_bandTrans), v2_bandWidth, v2_extStyle)
+v2_extU2  := f_updExtLine(v2_extU2,  v2_extSD and v2_showB2,    vwap2 + 2.0 * vwap2SD,        v2_mEnd + 2.0 * v2_sEnd, v2_extBars, color.new(v2_U2Col, v2_bandTrans), v2_bandWidth, v2_extStyle)
+v2_extL2  := f_updExtLine(v2_extL2,  v2_extSD and v2_showB2,    vwap2 - 2.0 * vwap2SD,        v2_mEnd - 2.0 * v2_sEnd, v2_extBars, color.new(v2_L2Col, v2_bandTrans), v2_bandWidth, v2_extStyle)
+v2_extU3  := f_updExtLine(v2_extU3,  v2_extSD and v2_showB3,    vwap2 + 3.0 * vwap2SD,        v2_mEnd + 3.0 * v2_sEnd, v2_extBars, color.new(v2_U3Col, v2_bandTrans), v2_bandWidth, v2_extStyle)
+v2_extL3  := f_updExtLine(v2_extL3,  v2_extSD and v2_showB3,    vwap2 - 3.0 * vwap2SD,        v2_mEnd - 3.0 * v2_sEnd, v2_extBars, color.new(v2_L3Col, v2_bandTrans), v2_bandWidth, v2_extStyle)
+
+// ── VWAP 2 anchor marker ────────────────────────────────────────────────────
+var line v2_anchorLn = na
+v2_anchorLn := f_updAnchorLine(v2_anchorLn, show_v2 and v2_showAnchor, v2_anchorBar, color.new(v2_anchorColor, v2_anchorTransp), v2_anchorWidth, v2_anchorStyle)
+
+//---------------------------
+// Current-day helper for labels
+//---------------------------
+currDayYear  = year(timenow)
+currDayMonth = month(timenow)
+currDayDay   = dayofmonth(timenow)
+isCurrDayBar = year(time) == currDayYear and month(time) == currDayMonth and dayofmonth(time) == currDayDay
+
+//---------------------------
+// Master MA function
+//---------------------------
+ma(src, length, type) =>
+    l = math.max(1, length)
+    if type == "EMA"
+        ta.ema(src, l)
+    else if type == "SMA"
+        ta.sma(src, l)
+    else if type == "RMA"
+        ta.rma(src, l)
+    else if type == "HMA"
+        ta.wma(2.0 * ta.wma(src, int(math.round(l * 0.5))) - ta.wma(src, l), int(math.sqrt(l)))
+    else if type == "WMA"
+        ta.wma(src, l)
+    else if type == "VWMA"
+        ta.vwma(src, l)
+    else if type == "VWAP"
+        ta.vwap(close)
+    else if type == "Rolling VWAP"
+        math.sum(src * volume, l) / math.sum(volume, l)
+    else if type == "TWAP"
+        sessionTWAP
+    else if type == "Rolling TWAP"
+        ta.sma(src, l)
+    else
+        na
+
+//---------------------------
+// Size helper
+//---------------------------
+size_from(string s) =>
+    switch s
+        "Tiny"   => size.tiny
+        "Small"  => size.small
+        "Normal" => size.normal
+        "Large"  => size.large
+        "Huge"   => size.huge
+        => size.small
+
+//---------------------------
+// Icon / repetition helpers
+//---------------------------
+iconText(icon, isUp) =>
+    up = icon == "Triangle" ? "▲" : icon == "Circle" ? "●" : icon == "Diamond" ? "◆" : icon == "Cross" ? "✚" : icon == "Arrow" ? "↑" : "■"
+    dn = icon == "Triangle" ? "▼" : icon == "Circle" ? "●" : icon == "Diamond" ? "◆" : icon == "Cross" ? "✚" : icon == "Arrow" ? "↓" : "■"
+    isUp ? up : dn
+
+repCount(sz) =>
+    switch sz
+        "Tiny"   => 1
+        "Small"  => 2
+        "Normal" => 3
+        "Large"  => 4
+        "Huge"   => 5
+        => 2
+
+repeatChar(c, n) =>
+    txt = ""
+    for i = 0 to n - 1
+        txt += c
+    txt
+
+//---------------------------
+// MA inputs (1..8, extended types)
+// ⚠ WIDTH RULE: set line width ONLY via the "MA X Width" inputs below.
+// Pine cannot read manual Style-tab width edits into line objects, so
+// Style-tab changes affect the historical plot but NOT the right-extension
+// tail. These inputs are the single source of truth — the plot and its
+// extension both read from them and always match.
+//---------------------------
+show_ma1    = input.bool(true,  "Show MA 1")
+ma_1_type   = input.string("EMA",  "MA 1 Type", options=["EMA","SMA","RMA","HMA","WMA","VWAP","VWMA","Rolling VWAP","TWAP","Rolling TWAP"])
+ma_1_period = input.int(10,  "MA 1 Period", minval=1)
+color_1     = input.color(color.new(color.blue, 0), "MA 1 Color")
+ma_1_width  = input.int(1, "MA 1 Width", minval=1, maxval=5)
+
+show_ma2    = input.bool(true,  "Show MA 2")
+ma_2_type   = input.string("EMA",  "MA 2 Type", options=["EMA","SMA","RMA","HMA","WMA","VWAP","VWMA","Rolling VWAP","TWAP","Rolling TWAP"])
+ma_2_period = input.int(50,  "MA 2 Period", minval=1)
+color_2     = input.color(color.new(color.purple, 0), "MA 2 Color")
+ma_2_width  = input.int(1, "MA 2 Width", minval=1, maxval=5)
+
+show_ma3    = input.bool(true,  "Show MA 3")
+ma_3_type   = input.string("EMA",  "MA 3 Type", options=["EMA","SMA","RMA","HMA","WMA","VWAP","VWMA","Rolling VWAP","TWAP","Rolling TWAP"])
+ma_3_period = input.int(100, "MA 3 Period", minval=1)
+color_3     = input.color(color.new(color.red, 0), "MA 3 Color")
+ma_3_width  = input.int(1, "MA 3 Width", minval=1, maxval=5)
+
+show_ma4    = input.bool(true,  "Show MA 4")
+ma_4_type   = input.string("EMA",  "MA 4 Type", options=["EMA","SMA","RMA","HMA","WMA","VWAP","VWMA","Rolling VWAP","TWAP","Rolling TWAP"])
+ma_4_period = input.int(200, "MA 4 Period", minval=1)
+color_4     = input.color(color.new(color.green, 0), "MA 4 Color")
+ma_4_width  = input.int(1, "MA 4 Width", minval=1, maxval=5)
+
+show_ma5    = input.bool(true,  "Show MA 5")
+ma_5_type   = input.string("EMA",  "MA 5 Type", options=["EMA","SMA","RMA","HMA","WMA","VWAP","VWMA","Rolling VWAP","TWAP","Rolling TWAP"])
+ma_5_period = input.int(500, "MA 5 Period", minval=1)
+color_5     = input.color(color.new(color.orange, 0), "MA 5 Color")
+ma_5_width  = input.int(1, "MA 5 Width", minval=1, maxval=5)
+
+show_ma6    = input.bool(true,  "Show MA 6")
+ma_6_type   = input.string("Rolling VWAP", "MA 6 Type", options=["EMA","SMA","RMA","HMA","WMA","VWAP","VWMA","Rolling VWAP","TWAP","Rolling TWAP"])
+ma_6_period = input.int(200, "MA 6 Period", minval=1)
+color_6     = input.color(color.new(color.gray, 0), "MA 6 Color")
+ma_6_width  = input.int(1, "MA 6 Width", minval=1, maxval=5)
+
+show_ma7    = input.bool(false, "Show MA 7")
+ma_7_type   = input.string("WMA", "MA 7 Type", options=["EMA","SMA","RMA","HMA","WMA","VWAP","VWMA","Rolling VWAP","TWAP","Rolling TWAP"])
+ma_7_period = input.int(21, "MA 7 Period", minval=1)
+color_7     = input.color(color.new(color.teal, 0), "MA 7 Color")
+ma_7_width  = input.int(1, "MA 7 Width", minval=1, maxval=5)
+
+show_ma8    = input.bool(false, "Show MA 8")
+ma_8_type   = input.string("TWAP", "MA 8 Type", options=["EMA","SMA","RMA","HMA","WMA","VWAP","VWMA","Rolling VWAP","TWAP","Rolling TWAP"])
+ma_8_period = input.int(100, "MA 8 Period", minval=1)
+color_8     = input.color(color.new(color.navy, 0), "MA 8 Color")
+ma_8_width  = input.int(1, "MA 8 Width", minval=1, maxval=5)
+
+// Right-extension settings
+ma_extend_on    = input.bool(true, "Extend MAs Right", group="MA Right Extension")
+ma_extend_bars  = input.int(3, "MA Right Extension Bars", minval=0, maxval=500, group="MA Right Extension")
+ma_extend_style = input.string("Dotted", "MA Extension Line Style", options=["Solid","Dashed","Dotted"], group="MA Right Extension", tooltip="Line style used only for the projected MA tails. Historical MA plots are unchanged.")
+
+// Compute all MAs
+ma_1 = show_ma1 ? ma(close, ma_1_period, ma_1_type) : na
+ma_2 = show_ma2 ? ma(close, ma_2_period, ma_2_type) : na
+ma_3 = show_ma3 ? ma(close, ma_3_period, ma_3_type) : na
+ma_4 = show_ma4 ? ma(close, ma_4_period, ma_4_type) : na
+ma_5 = show_ma5 ? ma(close, ma_5_period, ma_5_type) : na
+ma_6 = show_ma6 ? ma(close, ma_6_period, ma_6_type) : na
+ma_7 = show_ma7 ? ma(close, ma_7_period, ma_7_type) : na
+ma_8 = show_ma8 ? ma(close, ma_8_period, ma_8_type) : na
+
+// Plot MAs. Each MA width is matched by its own right-extension tail.
+plot(ma_1, title="MA 1", color=color_1, linewidth=ma_1_width)
+plot(ma_2, title="MA 2", color=color_2, linewidth=ma_2_width)
+plot(ma_3, title="MA 3", color=color_3, linewidth=ma_3_width)
+plot(ma_4, title="MA 4", color=color_4, linewidth=ma_4_width)
+plot(ma_5, title="MA 5", color=color_5, linewidth=ma_5_width)
+plot(ma_6, title="MA 6", color=color_6, linewidth=ma_6_width)
+plot(ma_7, title="MA 7", color=color_7, linewidth=ma_7_width)
+plot(ma_8, title="MA 8", color=color_8, linewidth=ma_8_width)
+
+// Right-extension tails for visible MAs.
+// Function is called every bar; it only draws/updates on the last bar.
+// Width comes from the same "MA X Width" input that drives the plot,
+// so the tail always continues the MA at its exact plotted width.
+f_updateMaRightExtension(line _ln, bool _show, series float _y, color _col, int _width) =>
+    line _out = _ln
+    if barstate.islast
+        bool _ok = ma_extend_on and ma_extend_bars > 0 and _show and not na(_y) and not na(_y[1])
+        if _ok
+            float _slope = _y - _y[1]
+            float _futureY = _y + (_slope * ma_extend_bars)
+            if na(_out)
+                _out := line.new(bar_index, _y, bar_index + ma_extend_bars, _futureY, xloc=xloc.bar_index, extend=extend.none, color=_col, width=_width, style=f_lineStyle(ma_extend_style))
+            else
+                line.set_xy1(_out, bar_index, _y)
+                line.set_xy2(_out, bar_index + ma_extend_bars, _futureY)
+                line.set_color(_out, _col)
+                line.set_width(_out, _width)
+                line.set_style(_out, f_lineStyle(ma_extend_style))
+        else
+            if not na(_out)
+                line.delete(_out)
+                _out := na
+    _out
+
+var line ma_1_ext = na
+var line ma_2_ext = na
+var line ma_3_ext = na
+var line ma_4_ext = na
+var line ma_5_ext = na
+var line ma_6_ext = na
+var line ma_7_ext = na
+var line ma_8_ext = na
+
+ma_1_ext := f_updateMaRightExtension(ma_1_ext, show_ma1, ma_1, color_1, ma_1_width)
+ma_2_ext := f_updateMaRightExtension(ma_2_ext, show_ma2, ma_2, color_2, ma_2_width)
+ma_3_ext := f_updateMaRightExtension(ma_3_ext, show_ma3, ma_3, color_3, ma_3_width)
+ma_4_ext := f_updateMaRightExtension(ma_4_ext, show_ma4, ma_4, color_4, ma_4_width)
+ma_5_ext := f_updateMaRightExtension(ma_5_ext, show_ma5, ma_5, color_5, ma_5_width)
+ma_6_ext := f_updateMaRightExtension(ma_6_ext, show_ma6, ma_6, color_6, ma_6_width)
+ma_7_ext := f_updateMaRightExtension(ma_7_ext, show_ma7, ma_7, color_7, ma_7_width)
+ma_8_ext := f_updateMaRightExtension(ma_8_ext, show_ma8, ma_8, color_8, ma_8_width)
+
+//===========================
+// Cross Alert Module #1
+//===========================
+group1 = "Cross Alert #1"
+useCross1   = input.bool(true,  "Enable Cross #1", group=group1)
+ca1_A_type  = input.string("EMA", "MA A Type", options=["EMA","SMA","RMA","HMA","WMA","VWAP","VWMA","Rolling VWAP","TWAP","Rolling TWAP"], group=group1)
+ca1_A_len   = input.int(9, "MA A Period", minval=1, group=group1)
+ca1_B_type  = input.string("SMA", "MA B Type", options=["EMA","SMA","RMA","HMA","WMA","VWAP","VWMA","Rolling VWAP","TWAP","Rolling TWAP"], group=group1)
+ca1_B_len   = input.int(21, "MA B Period", minval=1, group=group1)
+ca1_icon    = input.string("Triangle", "Icon", options=["Triangle","Circle","Diamond","Cross","Arrow","Square"], group=group1)
+ca1_size    = input.string("Small", "Icon Size", options=["Tiny","Small","Normal","Large","Huge"], group=group1)
+ca1_transp  = input.int(0, "Icon Transparency (0-100)", minval=0, maxval=100, group=group1)
+ca1_bullCol = input.color(color.new(color.lime, 0), "Bullish Color", group=group1)
+ca1_bearCol = input.color(color.new(color.red,  0), "Bearish Color", group=group1)
+ca1_singleIcon = input.bool(true, "Single Icon (no repeat)", group=group1)
+ca1_useSpread  = input.bool(false, "Use Spread Filter", group=group1)
+ca1_minSpread  = input.float(2.0, "Min Spread (points)", minval=0.0, step=0.25, group=group1)
+ca1_sessOnly   = input.bool(false, "Current Session Only", group=group1)
+ca1_intraday   = input.bool(false, "Intraday Only", group=group1)
+
+ca1_A = ma(close, ca1_A_len, ca1_A_type)
+ca1_B = ma(close, ca1_B_len, ca1_B_type)
+cr1_up = ta.crossover(ca1_A, ca1_B)
+cr1_dn = ta.crossunder(ca1_A, ca1_B)
+sig1_up = useCross1 and cr1_up
+sig1_dn = useCross1 and cr1_dn
+
+spread1   = math.abs(ca1_A - ca1_B)
+spreadOK1 = not ca1_useSpread or spread1 >= ca1_minSpread
+sig1_up  := sig1_up and spreadOK1
+sig1_dn  := sig1_dn and spreadOK1
+
+condSess1 = not ca1_sessOnly or isCurrDayBar
+condTF1   = not ca1_intraday or timeframe.isintraday
+cond1     = condSess1 and condTF1
+
+if sig1_up and cond1 and barstate.isconfirmed
+    label.new(
+         bar_index,
+         low,
+         ca1_singleIcon ? iconText(ca1_icon, true) : repeatChar(iconText(ca1_icon, true), repCount(ca1_size)),
+         textcolor=color.new(ca1_bullCol, ca1_transp),
+         style=label.style_none,
+         yloc=yloc.belowbar,
+         size=size_from(ca1_size)
+     )
+if sig1_dn and cond1 and barstate.isconfirmed
+    label.new(
+         bar_index,
+         high,
+         ca1_singleIcon ? iconText(ca1_icon, false) : repeatChar(iconText(ca1_icon, false), repCount(ca1_size)),
+         textcolor=color.new(ca1_bearCol, ca1_transp),
+         style=label.style_none,
+         yloc=yloc.abovebar,
+         size=size_from(ca1_size)
+     )
+
+alertcondition(sig1_up, "Cross #1 Bullish", "Cross #1: MA A crossed ABOVE MA B")
+alertcondition(sig1_dn, "Cross #1 Bearish", "Cross #1: MA A crossed BELOW MA B")
+
+//===========================
+// Cross Alert Module #2
+//===========================
+group2 = "Cross Alert #2"
+useCross2   = input.bool(false, "Enable Cross #2", group=group2)
+ca2_A_type  = input.string("VWMA", "MA A Type", options=["EMA","SMA","RMA","HMA","WMA","VWAP","VWMA","Rolling VWAP","TWAP","Rolling TWAP"], group=group2)
+ca2_A_len   = input.int(20, "MA A Period", minval=1, group=group2)
+ca2_B_type  = input.string("TWAP", "MA B Type", options=["EMA","SMA","RMA","HMA","WMA","VWAP","VWMA","Rolling VWAP","TWAP","Rolling TWAP"], group=group2)
+ca2_B_len   = input.int(100, "MA B Period", minval=1, group=group2)
+ca2_icon    = input.string("Diamond", "Icon", options=["Triangle","Circle","Diamond","Cross","Arrow","Square"], group=group2)
+ca2_size    = input.string("Small", "Icon Size", options=["Tiny","Small","Normal","Large","Huge"], group=group2)
+ca2_transp  = input.int(0, "Icon Transparency (0-100)", minval=0, maxval=100, group=group2)
+ca2_bullCol = input.color(color.new(color.aqua, 0), "Bullish Color", group=group2)
+ca2_bearCol = input.color(color.new(color.fuchsia, 0), "Bearish Color", group=group2)
+ca2_singleIcon = input.bool(true, "Single Icon (no repeat)", group=group2)
+ca2_useSpread  = input.bool(false, "Use Spread Filter", group=group2)
+ca2_minSpread  = input.float(2.0, "Min Spread (points)", minval=0.0, step=0.25, group=group2)
+ca2_sessOnly   = input.bool(false, "Current Session Only", group=group2)
+ca2_intraday   = input.bool(false, "Intraday Only", group=group2)
+
+ca2_A = ma(close, ca2_A_len, ca2_A_type)
+ca2_B = ma(close, ca2_B_len, ca2_B_type)
+cr2_up = ta.crossover(ca2_A, ca2_B)
+cr2_dn = ta.crossunder(ca2_A, ca2_B)
+sig2_up = useCross2 and cr2_up
+sig2_dn = useCross2 and cr2_dn
+
+spread2   = math.abs(ca2_A - ca2_B)
+spreadOK2 = not ca2_useSpread or spread2 >= ca2_minSpread
+sig2_up  := sig2_up and spreadOK2
+sig2_dn  := sig2_dn and spreadOK2
+
+condSess2 = not ca2_sessOnly or isCurrDayBar
+condTF2   = not ca2_intraday or timeframe.isintraday
+cond2     = condSess2 and condTF2
+
+if sig2_up and cond2 and barstate.isconfirmed
+    label.new(
+         bar_index,
+         low,
+         ca2_singleIcon ? iconText(ca2_icon, true) : repeatChar(iconText(ca2_icon, true), repCount(ca2_size)),
+         textcolor=color.new(ca2_bullCol, ca2_transp),
+         style=label.style_none,
+         yloc=yloc.belowbar,
+         size=size_from(ca2_size)
+     )
+if sig2_dn and cond2 and barstate.isconfirmed
+    label.new(
+         bar_index,
+         high,
+         ca2_singleIcon ? iconText(ca2_icon, false) : repeatChar(iconText(ca2_icon, false), repCount(ca2_size)),
+         textcolor=color.new(ca2_bearCol, ca2_transp),
+         style=label.style_none,
+         yloc=yloc.abovebar,
+         size=size_from(ca2_size)
+     )
+
+alertcondition(sig2_up, "Cross #2 Bullish", "Cross #2: MA A crossed ABOVE MA B")
+alertcondition(sig2_dn, "Cross #2 Bearish", "Cross #2: MA A crossed BELOW MA B")
+
+//===========================
+// Cross Alert Module #3: Session VWAP 1 vs Session TWAP
+//===========================
+group3 = "VWAP/TWAP Cross"
+useETHCross   = input.bool(false, "Enable VWAP/TWAP Cross", group=group3)
+ethC_icon     = input.string("Circle", "Icon", options=["Triangle","Circle","Diamond","Cross","Arrow","Square"], group=group3)
+ethC_size     = input.string("Small", "Icon Size", options=["Tiny","Small","Normal","Large","Huge"], group=group3)
+ethC_transp   = input.int(0, "Icon Transparency (0-100)", minval=0, maxval=100, group=group3)
+ethC_bullCol  = input.color(color.new(color.lime, 0), "Bullish Color", group=group3)
+ethC_bearCol  = input.color(color.new(color.red,  0), "Bearish Color", group=group3)
+ethC_single   = input.bool(true, "Single Icon (no repeat)", group=group3)
+ethC_sessOnly = input.bool(false, "Current Session Only", group=group3)
+ethC_intraday = input.bool(false, "Intraday Only", group=group3)
+
+// A = VWAP 1 (Session mode), B = Session TWAP
+float ethC_A = na
+float ethC_B = na
+
+if v1_mode == "Session"
+    ethC_A := vwap1
+    ethC_B := sessionTWAP
+
+cr3_up = ta.crossover(ethC_A, ethC_B)
+cr3_dn = ta.crossunder(ethC_A, ethC_B)
+sig3_up = useETHCross and cr3_up
+sig3_dn = useETHCross and cr3_dn
+
+condSess3 = not ethC_sessOnly or isCurrDayBar
+condTF3   = not ethC_intraday or timeframe.isintraday
+cond3     = condSess3 and condTF3
+
+if sig3_up and cond3 and barstate.isconfirmed
+    label.new(
+         bar_index,
+         low,
+         ethC_single ? iconText(ethC_icon, true) : repeatChar(iconText(ethC_icon, true), repCount(ethC_size)),
+         textcolor=color.new(ethC_bullCol, ethC_transp),
+         style=label.style_none,
+         yloc=yloc.belowbar,
+         size=size_from(ethC_size)
+     )
+if sig3_dn and cond3 and barstate.isconfirmed
+    label.new(
+         bar_index,
+         high,
+         ethC_single ? iconText(ethC_icon, false) : repeatChar(ethC_icon == "Triangle" ? "▼" : ethC_icon == "Circle" ? "●" : ethC_icon == "Diamond" ? "◆" : ethC_icon == "Cross" ? "✚" : ethC_icon == "Arrow" ? "↓" : "■", repCount(ethC_size)),
+         textcolor=color.new(ethC_bearCol, ethC_transp),
+         style=label.style_none,
+         yloc=yloc.abovebar,
+         size=size_from(ethC_size)
+     )
+
+alertcondition(sig3_up, "VWAP/TWAP Cross Bullish", "VWAP 1 (Session) crossed ABOVE Session TWAP")
+alertcondition(sig3_dn, "VWAP/TWAP Cross Bearish", "VWAP 1 (Session) crossed BELOW Session TWAP")
+
+

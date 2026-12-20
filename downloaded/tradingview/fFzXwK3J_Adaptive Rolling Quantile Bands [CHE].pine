@@ -1,0 +1,300 @@
+//  _______           _______  _______           _______  _       _________ _        _______ 
+// (  ____ \|\     /|(  ____ \(  ____ )|\     /|(  ___  )( \      \__   __/( (    /|(  ___  )
+// | (    \/| )   ( || (    \/| (    )|| )   ( || (   ) || (         ) (   |  \  ( || (   ) |
+// | |      | (___) || (__    | (____)|| |   | || |   | || |         | |   |   \ | || |   | |
+// | |      |  ___  ||  __)   |     __)( (   ) )| |   | || |         | |   | (\ \) || |   | |
+// | |      | (   ) || (      | (\ (    \ \_/ / | |   | || |         | |   | | \   || |   | |
+// | (____/\| )   ( || (____/\| ) \ \__  \   /  | (___) || (____/\___) (___| )  \  || (___) |
+// (_______/|/     \|(_______/|/   \__/   \_/   (_______)(_______/\_______/|/    )_)(_______)
+
+//@version=6
+indicator("Adaptive Rolling Quantile Bands [CHE]", shorttitle = "ARQB [CHE]", overlay=true, max_labels_count=500)
+
+// =============================================================================
+//  Adaptive Rolling Quantile Bands (ARQB)
+//  — English UI + Extensive Code Comments
+//
+//  What this indicator does (high level):
+//  - Builds rolling quantile bands (e.g., 20th/80th percentiles) over a moving
+//    window of the chosen source series (price or residuals around a baseline).
+//  - Optionally centers the analysis around a baseline (residual mode), i.e.,
+//    works on (price - baseline) to better isolate deviations from trend.
+//  - Optionally adapts the quantile level "q" with volatility (ATR), so bands
+//    widen in high-volatility regimes and tighten during calm periods.
+//  - Provides median and decile overlays for quick distribution context.
+//  - Includes a latched BUY/SELL state machine built on median/quantile logic
+//    that only fires after a multi-step confirmation sequence.
+//
+//  Key ideas:
+//  - "q" is the lower-tail quantile used for a BUY zone (~q) and 1-q is used
+//    for the SELL zone. Example: q=0.20 → BUY band ~ 20th percentile,
+//    SELL band ~ 80th percentile.
+//  - Residual mode: compute quantiles on deviations from a baseline instead of
+//    on raw price. This often makes distribution assumptions more stationary.
+//  - Volatility-adaptive q: q_eff = clamp(q * (1 + strength * (ATR/ATR_SMA - 1)),
+//    0.05..0.45). This keeps q in sane bounds while still reacting to regime.
+//  - Rolling window: we keep a FIFO buffer of length N and compute quantiles on
+//    the current content of that buffer using linear interpolation.
+//
+//  Notes:
+//  - For alerts, use "Once per bar close" to avoid intra-bar churn.
+//  - HLC3 is used for the median cross checks in the latched logic.
+//  - The code aims to minimize repeated calculations by precomputing booleans.
+// =============================================================================
+
+// ——— Inputs
+inputSource      = input.source(close, "Source")
+baselineType     = input.string("SMA", "Baseline (smoothing)", options=["None","SMA","EMA"])
+baselineLength   = input.int(20, "Baseline Length", minval=1)
+residualMode     = input.bool(true, "Residual Mode (centered around baseline)")
+windowLength     = input.int(70, "Window Length", minval=5)
+baseQuantile     = input.float(0.20, "q (Percentile for Buy, e.g. 0.20)", step=0.01, minval=0.01, maxval=0.49)
+mtfTimeframe     = input.string("", "MTF Source (empty = chart)", tooltip="e.g., 240, D, W")
+adaptQuantile    = input.bool(true, "Make q adaptive by volatility (ATR)")
+adaptStrength    = input.float(0.50, "Adapt Strength (0..1)", minval=0, maxval=1)
+levelSmoothing   = input.int(3, "Level Smoothing (EMA)", minval=1)
+showMedian       = input.bool(true, "Show Median (50%)")
+showDeciles      = input.bool(true, "Show Deciles (10% / 90%)")
+
+// ——— Utilities ---------------------------------------------------------------
+// Clamp x to [lo, hi]
+clamp(x, lo, hi) => math.max(lo, math.min(hi, x))
+
+// Linear-interpolated quantile of a FLOAT array.
+// - Makes a copy, sorts ascending, then performs linear interpolation between
+//   neighboring ranks to estimate the quantile at position q ∈ [0,1].
+quantile(float[] arr, float q) =>
+    int n = array.size(arr)
+    if n == 0
+        na
+    else
+        // Sort a copy so we don't mutate the rolling buffer
+        tmp = array.copy(arr)
+        array.sort(tmp, order.ascending)
+
+        // Position in [0, n-1]
+        float pos = q * (n - 1)
+        int   lo  = int(math.floor(pos))
+        int   hi  = int(math.ceil(pos))
+        float w   = pos - lo  // interpolation weight in [0,1)
+
+        float a   = array.get(tmp, lo)
+        float b   = array.get(tmp, hi)
+        a + (b - a) * w
+
+// ——— Source (optional MTF), baseline, and residual transform -----------------
+sourceRaw = inputSource
+sourceMTF = mtfTimeframe == "" ? sourceRaw : request.security(syminfo.tickerid, mtfTimeframe, sourceRaw, barmerge.gaps_off, barmerge.lookahead_off)
+
+// Baseline for residual centering (None / SMA / EMA)
+baseline = switch baselineType
+    "SMA" => ta.sma(sourceMTF, baselineLength)
+    "EMA" => ta.ema(sourceMTF, baselineLength)
+    => na
+
+// Working series:
+// - If residual mode: use deviations from baseline (source - baseline).
+//   If baseline is "None", residual mode falls back to just the source.
+// - Else: use raw sourceMTF.
+workSeries = residualMode ? (baselineType == "None" ? sourceMTF : sourceMTF - baseline) : sourceMTF
+
+// ——— Rolling window buffer for quantile calculation --------------------------
+// A simple FIFO keeping the last `windowLength` samples of workSeries.
+var float[] rollingWindow = array.new_float()
+if not na(workSeries)
+    array.push(rollingWindow, workSeries)
+    if array.size(rollingWindow) > windowLength
+        array.shift(rollingWindow)
+
+bool windowReady = array.size(rollingWindow) >= windowLength
+
+// ——— Adaptive q via ATR (optional) ------------------------------------------
+// ATR regime adjustment: if current ATR is higher than its long SMA baseline,
+// push q upward (wider BUY band) proportional to `adaptStrength`.
+atrCurrent      = ta.atr(14)
+atrBaseline     = ta.sma(atrCurrent, 100)
+volatilityRatio = atrBaseline == 0.0 ? 1.0 : (atrCurrent / atrBaseline)
+
+// Raw effective q before clamping
+effectiveQRaw   = adaptQuantile ? (baseQuantile * (1 + adaptStrength * (volatilityRatio - 1))) : baseQuantile
+// Safety bounds to avoid pathological q values
+effectiveQ      = clamp(effectiveQRaw, 0.05, 0.45)
+
+// ——— Quantiles on the working series (residual or raw) -----------------------
+buyQuantileRaw   = windowReady ? quantile(rollingWindow,  effectiveQ)     : na
+sellQuantileRaw  = windowReady ? quantile(rollingWindow,  1 - effectiveQ) : na
+medianRaw        = windowReady ? quantile(rollingWindow,  0.5)            : na
+
+// Optional deciles for context
+decile10Raw      = windowReady and showDeciles ? quantile(rollingWindow, 0.10) : na
+decile90Raw      = windowReady and showDeciles ? quantile(rollingWindow, 0.90) : na
+
+// ——— Map back to price space if residual mode is enabled ---------------------
+// If quantiles are computed on residuals, add the baseline back to get price levels.
+toPriceSpace(x) => residualMode ? (baselineType == "None" ? x : x + baseline) : x
+
+buyLevel       = toPriceSpace(buyQuantileRaw)
+sellLevel      = toPriceSpace(sellQuantileRaw)
+medianLevel    = toPriceSpace(medianRaw)
+decile10Level  = toPriceSpace(decile10Raw)
+decile90Level  = toPriceSpace(decile90Raw)
+
+// ——— Smooth levels for cleaner visuals --------------------------------------
+// Light EMA smoothing stabilizes plotted lines without destroying responsiveness.
+buySmoothed     = ta.ema(buyLevel,       levelSmoothing)
+sellSmoothed    = ta.ema(sellLevel,      levelSmoothing)
+medianSmoothed  = ta.ema(medianLevel,    levelSmoothing)
+d10Smoothed     = ta.ema(decile10Level,  levelSmoothing)
+d90Smoothed     = ta.ema(decile90Level,  levelSmoothing)
+
+// ——— Plots -------------------------------------------------------------------
+plotBuy  = plot(buySmoothed,  color=color.new(color.teal,   0), title="Buy Band (~q)",      linewidth=2)
+plotSell = plot(sellSmoothed, color=color.new(color.orange, 0), title="Sell Band (~1 - q)", linewidth=2)
+fill(plotBuy, plotSell, color=color.new(color.teal, 90), title="Band Fill")
+
+plot(showMedian  ? medianSmoothed : na, color=color.new(color.gray, 0), title="Median (50%)")
+plot(showDeciles ? d10Smoothed    : na, color=color.new(color.blue, 30), title="Decile 10%", style=plot.style_circles)
+plot(showDeciles ? d90Smoothed    : na, color=color.new(color.red,  30), title="Decile 90%", style=plot.style_circles)
+
+// ——— Basic Alerts (use "Once per bar close") --------------------------------
+// Simple band interactions — independent of the latched logic below.
+longSignal  = ta.crossover(close, buySmoothed)  or close < buySmoothed
+shortSignal = ta.crossunder(close, sellSmoothed) or close > sellSmoothed
+alertcondition(ta.crossover(close, buySmoothed),   "Cross above Buy Level",  "Price crosses above Buy Level")
+alertcondition(ta.crossunder(close, sellSmoothed), "Cross below Sell Level", "Price crosses below Sell Level")
+
+// =============================================================================
+//  EXTENSION v7: Latched State Machines (LONG & SHORT)
+//  - Signals are "latched" once a 3-step confirmation completes.
+//  - Only labels are drawn (no strategy orders). You can toggle sides.
+//  Steps (BUY):
+//    (1) HLC3 crosses ABOVE the median
+//    (2) Median is RISING
+//    (3) HLC3 is ABOVE the upper (SELL/orange) band → BUY latched
+//  Steps (SELL):
+//    (1) HLC3 crosses BELOW the median
+//    (2) Median is FALLING
+//    (3) HLC3 is BELOW the lower (BUY/teal) band → SELL latched
+// =============================================================================
+
+// Toggles: which latched side(s) are active?
+latchedSide = input.string("Both", "Latched: Signals", options=["Buy","Sell","Both"])
+// Maximum number of labels to keep per side (0 = off / delete immediately)
+latchedMaxLabels = input.int(10, "Latched: Max # of labels per side (0 = off)", minval=0, maxval=100)
+
+bool enableBuy  = latchedSide == "Buy"  or latchedSide == "Both"
+bool enableSell = latchedSide == "Sell" or latchedSide == "Both"
+
+// FIFO containers for labels (so we can trim oldest when exceeding the cap)
+var label[] buyLabels  = array.new_label()
+var label[] sellLabels = array.new_label()
+
+// States (Long & Short): 0=idle, 1=after cross, 2=trend confirmation
+var int  longState  = 0
+var int  shortState = 0
+var bool buyLatched  = false
+var bool sellLatched = false
+buyLatched  := false  // reset every bar; will be set to true on the exact latch bar
+sellLatched := false
+
+// ——— PRECOMPUTE: all signals per bar (avoid function calls inside ifs) -------
+bool midReady       = windowReady and not na(medianSmoothed)
+bool buyBandReady   = windowReady and not na(buySmoothed)   // teal (lower band)
+bool sellBandReady  = windowReady and not na(sellSmoothed)  // orange (upper band)
+
+// Cross checks around the median
+bool crossov = ta.crossover(hlc3, medianSmoothed)
+bool crossun = ta.crossunder(hlc3, medianSmoothed)
+
+bool crossUpMid     = midReady ? crossov : false
+bool crossDownMid   = midReady ? crossun : false
+
+// Median slope
+bool midRising      = midReady and (medianSmoothed >  nz(medianSmoothed[1]))
+bool midFalling     = midReady and (medianSmoothed <  nz(medianSmoothed[1]))
+
+// Position vs median
+bool belowMid       = midReady and (hlc3 <  medianSmoothed)
+bool aboveMid       = midReady and (hlc3 >  medianSmoothed)
+
+// Position vs bands
+bool aboveOrange    = sellBandReady and (hlc3 > sellSmoothed)
+bool belowTeal      = buyBandReady  and (hlc3 < buySmoothed)
+
+// ——— LONG (BUY) State Machine -----------------------------------------------
+if enableBuy and midReady and sellBandReady
+    // (1) Cross above median → enter S1
+    if longState == 0 and crossUpMid
+        longState := 1
+
+    // If we lose the cross condition (price falls back below median) while in S1 → reset to idle
+    if longState == 1 and belowMid
+        longState := 0
+
+    // (2) Trend confirmation: median is rising → move to S2
+    if longState == 1 and midRising
+        longState := 2
+
+    // If we drop below median in S2 → reset to idle
+    if longState == 2 and belowMid
+        longState := 0
+
+    // (3) Completion: above upper/orange band → LATCH BUY
+    if longState == 2 and aboveOrange
+        buyLatched := true
+        longState  := 0
+
+        // Draw and manage label FIFO (delete oldest when exceeding cap)
+        if latchedMaxLabels > 0
+            lblB = label.new(bar_index, low, "BUY L", xloc=xloc.bar_index, yloc=yloc.belowbar,
+             style=label.style_label_up, size=size.normal, textcolor=color.black, color=color.new(color.lime, 0))
+            array.push(buyLabels, lblB)
+            while array.size(buyLabels) > latchedMaxLabels
+                oldest = array.shift(buyLabels)
+                label.delete(oldest)
+
+// ——— SHORT (SELL) State Machine ---------------------------------------------
+if enableSell and midReady and buyBandReady
+    // (1) Cross below median → enter S1
+    if shortState == 0 and crossDownMid
+        shortState := 1
+
+    // If we lose the cross condition (price goes back above median) while in S1 → reset to idle
+    if shortState == 1 and aboveMid
+        shortState := 0
+
+    // (2) Trend confirmation: median is falling → move to S2
+    if shortState == 1 and midFalling
+        shortState := 2
+
+    // If we rise above median in S2 → reset to idle
+    if shortState == 2 and aboveMid
+        shortState := 0
+
+    // (3) Completion: below lower/teal band → LATCH SELL
+    if shortState == 2 and belowTeal
+        sellLatched := true
+        shortState  := 0
+
+        // Draw and manage label FIFO (delete oldest when exceeding cap)
+        if latchedMaxLabels > 0
+            lblS = label.new(bar_index, high, "SELL S", xloc=xloc.bar_index, yloc=yloc.abovebar,
+             style=label.style_label_down, size=size.normal, textcolor=color.white, color=color.new(color.red, 0))
+            array.push(sellLabels, lblS)
+            while array.size(sellLabels) > latchedMaxLabels
+                oldestS = array.shift(sellLabels)
+                label.delete(oldestS)
+
+// ——— Latched Alerts (active only for enabled sides) --------------------------
+alertcondition(buyLatched  and enableBuy,  "Latched BUY",
+     "Latched BUY: HLC3 x> median → median rising → HLC3 > orange")
+alertcondition(sellLatched and enableSell, "Latched SELL",
+     "Latched SELL: HLC3 x< median → median falling → HLC3 < teal")
+
+// ——— Safety trim if the user lowers the cap (or sets it to 0) ----------------
+while array.size(buyLabels)  > latchedMaxLabels
+    oldest = array.shift(buyLabels)
+    label.delete(oldest)
+while array.size(sellLabels) > latchedMaxLabels
+    oldestS = array.shift(sellLabels)
+    label.delete(oldestS)

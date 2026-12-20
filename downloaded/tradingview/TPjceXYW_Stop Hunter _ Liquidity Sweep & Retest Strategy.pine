@@ -1,0 +1,308 @@
+//@version=6
+strategy("Liquidity Sweep Reclaim [LSR]", "LSR", overlay = true, initial_capital = 100000,
+     commission_type = strategy.commission.percent, commission_value = 0.05, slippage = 1,
+     pyramiding = 0, process_orders_on_close = true, max_lines_count = 500, max_labels_count = 100)
+
+// Swing highs/lows form liquidity pools (equal levels merge and strengthen).
+// Sweep: a wick breaks a pool, close reclaims it. Retest: a broken pool is
+// retested from the other side. Stop beyond the wick, target = next pool or fixed RRR.
+
+// ------------------------------------------------------------------ Inputs
+string G_LIQ  = "Liquidity Pools"
+string G_ENT  = "Entries"
+string G_FLT  = "Filters"
+string G_RISK = "Risk & Exits"
+
+pivLeft   = input.int(10, "Swing Left", minval = 2, group = G_LIQ)
+pivRight  = input.int(5, "Swing Right", minval = 1, group = G_LIQ)
+maxPools  = input.int(8, "Max Pools Per Side", minval = 1, maxval = 30, group = G_LIQ)
+eqTol     = input.float(0.2, "Equal High/Low Tolerance (xATR)", minval = 0.0, step = 0.05, group = G_LIQ, tooltip = "Pivots closer than this to an existing pool merge into it and raise its touch count")
+breakBuf  = input.float(0.1, "Break Close Buffer (xATR)", minval = 0.0, step = 0.05, group = G_LIQ, tooltip = "A close beyond the pool by this much counts as a real break (used by Retest entries)")
+
+entryMode = input.string("Both", "Entry Mode", options = ["Sweep Reclaim", "Retest Flip", "Both"], group = G_ENT)
+minScore  = input.int(2, "Min Sweep Score (0-4)", minval = 0, maxval = 4, group = G_ENT)
+closeShr  = input.float(0.6, "Rejection Close Share", minval = 0.5, maxval = 0.95, step = 0.05, group = G_ENT, tooltip = "Share of the bar's volume attributed to the winning side (close location in range). Sattam-style split.")
+volLen    = input.int(20, "Volume MA Length", minval = 2, group = G_ENT)
+volMult   = input.float(1.5, "Volume Spike (x MA)", minval = 0.5, step = 0.1, group = G_ENT)
+useDiv    = input.bool(true, "Score RSI Divergence vs Pool", group = G_ENT)
+rsiLen    = input.int(14, "RSI Length", minval = 2, group = G_ENT)
+retestBars = input.int(20, "Retest Window (bars)", minval = 2, group = G_ENT)
+
+tradeDir  = input.string("Both", "Trade Direction", options = ["Both", "Buy Only", "Sell Only"], group = G_FLT)
+useTrend  = input.bool(true, "EMA Trend Filter", group = G_FLT)
+emaLen    = input.int(200, "EMA Length", minval = 2, group = G_FLT)
+useSess   = input.bool(false, "Session Filter", group = G_FLT)
+sessStr   = input.session("0930-1600", "Session", group = G_FLT)
+sessTz    = input.string("America/New_York", "Timezone", options = ["America/New_York", "Europe/London", "Asia/Tokyo", "UTC"], group = G_FLT)
+
+riskPct   = input.float(1.0, "Risk Per Trade (%)", minval = 0.1, maxval = 5.0, step = 0.1, group = G_RISK)
+maxPosPct = input.float(100.0, "Max Position Size (% equity)", minval = 1.0, group = G_RISK)
+atrLen    = input.int(14, "ATR Length", minval = 1, group = G_RISK)
+stopBuf   = input.float(0.25, "Stop Buffer Beyond Wick (xATR)", minval = 0.0, step = 0.05, group = G_RISK)
+minStopATR = input.float(0.5, "Min Stop Distance (xATR)", minval = 0.1, step = 0.1, group = G_RISK)
+maxStopATR = input.float(3.0, "Max Stop Distance (xATR) - skip if wider", minval = 0.5, step = 0.1, group = G_RISK)
+tpMode    = input.string("Opposite Liquidity", "Target Mode", options = ["Opposite Liquidity", "Fixed RRR"], group = G_RISK)
+rrr       = input.float(2.0, "Fixed RRR (also fallback)", minval = 0.5, step = 0.25, group = G_RISK)
+minRR     = input.float(1.5, "Min Reward:Risk to Take Trade", minval = 0.5, step = 0.25, group = G_RISK)
+maxTargetR = input.float(4.0, "Cap Target At (R, 0 = off)", minval = 0.0, step = 0.5, group = G_RISK)
+beR       = input.float(1.0, "Break-even After (R, 0 = off)", minval = 0.0, step = 0.25, group = G_RISK)
+useTrail  = input.bool(false, "ATR Trailing Stop", group = G_RISK)
+trailStartR = input.float(1.5, "Trail Starts After (R)", minval = 0.5, step = 0.25, group = G_RISK)
+trailMult = input.float(2.0, "Trail Distance (xATR)", minval = 0.5, step = 0.25, group = G_RISK)
+
+allowLong  = tradeDir == "Both" or tradeDir == "Buy Only"
+allowShort = tradeDir == "Both" or tradeDir == "Sell Only"
+doSweep    = entryMode == "Sweep Reclaim" or entryMode == "Both"
+doRetest   = entryMode == "Retest Flip" or entryMode == "Both"
+
+// ------------------------------------------------------------------ Types & state
+type Pool
+    float price
+    int   bar
+    int   touches
+    float rsi
+    line  ln
+
+var array<Pool> hiPools = array.new<Pool>()
+var array<Pool> loPools = array.new<Pool>()
+
+var float flipSup    = na   // broken resistance -> retest support
+var int   flipSupBar = na
+var float flipRes    = na   // broken support -> retest resistance
+var int   flipResBar = na
+
+var float entryPx  = na
+var float stopPx   = na
+var float tpPx     = na
+var float riskDist = na
+
+// ------------------------------------------------------------------ Series
+atr    = ta.atr(atrLen)
+rsi    = ta.rsi(close, rsiLen)
+emaTr  = ta.ema(close, emaLen)
+volMA  = ta.sma(volume, volLen)
+ph     = ta.pivothigh(high, pivLeft, pivRight)
+pl     = ta.pivotlow(low, pivLeft, pivRight)
+inSess = not useSess or not na(time(timeframe.period, sessStr, sessTz))
+
+// ------------------------------------------------------------------ Helpers
+// more touches (stronger pool) = more opaque line, like a volume-weighted liquidity mark
+poolColor(color base, int touches) =>
+    color.new(base, math.max(30, 78 - touches * 12))
+
+addPool(array<Pool> pools, float price, float rsiAt, bool isHigh, int maxN, color base) =>
+    bool merged = false
+    if pools.size() > 0
+        for i = pools.size() - 1 to 0
+            Pool p = pools.get(i)
+            if not merged and math.abs(p.price - price) <= atr * eqTol
+                merged := true
+                p.touches := p.touches + 1
+                if (isHigh and price > p.price) or (not isHigh and price < p.price)
+                    p.price := price
+                    p.rsi := rsiAt
+                    p.ln.set_y1(price)
+                    p.ln.set_y2(price)
+                p.ln.set_color(poolColor(base, p.touches))
+    if not merged
+        line ln = line.new(bar_index - pivRight, price, bar_index, price, extend = extend.right, color = poolColor(base, 1), style = line.style_dotted, width = 1)
+        pools.push(Pool.new(price, bar_index - pivRight, 1, rsiAt, ln))
+        if pools.size() > maxN
+            Pool old = pools.shift()
+            old.ln.delete()
+    merged
+
+// nearest pool at least minDist beyond entry (above = true for long targets)
+nextTarget(array<Pool> pools, float entry, float minDist, bool above) =>
+    float t = na
+    if pools.size() > 0
+        for p in pools
+            if above and p.price >= entry + minDist
+                t := na(t) ? p.price : math.min(t, p.price)
+            if (not above) and p.price <= entry - minDist
+                t := na(t) ? p.price : math.max(t, p.price)
+    t
+
+calcQty(float riskD) =>
+    float byRisk = strategy.equity * riskPct / 100 / (riskD * syminfo.pointvalue)
+    float byCap  = strategy.equity * maxPosPct / 100 / (close * syminfo.pointvalue)
+    math.min(byRisk, byCap)
+
+// ------------------------------------------------------------------ Sweep & break detection
+bool  bearSweep   = false
+int   bearTouch   = 0
+float bearRsiRef  = na
+bool  bullSweep   = false
+int   bullTouch   = 0
+float bullRsiRef  = na
+float brokeHi     = na
+float brokeLo     = na
+
+if hiPools.size() > 0
+    for i = hiPools.size() - 1 to 0
+        Pool p = hiPools.get(i)
+        if high > p.price
+            if close < p.price
+                if not bearSweep
+                    bearSweep := true
+                    bearTouch := p.touches
+                    bearRsiRef := p.rsi
+            else if close > p.price + atr * breakBuf
+                brokeHi := na(brokeHi) ? p.price : math.max(brokeHi, p.price)
+            p.ln.set_extend(extend.none)
+            p.ln.set_x2(bar_index)
+            p.ln.set_color(color.new(color.gray, 85))
+            hiPools.remove(i)
+
+if loPools.size() > 0
+    for i = loPools.size() - 1 to 0
+        Pool p = loPools.get(i)
+        if low < p.price
+            if close > p.price
+                if not bullSweep
+                    bullSweep := true
+                    bullTouch := p.touches
+                    bullRsiRef := p.rsi
+            else if close < p.price - atr * breakBuf
+                brokeLo := na(brokeLo) ? p.price : math.min(brokeLo, p.price)
+            p.ln.set_extend(extend.none)
+            p.ln.set_x2(bar_index)
+            p.ln.set_color(color.new(color.gray, 85))
+            loPools.remove(i)
+
+// new pools are added after the sweep check so they are never tested on their own bar
+if not na(ph)
+    addPool(hiPools, ph, rsi[pivRight], true, maxPools, #ff2d55)
+if not na(pl)
+    addPool(loPools, pl, rsi[pivRight], false, maxPools, #00e5cc)
+
+// ------------------------------------------------------------------ Retest (S/R flip) tracking
+bool retestLong  = false
+bool retestShort = false
+
+if not na(flipSup)
+    if bar_index > flipSupBar and low <= flipSup and close > flipSup and close > open
+        retestLong := true
+        flipSup := na
+    else if bar_index - flipSupBar > retestBars or close < flipSup - atr * 0.5
+        flipSup := na
+
+if not na(flipRes)
+    if bar_index > flipResBar and high >= flipRes and close < flipRes and close < open
+        retestShort := true
+        flipRes := na
+    else if bar_index - flipResBar > retestBars or close > flipRes + atr * 0.5
+        flipRes := na
+
+if not na(brokeHi)
+    flipSup := brokeHi
+    flipSupBar := bar_index
+if not na(brokeLo)
+    flipRes := brokeLo
+    flipResBar := bar_index
+
+// ------------------------------------------------------------------ Sweep confirmation score
+rng      = high - low
+buyShare = rng > 0 ? (close - low) / rng : 0.5
+sellShare = 1 - buyShare
+volSpike = volume > volMA * volMult
+
+int bullScore = (buyShare >= closeShr ? 1 : 0) + (volSpike ? 1 : 0) + (useDiv and rsi > bullRsiRef ? 1 : 0) + (bullTouch >= 2 ? 1 : 0)
+int bearScore = (sellShare >= closeShr ? 1 : 0) + (volSpike ? 1 : 0) + (useDiv and rsi < bearRsiRef ? 1 : 0) + (bearTouch >= 2 ? 1 : 0)
+
+// ------------------------------------------------------------------ Signals
+bool flat      = strategy.position_size == 0
+bool trendLong = not useTrend or close > emaTr
+bool trendShort = not useTrend or close < emaTr
+bool okLong    = flat and allowLong and trendLong and inSess
+bool okShort   = flat and allowShort and trendShort and inSess
+
+bool sweepLong  = doSweep and bullSweep and bullScore >= minScore
+bool sweepShort = doSweep and bearSweep and bearScore >= minScore
+bool longSig    = okLong and (sweepLong or (doRetest and retestLong))
+bool shortSig   = okShort and (sweepShort or (doRetest and retestShort))
+
+bool enterLongSweep   = false
+bool enterLongRetest  = false
+bool enterShortSweep  = false
+bool enterShortRetest = false
+
+// ------------------------------------------------------------------ Execution
+if longSig and not shortSig
+    float sl    = low - atr * stopBuf
+    float riskD = math.max(close - sl, atr * minStopATR)
+    sl := close - riskD
+    float tgt   = tpMode == "Opposite Liquidity" ? nextTarget(hiPools, close, riskD * minRR, true) : na
+    float tp    = na(tgt) ? close + riskD * rrr : tgt
+    if maxTargetR > 0
+        tp := math.min(tp, close + riskD * maxTargetR)
+    float qty   = calcQty(riskD)
+    if riskD <= atr * maxStopATR and (tp - close) / riskD >= minRR and qty > 0
+        string kind = sweepLong ? "Sweep" : "Retest"
+        strategy.entry("Long", strategy.long, qty = qty, comment = "LSR " + kind,
+             alert_message = "LSR LONG " + kind + " " + syminfo.ticker + " entry " + str.tostring(close, format.mintick) + " sl " + str.tostring(sl, format.mintick) + " tp " + str.tostring(tp, format.mintick))
+        strategy.exit("Long Exit", "Long", stop = sl, limit = tp)
+        entryPx := close
+        stopPx := sl
+        tpPx := tp
+        riskDist := riskD
+        if sweepLong
+            enterLongSweep := true
+        else
+            enterLongRetest := true
+
+if shortSig and not longSig
+    float sl    = high + atr * stopBuf
+    float riskD = math.max(sl - close, atr * minStopATR)
+    sl := close + riskD
+    float tgt   = tpMode == "Opposite Liquidity" ? nextTarget(loPools, close, riskD * minRR, false) : na
+    float tp    = na(tgt) ? close - riskD * rrr : tgt
+    if maxTargetR > 0
+        tp := math.max(tp, close - riskD * maxTargetR)
+    float qty   = calcQty(riskD)
+    if riskD <= atr * maxStopATR and (close - tp) / riskD >= minRR and qty > 0
+        string kind = sweepShort ? "Sweep" : "Retest"
+        strategy.entry("Short", strategy.short, qty = qty, comment = "LSR " + kind,
+             alert_message = "LSR SHORT " + kind + " " + syminfo.ticker + " entry " + str.tostring(close, format.mintick) + " sl " + str.tostring(sl, format.mintick) + " tp " + str.tostring(tp, format.mintick))
+        strategy.exit("Short Exit", "Short", stop = sl, limit = tp)
+        entryPx := close
+        stopPx := sl
+        tpPx := tp
+        riskDist := riskD
+        if sweepShort
+            enterShortSweep := true
+        else
+            enterShortRetest := true
+
+// ------------------------------------------------------------------ Break-even / trailing management
+if strategy.position_size > 0
+    if beR > 0 and high >= entryPx + riskDist * beR
+        stopPx := math.max(stopPx, entryPx)
+    if useTrail and high >= entryPx + riskDist * trailStartR
+        stopPx := math.max(stopPx, high - atr * trailMult)
+    strategy.exit("Long Exit", "Long", stop = stopPx, limit = tpPx)
+
+if strategy.position_size < 0
+    if beR > 0 and low <= entryPx - riskDist * beR
+        stopPx := math.min(stopPx, entryPx)
+    if useTrail and low <= entryPx - riskDist * trailStartR
+        stopPx := math.min(stopPx, low + atr * trailMult)
+    strategy.exit("Short Exit", "Short", stop = stopPx, limit = tpPx)
+
+// ------------------------------------------------------------------ Visuals
+bullCol = #00ffbb
+bearCol = #ff1100
+
+// trend line: one color, switches with the EMA side
+plot(useTrend ? emaTr : na, "EMA", close > emaTr ? color.new(bullCol, 30) : color.new(bearCol, 30), 2, plot.style_linebr)
+
+plot(strategy.position_size != 0 ? stopPx : na, "Stop", color.new(bearCol, 20), 1, plot.style_linebr)
+plot(strategy.position_size != 0 ? tpPx : na, "Target", color.new(bullCol, 20), 1, plot.style_linebr)
+bgcolor(strategy.position_size > 0 ? color.new(bullCol, 96) : strategy.position_size < 0 ? color.new(bearCol, 96) : na)
+
+// entry markers offset from the bar, filled triangle = sweep, hollow = retest
+offs = atr * 0.3
+plotchar(enterLongSweep   ? low - offs : na,  "Long Sweep",   "▲", location.absolute, bullCol, size = size.tiny)
+plotchar(enterLongRetest  ? low - offs : na,  "Long Retest",  "△", location.absolute, bullCol, size = size.tiny)
+plotchar(enterShortSweep  ? high + offs : na, "Short Sweep",  "▼", location.absolute, bearCol, size = size.tiny)
+plotchar(enterShortRetest ? high + offs : na, "Short Retest", "▽", location.absolute, bearCol, size = size.tiny)

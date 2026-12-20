@@ -1,0 +1,845 @@
+//@version=6
+// =============================================================================
+//  CVD + SMT DIVERGENCE VWAP - ULTIMATE v2
+// -----------------------------------------------------------------------------
+//  What changed vs v1
+//    - True CVD: intrabar signed volume via lower-timeframe request, with
+//      close-position and bar-polarity fallbacks. v1 used bar polarity only.
+//    - Multi-pivot divergence engine: stores the last N swing pivots in arrays
+//      and scans backwards, so divergences 2-5 swings apart are found. v1 only
+//      ever compared the current pivot to the single previous one.
+//    - Hidden (continuation) divergence in addition to regular (reversal).
+//    - Magnitude filters (ATR-normalised price gap, CVD-unit normalised delta)
+//      so 2-bar noise pivots stop firing signals.
+//    - SMT folded into the same pivot engine, with per-symbol enable and an
+//      invert flag for inversely correlated instruments (gold vs indices).
+//    - 0-100 confluence score: structure, SMT count, VWAP z-score extension,
+//      relative volume, session context, weekly-VWAP alignment, CVD magnitude.
+//      Hover any signal label for the full breakdown.
+//    - Exact volume-weighted variance for the bands (E[vp2]/V - vwap2) instead
+//      of the running-mean approximation.
+//    - VWAP anchor decoupled from the CVD reset switch. In v1, turning off
+//      "Reset CVD" silently turned the daily VWAP into a lifetime VWAP.
+//    - DST-safe session rollover via a single shifted trade-date integer.
+//    - Muted themes plus a global softness dial. Dashboard. Scored alerts.
+//
+//  Repaint note: pivots confirm `prd` bars after the fact, so every marker is
+//  drawn with offset = -prd and every alert fires on bar close. Nothing here
+//  uses lookahead - the signal is simply late by design, not repainting.
+// =============================================================================
+indicator("CVD + SMT Divergence VWAP - ULTIMATE v2", "CVD SMT VWAP v2", overlay = true,
+     max_labels_count = 500, max_boxes_count = 500, max_lines_count = 500)
+
+// =============================================================================
+//  GROUPS
+// =============================================================================
+g_core  = "1 - CORE"
+g_cvd   = "2 - CVD ENGINE"
+g_div   = "3 - DIVERGENCE ENGINE"
+g_smt   = "4 - SMT CROSS-ASSET"
+g_vwap  = "5 - VWAP & BANDS"
+g_score = "6 - SIGNAL SCORING"
+g_sess  = "7 - SESSIONS"
+g_vis   = "8 - VISUALS & THEME"
+g_alrt  = "9 - ALERTS"
+
+// =============================================================================
+//  TYPES
+// =============================================================================
+type Theme
+    color vwap
+    color wk
+    color mo
+    color up1
+    color up2
+    color up3
+    color dn1
+    color dn2
+    color dn3
+    color bull
+    color bear
+    color neut
+    color chip
+    color txt
+    color key
+
+// One confirmed swing pivot plus everything we need to judge it later.
+type Piv
+    float prc          // low (troughs) or high (peaks) at the pivot
+    float cvd          // cumulative delta at the pivot
+    int   bar          // bar_index of the pivot
+    float es           // ES low/high at the pivot
+    float ym           // YM low/high at the pivot
+    float gc           // GC low/high at the pivot
+    float rvol         // relative volume at the pivot
+    float z            // (close - vwap) / stdev at the pivot
+    float atr          // ATR at the pivot, for magnitude normalisation
+    float wdist        // close - weekly VWAP at the pivot
+    bool  kill         // was a kill-zone session active at the pivot
+    int   sess         // trade date of the pivot, so resets are not compared across
+
+type Sig
+    bool   fired  = false
+    bool   hidden = false
+    int    score  = 0
+    int    smtN   = 0
+    string smtTxt = ""
+    string tip    = ""
+    Piv    old    = na
+    Piv    cur    = na
+
+// =============================================================================
+//  INPUTS - CORE
+// =============================================================================
+prd        = input.int(3, "Pivot Sensitivity", minval = 1, maxval = 20, group = g_core,
+     tooltip = "Bars either side of a swing. 2 is very twitchy, 3-5 is the usable range on intraday futures.")
+showTrend  = input.bool(false, "Show Trend Lines",  group = g_core)
+maType     = input.string("EMA", "MA Type", options = ["SMA", "EMA", "RMA", "WMA", "VWMA", "HMA"], group = g_core)
+len1       = input.int(13, "Trend 1 len", group = g_core, inline = "t1")
+off1       = input.int(8,  "offset",      group = g_core, inline = "t1")
+len2       = input.int(8,  "Trend 2 len", group = g_core, inline = "t2")
+off2       = input.int(5,  "offset",      group = g_core, inline = "t2")
+
+// =============================================================================
+//  INPUTS - CVD ENGINE
+// =============================================================================
+cvdMode  = input.string("Auto (Lower TF)", "Delta Method", group = g_cvd,
+     options = ["Auto (Lower TF)", "Close Position", "Bar Polarity"],
+     tooltip = "Auto (Lower TF): sums signed volume from intrabar data - the most honest CVD, but limited by how far back your plan's intrabar history goes.\nClose Position: weights volume by where the bar closed in its range. No data request, full history.\nBar Polarity: the crude v1 method, close vs open.")
+ltfManual = input.string("Auto", "Intrabar Resolution", group = g_cvd,
+     options = ["Auto", "1S", "5S", "15S", "1", "3", "5", "15"],
+     tooltip = "Auto picks 1m on intraday charts, 5m on hourly, 15m on 4h+. Second-based data needs a higher tier plan.")
+resetCVD = input.bool(true, "Reset CVD each session", group = g_cvd,
+     tooltip = "Delta starts at zero every 18:00 ET session open. Off = continuous running delta.")
+cvdUnitLen = input.int(50, "Delta normalisation length", minval = 10, group = g_cvd,
+     tooltip = "Average absolute per-bar delta over this many bars. Divergence magnitude is measured in these units so the filter works the same on ES, BTC or a $4 stock.")
+
+// =============================================================================
+//  INPUTS - DIVERGENCE ENGINE
+// =============================================================================
+showReg      = input.bool(true,  "Regular divergence (reversal)",     group = g_div)
+showHid      = input.bool(false, "Hidden divergence (continuation)",  group = g_div)
+maxPivots    = input.int(20, "Pivots retained", minval = 3, maxval = 60, group = g_div,
+     tooltip = "How many past swings stay in memory to be compared against.")
+maxLookback  = input.int(160, "Max bars between pivots", minval = 10, group = g_div,
+     tooltip = "Hard ceiling on how far back a match can be. With per-session CVD reset enabled the search also stops at the session boundary, since delta from a previous session sits on a different number line.")
+minBarsApart = input.int(6, "Min bars between pivots", minval = 1, group = g_div,
+     tooltip = "Kills the adjacent-pivot noise that makes fast settings unusable.")
+minAtrFrac   = input.float(0.35, "Min price gap (x ATR)", minval = 0.0, step = 0.05, group = g_div,
+     tooltip = "The two swings must be at least this far apart in price, measured in ATR. Rejects flat double bottoms that are really the same swing.")
+minCvdMult   = input.float(1.0, "Min delta gap (x unit)", minval = 0.0, step = 0.1, group = g_div,
+     tooltip = "The CVD gap must be at least this many normalised delta units. This is the filter that separates a real absorption story from rounding.")
+drawLines    = input.bool(true, "Draw divergence lines", group = g_div)
+drawLabels   = input.bool(true, "Draw scored labels",    group = g_div)
+maxDraw      = input.int(40, "Max drawings kept", minval = 5, maxval = 200, group = g_div)
+
+// =============================================================================
+//  INPUTS - SMT
+// =============================================================================
+showSMT  = input.bool(true, "Enable SMT cross-asset check", group = g_smt)
+useES    = input.bool(true, "ES", group = g_smt, inline = "es")
+symES    = input.symbol("CME_MINI:ES1!", "", group = g_smt, inline = "es")
+invES    = input.bool(false, "invert", group = g_smt, inline = "es")
+useYM    = input.bool(true, "YM", group = g_smt, inline = "ym")
+symYM    = input.symbol("CBOT_MINI:YM1!", "", group = g_smt, inline = "ym")
+invYM    = input.bool(false, "invert", group = g_smt, inline = "ym")
+useGC    = input.bool(true, "GC", group = g_smt, inline = "gc")
+symGC    = input.symbol("COMEX:GC1!", "", group = g_smt, inline = "gc")
+invGC    = input.bool(true, "invert", group = g_smt, inline = "gc",
+     tooltip = "Tick invert for instruments that trade inversely to your chart (gold against an equity index, DXY against EURUSD). It flips which side counts as the non-confirmation.")
+labelSMT = input.bool(true, "Label standalone SMT (no CVD divergence)", group = g_smt,
+     tooltip = "Off = SMT only ever appears as a scoring component on a CVD divergence signal. On = also flags bare SMT swings.")
+
+// =============================================================================
+//  INPUTS - VWAP & BANDS
+// =============================================================================
+vwapAnchor = input.string("Session (18:00 ET)", "VWAP Anchor", group = g_vwap,
+     options = ["Session (18:00 ET)", "Day (00:00 ET)", "Week", "Month"],
+     tooltip = "Independent of the CVD reset switch. In v1 these were wired together, so disabling the CVD reset quietly turned the daily VWAP into an all-time VWAP.")
+showBand1 = input.bool(true,  "Band 1", group = g_vwap, inline = "b1")
+mult1     = input.float(1.0, "x", step = 0.1, group = g_vwap, inline = "b1")
+showBand2 = input.bool(true,  "Band 2", group = g_vwap, inline = "b2")
+mult2     = input.float(2.0, "x", step = 0.1, group = g_vwap, inline = "b2")
+showBand3 = input.bool(false, "Band 3", group = g_vwap, inline = "b3")
+mult3     = input.float(3.0, "x", step = 0.1, group = g_vwap, inline = "b3")
+showMidFill    = input.bool(true,  "Fill VWAP to band 1", group = g_vwap)
+showOuterFill1 = input.bool(true,  "Fill band 1 to band 2", group = g_vwap)
+showOuterFill2 = input.bool(false, "Fill band 2 to band 3", group = g_vwap)
+showWeekly  = input.bool(true, "Weekly VWAP",  group = g_vwap, inline = "htf")
+showMonthly = input.bool(true, "Monthly VWAP", group = g_vwap, inline = "htf")
+
+// =============================================================================
+//  INPUTS - SCORING
+// =============================================================================
+minScore   = input.int(45, "Min score to fire", minval = 0, maxval = 100, group = g_score,
+     tooltip = "Signals below this are computed but never drawn or alerted.")
+grailScore = input.int(75, "A+ score", minval = 0, maxval = 100, group = g_score,
+     tooltip = "At or above this the marker goes solid and the A+ alert fires.")
+reqSMT     = input.int(0, "Min SMT confirmations", minval = 0, maxval = 3, group = g_score,
+     tooltip = "Hard gate. 0 = SMT only contributes points. 1+ = no signal at all without cross-asset non-confirmation.")
+zMild      = input.float(1.0, "Mild extension (z)", step = 0.1, minval = 0.0, group = g_score)
+zStrong    = input.float(2.0, "Strong extension (z)", step = 0.1, minval = 0.0, group = g_score,
+     tooltip = "Distance from VWAP in standard deviations. A bullish divergence printed under -2 sigma is a very different trade to one printed at the mean.")
+climaxMult = input.float(1.8, "Climax RVOL", step = 0.1, minval = 1.0, group = g_score)
+
+// =============================================================================
+//  INPUTS - SESSIONS
+// =============================================================================
+showMidLine     = input.bool(true, "Session midline", group = g_sess)
+boxTransparency = input.int(94, "Box fill opacity", minval = 60, maxval = 100, group = g_sess)
+show_tokyo   = input.bool(true, "Tokyo",  inline = "tk", group = g_sess)
+tk_ss        = input.session("1800-0000", "", inline = "tk", group = g_sess)
+show_london  = input.bool(true, "London", inline = "lo", group = g_sess)
+lo_ss        = input.session("0230-0500", "", inline = "lo", group = g_sess)
+show_ny      = input.bool(true, "New York", inline = "ny", group = g_sess)
+ny_ss        = input.session("0830-1200", "", inline = "ny", group = g_sess)
+show_si      = input.bool(true, "Opening Range", inline = "or", group = g_sess)
+si_ss        = input.session("0930-1030", "", inline = "or", group = g_sess)
+extend_or    = input.bool(true, "Extend opening range to session end", group = g_sess)
+killZones    = input.string("NY + Opening Range", "Kill Zone (scored)", group = g_sess,
+     options = ["NY + Opening Range", "London + NY", "All sessions", "Opening Range only", "Off"],
+     tooltip = "Signals inside the chosen windows earn extra score. Everything else still plots, it just scores lower.")
+
+// =============================================================================
+//  INPUTS - VISUALS
+// =============================================================================
+themeChoice = input.string("Slate & Ember", "Theme", group = g_vis,
+     options = ["Slate & Ember", "Blood & Cyan", "Ocean Steel", "Matrix Terminal", "Synthwave Vapor", "Stealth Amber"])
+softness  = input.int(20, "Line softness", minval = 0, maxval = 80, group = g_vis,
+     tooltip = "Global transparency added to every line. Raise it until the chart stops shouting.")
+fillTrans = input.int(95, "Band fill transparency", minval = 80, maxval = 100, group = g_vis)
+showTable = input.bool(true, "Dashboard", group = g_vis, inline = "tb")
+tablePos  = input.string("Top Right", "", group = g_vis, inline = "tb",
+     options = ["Top Right", "Top Left", "Bottom Right", "Bottom Left", "Middle Right"])
+showBg    = input.bool(true, "Signal background tint", group = g_vis)
+
+// =============================================================================
+//  INPUTS - ALERTS
+// =============================================================================
+alBull  = input.bool(true, "Bullish signals", group = g_alrt, inline = "a1")
+alBear  = input.bool(true, "Bearish signals", group = g_alrt, inline = "a1")
+alGrail = input.bool(true, "A+ only channel",  group = g_alrt)
+
+// =============================================================================
+//  THEME  - every palette desaturated; the eye should find the signal, not the
+//  wallpaper. Softness is applied per-plot further down.
+// =============================================================================
+buildTheme(string t) =>
+    Theme th = Theme.new(#8A93A3, #7A6BA8, #C08A55,
+                         #B5686F, #8E4F57, #6B3B42,
+                         #4E9E86, #3D7A68, #2C5A4D,
+                         #4E9E86, #B5686F, #78828F, #1B1F2B, #C8CFD9, #7E8896)
+    if t == "Blood & Cyan"
+        th := Theme.new(#8A93A3, #7A6BA8, #C08A55,
+                        #B0555F, #883F49, #642F36,
+                        #4E93A8, #3C7488, #2B5566,
+                        #4E93A8, #B0555F, #78828F, #1A1E29, #C8CFD9, #7E8896)
+    else if t == "Ocean Steel"
+        th := Theme.new(#96A0AE, #7C8AA0, #C08A6A,
+                        #C08A6A, #9A6B51, #73503C,
+                        #5B9BB5, #467B90, #33596A, 
+                        #5B9BB5, #C08A6A, #7B8694, #1A1E26, #CBD2DA, #808A96)
+    else if t == "Matrix Terminal"
+        th := Theme.new(#8E9A8E, #6F8C6F, #B08A4E,
+                        #B08A4E, #8A6C3C, #66502D,
+                        #6FA36B, #567F53, #3D5C3B,
+                        #6FA36B, #B08A4E, #78857A, #171C18, #C6D0C6, #7C887E)
+    else if t == "Synthwave Vapor"
+        th := Theme.new(#9A94AE, #7E6FA8, #B57EA8,
+                        #B57EA8, #8E6183, #684760,
+                        #7E9BC4, #62789A, #465671,
+                        #7E9BC4, #B57EA8, #837E96, #1B1826, #CCC6DA, #857F96)
+    else if t == "Stealth Amber"
+        th := Theme.new(#9A9488, #8A8270, #7E7768,
+                        #C09355, #987341, #6F5430,
+                        #9AA85F, #78854A, #565F35,
+                        #9AA85F, #C09355, #857F72, #201D18, #D2CCBE, #8A8375)
+    th
+
+th = buildTheme(themeChoice)
+soft(color c, int extra) => color.new(c, math.min(extra + softness, 100))
+
+// =============================================================================
+//  HELPERS
+// =============================================================================
+get_ma(float src, int length, string type) =>
+    float ma = na
+    if type == "SMA"
+        ma := ta.sma(src, length)
+    else if type == "EMA"
+        ma := ta.ema(src, length)
+    else if type == "RMA"
+        ma := ta.rma(src, length)
+    else if type == "WMA"
+        ma := ta.wma(src, length)
+    else if type == "VWMA"
+        ma := ta.vwma(src, length)
+    else if type == "HMA"
+        ma := ta.hma(src, length)
+    ma
+
+// =============================================================================
+//  TRADE DATE / ANCHORS
+//  One shifted timestamp drives session, week and month rollover. Shifting the
+//  epoch forward six hours puts the 18:00 ET futures open on midnight, so plain
+//  calendar functions in New York time give a DST-safe trade date with no
+//  hand-rolled timestamp arithmetic.
+// =============================================================================
+int shifted = time + 6 * 3600 * 1000
+int tradeDay = year(shifted, "America/New_York") * 10000 + month(shifted, "America/New_York") * 100 + dayofmonth(shifted, "America/New_York")
+int tradeWk  = year(shifted, "America/New_York") * 100 + weekofyear(shifted, "America/New_York")
+int tradeMo  = year(shifted, "America/New_York") * 100 + month(shifted, "America/New_York")
+int calDay   = year(time, "America/New_York") * 10000 + month(time, "America/New_York") * 100 + dayofmonth(time, "America/New_York")
+
+bool isNewSession = ta.change(tradeDay) != 0
+bool isNewCalDay  = ta.change(calDay)   != 0
+bool isNewWeek    = ta.change(tradeWk)  != 0
+bool isNewMonth   = ta.change(tradeMo)  != 0
+
+bool isNewAnchor = switch vwapAnchor
+    "Day (00:00 ET)" => isNewCalDay
+    "Week"           => isNewWeek
+    "Month"          => isNewMonth
+    => isNewSession
+
+// =============================================================================
+//  CVD ENGINE
+// =============================================================================
+ltfRes = ltfManual != "Auto" ? ltfManual : timeframe.in_seconds() >= 14400 ? "15" : timeframe.in_seconds() >= 3600 ? "5" : "1"
+
+// Signed volume per intrabar candle, summed back up to the chart bar.
+ltfArr = request.security_lower_tf(syminfo.tickerid, ltfRes, close > open ? volume : close < open ? -volume : 0.0)
+
+float barRng   = high - low
+float polDelta = close > open ? volume : close < open ? -volume : 0.0
+float posDelta = barRng > 0 ? volume * (2.0 * (close - low) / barRng - 1.0) : 0.0
+bool  ltfOk    = not na(ltfArr) and array.size(ltfArr) > 0
+float ltfDelta = ltfOk ? array.sum(ltfArr) : posDelta
+
+float delta = switch cvdMode
+    "Close Position" => posDelta
+    "Bar Polarity"   => polDelta
+    => ltfDelta
+
+var float running_cvd = 0.0
+running_cvd := resetCVD and isNewSession ? delta : running_cvd + delta
+
+// Normalisation unit: the average absolute delta of a single bar. Every
+// magnitude test downstream is expressed in these units so the same settings
+// behave identically on ES, BTC and a low-float small cap.
+float cvdUnit = math.max(ta.sma(math.abs(delta), cvdUnitLen), 1e-9)
+float cvdSlope = running_cvd - running_cvd[prd > 1 ? prd : 1]
+
+// =============================================================================
+//  ANCHORED VWAP + EXACT VOLUME-WEIGHTED STDDEV
+//  variance = E[v*p^2]/V - vwap^2, which is the closed form. v1 accumulated
+//  squared deviations against the *running* mean, which drifts and understates
+//  the band width early in a session.
+// =============================================================================
+var float cum_pv  = 0.0
+var float cum_pv2 = 0.0
+var float cum_v   = 0.0
+var float cum_pv_w = 0.0, var float cum_v_w = 0.0
+var float cum_pv_m = 0.0, var float cum_v_m = 0.0
+
+if isNewAnchor
+    cum_pv  := 0.0
+    cum_pv2 := 0.0
+    cum_v   := 0.0
+if isNewWeek
+    cum_pv_w := 0.0
+    cum_v_w  := 0.0
+if isNewMonth
+    cum_pv_m := 0.0
+    cum_v_m  := 0.0
+
+float typical = hlc3
+cum_pv  += typical * volume
+cum_pv2 += typical * typical * volume
+cum_v   += volume
+
+float vwapv    = cum_v > 0 ? cum_pv / cum_v : typical
+float variance = cum_v > 0 ? math.max(cum_pv2 / cum_v - vwapv * vwapv, 0.0) : 0.0
+float stdevVal = math.sqrt(variance)
+float zscore   = stdevVal > 0 ? (close - vwapv) / stdevVal : 0.0
+
+cum_pv_w += typical * volume
+cum_v_w  += volume
+float wkVwap = cum_v_w > 0 ? cum_pv_w / cum_v_w : typical
+
+cum_pv_m += typical * volume
+cum_v_m  += volume
+float moVwap = cum_v_m > 0 ? cum_pv_m / cum_v_m : typical
+
+float curU1 = vwapv + stdevVal * mult1
+float curU2 = vwapv + stdevVal * mult2
+float curU3 = vwapv + stdevVal * mult3
+float curL1 = vwapv - stdevVal * mult1
+float curL2 = vwapv - stdevVal * mult2
+float curL3 = vwapv - stdevVal * mult3
+
+// =============================================================================
+//  SESSION FLAGS (also feed the kill-zone score)
+// =============================================================================
+inTokyo  = not na(time(timeframe.period, tk_ss + ":1234567", "America/New_York"))
+inLondon = not na(time(timeframe.period, lo_ss + ":1234567", "America/New_York"))
+inNY     = not na(time(timeframe.period, ny_ss + ":1234567", "America/New_York"))
+inOR     = not na(time(timeframe.period, si_ss + ":1234567", "America/New_York"))
+
+bool inKill = switch killZones
+    "London + NY"        => inLondon or inNY
+    "All sessions"       => inTokyo or inLondon or inNY or inOR
+    "Opening Range only" => inOR
+    "Off"                => false
+    => inNY or inOR
+
+// =============================================================================
+//  SMT DATA - one tuple request per symbol instead of six scalar requests
+// =============================================================================
+[es_l, es_h] = request.security(symES, timeframe.period, [low, high], ignore_invalid_symbol = true)
+[ym_l, ym_h] = request.security(symYM, timeframe.period, [low, high], ignore_invalid_symbol = true)
+[gc_l, gc_h] = request.security(symGC, timeframe.period, [low, high], ignore_invalid_symbol = true)
+
+// =============================================================================
+//  PIVOT CAPTURE
+// =============================================================================
+float atrv    = ta.atr(14)
+float volBase = ta.sma(volume, 20)
+float rvol    = volBase > 0 ? volume / volBase : 1.0
+
+pl = ta.pivotlow(low, prd, prd)
+ph = ta.pivothigh(high, prd, prd)
+
+var array<Piv> lows  = array.new<Piv>()
+var array<Piv> highs = array.new<Piv>()
+
+pushPiv(array<Piv> arr, Piv p) =>
+    arr.push(p)
+    if arr.size() > maxPivots
+        arr.shift()
+
+if not na(pl)
+    pushPiv(lows, Piv.new(low[prd], running_cvd[prd], bar_index - prd,
+                          es_l[prd], ym_l[prd], gc_l[prd],
+                          nz(rvol[prd], 1.0), nz(zscore[prd], 0.0), nz(atrv[prd], 0.0),
+                          nz(close[prd] - wkVwap[prd], 0.0), inKill[prd], tradeDay[prd]))
+
+if not na(ph)
+    pushPiv(highs, Piv.new(high[prd], running_cvd[prd], bar_index - prd,
+                           es_h[prd], ym_h[prd], gc_h[prd],
+                           nz(rvol[prd], 1.0), nz(zscore[prd], 0.0), nz(atrv[prd], 0.0),
+                           nz(close[prd] - wkVwap[prd], 0.0), inKill[prd], tradeDay[prd]))
+
+// =============================================================================
+//  DIVERGENCE MATCHING
+//  Walk backwards from the newest pivot through everything still in memory and
+//  take the first swing that satisfies structure *and* magnitude. v1 could only
+//  ever see one pivot back, which is why it missed the multi-swing absorption
+//  patterns that are the whole point of watching delta.
+// =============================================================================
+findMatch(array<Piv> arr, bool bullish, bool hidden) =>
+    Piv res = na
+    int n = arr.size()
+    if n >= 2
+        Piv cur = arr.get(n - 1)
+        for i = n - 2 to 0
+            Piv o = arr.get(i)
+            int dist = cur.bar - o.bar
+            if dist > maxLookback
+                break
+            // A per-session CVD reset makes delta from a previous session a
+            // different number line entirely. Pivots are ordered, so once we
+            // cross the boundary every older pivot is out of scope too.
+            if resetCVD and o.sess != cur.sess
+                break
+            if dist >= minBarsApart
+                bool prcOk = false
+                bool cvdOk = false
+                if bullish
+                    // regular: lower low in price, higher low in delta
+                    // hidden : higher low in price, lower low in delta
+                    prcOk := hidden ? cur.prc > o.prc : cur.prc < o.prc
+                    cvdOk := hidden ? cur.cvd < o.cvd : cur.cvd > o.cvd
+                else
+                    prcOk := hidden ? cur.prc < o.prc : cur.prc > o.prc
+                    cvdOk := hidden ? cur.cvd > o.cvd : cur.cvd < o.cvd
+                float prcGap = math.abs(cur.prc - o.prc)
+                float cvdGap = math.abs(cur.cvd - o.cvd)
+                float atrRef = math.max(nz(cur.atr), nz(o.atr))
+                bool  magOk  = prcGap >= minAtrFrac * atrRef and cvdGap >= minCvdMult * cvdUnit
+                if prcOk and cvdOk and magOk
+                    res := o
+                    break
+    res
+
+// =============================================================================
+//  SMT EVALUATION
+//  A correlated market that refuses to print the same extreme is the tell. The
+//  invert flag flips which side counts, for instruments that trade opposite the
+//  chart symbol.
+// =============================================================================
+smtOne(float curV, float oldV, bool bullish, bool inv, bool use) =>
+    bool ok = false
+    if use and showSMT and not na(curV) and not na(oldV)
+        bool higher = curV > oldV
+        // bullish: peer holds a HIGHER low while we make a lower low
+        // bearish: peer makes a LOWER high while we make a higher high
+        ok := bullish ? (inv ? not higher : higher) : (inv ? higher : not higher)
+    ok
+
+smtCount(Piv cur, Piv o, bool bullish) =>
+    int n = 0
+    if smtOne(cur.es, o.es, bullish, invES, useES)
+        n += 1
+    if smtOne(cur.ym, o.ym, bullish, invYM, useYM)
+        n += 1
+    if smtOne(cur.gc, o.gc, bullish, invGC, useGC)
+        n += 1
+    n
+
+smtText(Piv cur, Piv o, bool bullish) =>
+    string s = ""
+    if smtOne(cur.es, o.es, bullish, invES, useES)
+        s += "ES "
+    if smtOne(cur.ym, o.ym, bullish, invYM, useYM)
+        s += "YM "
+    if smtOne(cur.gc, o.gc, bullish, invGC, useGC)
+        s += "GC "
+    s
+
+// =============================================================================
+//  SCORING  (0 - 100)
+//    structure   25   the divergence itself
+//    SMT         24   8 per confirming cross-asset, capped at three
+//    extension   15   how far from VWAP the swing printed, in sigma
+//    magnitude   10   size of the delta gap in normalised units
+//    volume      10   relative volume at the swing
+//    kill zone    8   inside the chosen session windows
+//    weekly VWAP  8   located correctly against higher-timeframe value
+// =============================================================================
+scoreSignal(Piv cur, Piv o, bool bullish, bool hidden, int smtN, string smtTxt) =>
+    Sig sig = Sig.new()
+    string tip = (hidden ? "HIDDEN " : "") + (bullish ? "BULLISH" : "BEARISH") + " CVD DIVERGENCE\n"
+    int s = 25
+    tip += "Structure ................ 25\n"
+
+    int smtPts = math.min(smtN * 8, 24)
+    s += smtPts
+    tip += "SMT " + (smtN > 0 ? "(" + str.trim(smtTxt) + ")" : "(none)") + str.repeat(" ", math.max(1, 20 - str.length(smtTxt))) + str.tostring(smtPts) + "\n"
+
+    // Extension. A reversal wants to be stretched away from value; a
+    // continuation wants to be on the trending side of it.
+    float az = math.abs(cur.z)
+    bool  rightSide = hidden ? (bullish ? cur.z > 0 : cur.z < 0) : (bullish ? cur.z < 0 : cur.z > 0)
+    int extPts = rightSide ? (az >= zStrong ? 15 : az >= zMild ? 8 : 3) : 0
+    s += extPts
+    tip += "VWAP z-score " + str.tostring(cur.z, "#.##") + " ......... " + str.tostring(extPts) + "\n"
+
+    float gapU = math.abs(cur.cvd - o.cvd) / cvdUnit
+    int magPts = gapU >= 3.0 ? 10 : gapU >= 2.0 ? 6 : gapU >= 1.0 ? 3 : 0
+    s += magPts
+    tip += "Delta gap " + str.tostring(gapU, "#.#") + "u ............. " + str.tostring(magPts) + "\n"
+
+    int volPts = cur.rvol >= climaxMult ? 10 : cur.rvol >= 1.2 ? 6 : cur.rvol >= 0.8 ? 2 : 0
+    s += volPts
+    tip += "RVOL " + str.tostring(cur.rvol, "#.##") + " ................ " + str.tostring(volPts) + "\n"
+
+    int killPts = cur.kill ? 8 : 0
+    s += killPts
+    tip += "Kill zone ................. " + str.tostring(killPts) + "\n"
+
+    bool wkOk = hidden ? (bullish ? cur.wdist > 0 : cur.wdist < 0) : (bullish ? cur.wdist < 0 : cur.wdist > 0)
+    int wkPts = wkOk ? 8 : 0
+    s += wkPts
+    tip += "Weekly VWAP location ...... " + str.tostring(wkPts) + "\n"
+
+    tip += "-----------------------------\n"
+    tip += "SCORE ..................... " + str.tostring(s) + " / 100\n"
+    tip += "Swing gap: " + str.tostring(cur.bar - o.bar) + " bars"
+
+    sig.score  := s
+    sig.tip    := tip
+    sig.hidden := hidden
+    sig.smtN   := smtN
+    sig.smtTxt := smtTxt
+    sig
+
+evaluate(array<Piv> arr, bool bullish, bool hidden, bool fresh) =>
+    Sig sig = Sig.new()
+    if fresh and arr.size() >= 2
+        Piv m = findMatch(arr, bullish, hidden)
+        if not na(m)
+            Piv cur = arr.get(arr.size() - 1)
+            int    n = smtCount(cur, m, bullish)
+            string t = smtText(cur, m, bullish)
+            sig := scoreSignal(cur, m, bullish, hidden, n, t)
+            sig.old := m
+            sig.cur := cur
+            sig.fired := sig.score >= minScore and n >= reqSMT
+    sig
+
+bool freshLow  = not na(pl)
+bool freshHigh = not na(ph)
+
+Sig sBull  = evaluate(lows,  true,  false, freshLow  and showReg)
+Sig sBear  = evaluate(highs, false, false, freshHigh and showReg)
+Sig sHBull = evaluate(lows,  true,  true,  freshLow  and showHid)
+Sig sHBear = evaluate(highs, false, true,  freshHigh and showHid)
+
+// Regular beats hidden on the same swing - never stack two labels on one pivot.
+Sig bullSig = sBull.fired ? sBull : sHBull
+Sig bearSig = sBear.fired ? sBear : sHBear
+bool bullFire = bullSig.fired
+bool bearFire = bearSig.fired
+
+// =============================================================================
+//  STANDALONE SMT (no CVD divergence) - optional, deliberately understated
+// =============================================================================
+bool bareSmtBull = false
+bool bareSmtBear = false
+string bareBullTxt = ""
+string bareBearTxt = ""
+if labelSMT and showSMT and freshLow and not bullFire and lows.size() >= 2
+    Piv bc = lows.get(lows.size() - 1)
+    Piv bo = lows.get(lows.size() - 2)
+    if bc.prc < bo.prc and bc.bar - bo.bar >= minBarsApart and math.abs(bc.prc - bo.prc) >= minAtrFrac * nz(bc.atr)
+        if smtCount(bc, bo, true) > 0
+            bareSmtBull := true
+            bareBullTxt := str.trim(smtText(bc, bo, true))
+if labelSMT and showSMT and freshHigh and not bearFire and highs.size() >= 2
+    Piv sc = highs.get(highs.size() - 1)
+    Piv so = highs.get(highs.size() - 2)
+    if sc.prc > so.prc and sc.bar - so.bar >= minBarsApart and math.abs(sc.prc - so.prc) >= minAtrFrac * nz(sc.atr)
+        if smtCount(sc, so, false) > 0
+            bareSmtBear := true
+            bareBearTxt := str.trim(smtText(sc, so, false))
+
+// =============================================================================
+//  PLOTS
+// =============================================================================
+float ma1 = get_ma(hl2, len1, maType)
+float ma2 = get_ma(hl2, len2, maType)
+plot(showTrend ? ma1 : na, "Trend 1", color = soft(th.neut, 10), offset = off1, linewidth = 2)
+plot(showTrend ? ma2 : na, "Trend 2", color = soft(th.up1,  25), offset = off2, linewidth = 2)
+
+vwapPlot = plot(vwapv, "VWAP", color = soft(th.vwap, 0), linewidth = 2)
+plot(showWeekly  ? wkVwap : na, "Weekly VWAP",  color = soft(th.wk, 15), linewidth = 2, style = plot.style_circles)
+plot(showMonthly ? moVwap : na, "Monthly VWAP", color = soft(th.mo, 15), linewidth = 2, style = plot.style_circles)
+
+u1Plot = plot(showBand1 ? curU1 : na, "+1 sigma", color = soft(th.up1, 15))
+u2Plot = plot(showBand2 ? curU2 : na, "+2 sigma", color = soft(th.up2, 15))
+u3Plot = plot(showBand3 ? curU3 : na, "+3 sigma", color = soft(th.up3, 15))
+l1Plot = plot(showBand1 ? curL1 : na, "-1 sigma", color = soft(th.dn1, 15))
+l2Plot = plot(showBand2 ? curL2 : na, "-2 sigma", color = soft(th.dn2, 15))
+l3Plot = plot(showBand3 ? curL3 : na, "-3 sigma", color = soft(th.dn3, 15))
+
+fill(vwapPlot, u1Plot, color = showMidFill    and showBand1                ? color.new(th.up1, fillTrans) : na, title = "VWAP to +1")
+fill(vwapPlot, l1Plot, color = showMidFill    and showBand1                ? color.new(th.dn1, fillTrans) : na, title = "VWAP to -1")
+fill(u1Plot,   u2Plot, color = showOuterFill1 and showBand1 and showBand2  ? color.new(th.up2, fillTrans) : na, title = "+1 to +2")
+fill(l1Plot,   l2Plot, color = showOuterFill1 and showBand1 and showBand2  ? color.new(th.dn2, fillTrans) : na, title = "-1 to -2")
+fill(u2Plot,   u3Plot, color = showOuterFill2 and showBand2 and showBand3  ? color.new(th.up3, fillTrans) : na, title = "+2 to +3")
+fill(l2Plot,   l3Plot, color = showOuterFill2 and showBand2 and showBand3  ? color.new(th.dn3, fillTrans) : na, title = "-2 to -3")
+
+// =============================================================================
+//  SIGNAL DRAWINGS
+// =============================================================================
+scoreColor(int s, bool bullish) =>
+    color base = bullish ? th.bull : th.bear
+    int   mid  = (minScore + grailScore) / 2
+    s >= grailScore ? color.new(base, 5) : s >= mid ? color.new(base, 28) : color.new(base, 50)
+
+var array<line>  drawnL = array.new<line>()
+var array<label> drawnB = array.new<label>()
+
+keepLine(line l) =>
+    drawnL.push(l)
+    if drawnL.size() > maxDraw
+        line.delete(drawnL.shift())
+
+keepLabel(label b) =>
+    drawnB.push(b)
+    if drawnB.size() > maxDraw
+        label.delete(drawnB.shift())
+
+renderSig(Sig sig, bool bullish) =>
+    if sig.fired
+        color acc = scoreColor(sig.score, bullish)
+        if drawLines
+            keepLine(line.new(sig.old.bar, sig.old.prc, sig.cur.bar, sig.cur.prc,
+                 color = color.new(bullish ? th.bull : th.bear, sig.score >= grailScore ? 25 : 48),
+                 width = sig.score >= grailScore ? 2 : 1,
+                 style = sig.hidden ? line.style_dotted : line.style_solid))
+        if drawLabels
+            string head = (sig.hidden ? "h" : "") + (bullish ? "BULL " : "BEAR ") + str.tostring(sig.score)
+            string body = sig.smtN > 0 ? head + "  " + str.trim(sig.smtTxt) : head
+            keepLabel(label.new(sig.cur.bar, sig.cur.prc, body,
+                 style     = bullish ? label.style_label_up : label.style_label_down,
+                 color     = color.new(th.chip, 12),
+                 textcolor = color.new(acc, 0),
+                 size      = sig.score >= grailScore ? size.normal : size.small,
+                 tooltip   = sig.tip))
+
+renderSig(bullSig, true)
+renderSig(bearSig, false)
+
+if bareSmtBull and drawLabels
+    keepLabel(label.new(bar_index - prd, low[prd], bareBullTxt + " SMT",
+         style = label.style_label_up, color = color.new(th.chip, 35),
+         textcolor = color.new(th.bull, 30), size = size.tiny,
+         tooltip = "Cross-asset non-confirmation without a supporting CVD divergence.\nContext only - not a scored signal."))
+if bareSmtBear and drawLabels
+    keepLabel(label.new(bar_index - prd, high[prd], bareBearTxt + " SMT",
+         style = label.style_label_down, color = color.new(th.chip, 35),
+         textcolor = color.new(th.bear, 30), size = size.tiny,
+         tooltip = "Cross-asset non-confirmation without a supporting CVD divergence.\nContext only - not a scored signal."))
+
+plotshape(bullFire and bullSig.score <  grailScore, "Bullish Divergence",    shape.triangleup,   location.belowbar, color = scoreColor(bullSig.score, true),  size = size.tiny,  offset = -prd)
+plotshape(bullFire and bullSig.score >= grailScore, "Bullish Divergence A+", shape.triangleup,   location.belowbar, color = scoreColor(bullSig.score, true),  size = size.small, offset = -prd)
+plotshape(bearFire and bearSig.score <  grailScore, "Bearish Divergence",    shape.triangledown, location.abovebar, color = scoreColor(bearSig.score, false), size = size.tiny,  offset = -prd)
+plotshape(bearFire and bearSig.score >= grailScore, "Bearish Divergence A+", shape.triangledown, location.abovebar, color = scoreColor(bearSig.score, false), size = size.small, offset = -prd)
+
+bgcolor(showBg ? (bullFire ? color.new(th.bull, 92) : bearFire ? color.new(th.bear, 92) : na) : na, offset = -prd, title = "Signal tint")
+
+// =============================================================================
+//  SESSION ENGINE
+// =============================================================================
+process_session(string session_spec, string session_title, color session_clr, bool is_enabled, bool extend_to_eos) =>
+    // Evaluated on every bar, outside the guard: a variable declared inside a
+    // conditional block only advances its history when that block runs, which
+    // makes in_now[1] unreliable.
+    bool in_now = is_enabled and timeframe.isintraday and not na(time(timeframe.period, session_spec + ":1234567", "America/New_York"))
+    if is_enabled and timeframe.isintraday
+        var box   b_obj = na
+        var line  l_obj = na
+        var float s_hi  = na
+        var float s_lo  = na
+        var bool  active_ext = false
+
+        if isNewSession
+            active_ext := false
+
+        if in_now and not in_now[1]
+            s_hi := high
+            s_lo := low
+            active_ext := true
+            b_obj := box.new(bar_index, s_hi, bar_index + 1, s_lo,
+                 border_color = color.new(session_clr, 55), border_width = 1,
+                 bgcolor      = color.new(session_clr, boxTransparency),
+                 text = session_title, text_color = color.new(session_clr, 25),
+                 text_size = size.tiny, text_halign = text.align_left, text_valign = text.align_top)
+            if showMidLine
+                l_obj := line.new(bar_index, hl2, bar_index + 1, hl2, color = color.new(session_clr, 45), style = line.style_dashed)
+            // Ends the branch on a void call so every arm of the if/else-if
+            // chain has the same return type. Idempotent - box.new already set
+            // this edge.
+            box.set_right(b_obj, bar_index + 1)
+        else if in_now and not na(b_obj)
+            s_hi := math.max(s_hi, high)
+            s_lo := math.min(s_lo, low)
+            box.set_top(b_obj, s_hi)
+            box.set_bottom(b_obj, s_lo)
+            box.set_right(b_obj, bar_index + 1)
+            if showMidLine and not na(l_obj)
+                float mid_val = (s_hi + s_lo) / 2.0
+                line.set_xy1(l_obj, box.get_left(b_obj), mid_val)
+                line.set_xy2(l_obj, bar_index + 1, mid_val)
+        else if extend_to_eos and active_ext and not in_now and not na(b_obj)
+            box.set_right(b_obj, bar_index + 1)
+            if showMidLine and not na(l_obj)
+                line.set_xy2(l_obj, bar_index + 1, (s_hi + s_lo) / 2.0)
+
+process_session(tk_ss, "Tokyo",         th.wk,   show_tokyo,  false)
+process_session(lo_ss, "London",        th.mo,   show_london, false)
+process_session(ny_ss, "New York",      th.bear, show_ny,     false)
+process_session(si_ss, "Opening Range", th.bull, show_si,     extend_or)
+
+// =============================================================================
+//  DASHBOARD
+// =============================================================================
+var int    lastDir   = 0
+var int    lastScore = 0
+var int    lastBar   = na
+var string lastTag   = ""
+if bullFire
+    lastDir   := 1
+    lastScore := bullSig.score
+    lastBar   := bar_index - prd
+    lastTag   := (bullSig.hidden ? "hBULL " : "BULL ") + (bullSig.smtN > 0 ? str.trim(bullSig.smtTxt) : "")
+if bearFire
+    lastDir   := -1
+    lastScore := bearSig.score
+    lastBar   := bar_index - prd
+    lastTag   := (bearSig.hidden ? "hBEAR " : "BEAR ") + (bearSig.smtN > 0 ? str.trim(bearSig.smtTxt) : "")
+
+zTxt(float z) => math.abs(z) >= zStrong ? "STRETCHED" : math.abs(z) >= zMild ? "EXTENDED" : "AT VALUE"
+zCol(float z) => math.abs(z) >= zStrong ? (z > 0 ? th.bear : th.bull) : math.abs(z) >= zMild ? th.mo : th.neut
+dCol(float v) => v > 0 ? th.bull : v < 0 ? th.bear : th.neut
+
+var table dash = na
+if showTable and barstate.islast
+    if not na(dash)
+        table.delete(dash)
+    tblPos = switch tablePos
+        "Top Left"      => position.top_left
+        "Bottom Right"  => position.bottom_right
+        "Bottom Left"   => position.bottom_left
+        "Middle Right"  => position.middle_right
+        => position.top_right
+    dash := table.new(tblPos, 2, 9, bgcolor = color.new(th.chip, 14), border_width = 1, border_color = color.new(th.key, 80), frame_width = 1, frame_color = color.new(th.key, 75))
+
+    table.cell(dash, 0, 0, "CVD SMT VWAP", text_color = color.new(th.txt, 0), text_size = size.small, text_halign = text.align_left)
+    table.cell(dash, 1, 0, ltfOk and cvdMode == "Auto (Lower TF)" ? ltfRes + "m intrabar" : cvdMode == "Auto (Lower TF)" ? "NO INTRABAR" : cvdMode,
+         text_color = color.new(ltfOk or cvdMode != "Auto (Lower TF)" ? th.key : th.mo, 0), text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(dash, 0, 1, "Session CVD", text_color = color.new(th.key, 0), text_size = size.tiny, text_halign = text.align_left)
+    table.cell(dash, 1, 1, str.tostring(running_cvd, format.volume), text_color = color.new(dCol(running_cvd), 0), text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(dash, 0, 2, "Delta slope", text_color = color.new(th.key, 0), text_size = size.tiny, text_halign = text.align_left)
+    table.cell(dash, 1, 2, str.tostring(cvdSlope / cvdUnit, "#.#") + "u", text_color = color.new(dCol(cvdSlope), 0), text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(dash, 0, 3, "VWAP z-score", text_color = color.new(th.key, 0), text_size = size.tiny, text_halign = text.align_left)
+    table.cell(dash, 1, 3, str.tostring(zscore, "#.##") + "  " + zTxt(zscore), text_color = color.new(zCol(zscore), 0), text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(dash, 0, 4, "RVOL", text_color = color.new(th.key, 0), text_size = size.tiny, text_halign = text.align_left)
+    table.cell(dash, 1, 4, str.tostring(rvol, "#.##") + (rvol >= climaxMult ? "  CLIMAX" : ""), text_color = color.new(rvol >= climaxMult ? th.mo : th.txt, 0), text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(dash, 0, 5, "Weekly VWAP", text_color = color.new(th.key, 0), text_size = size.tiny, text_halign = text.align_left)
+    table.cell(dash, 1, 5, close > wkVwap ? "ABOVE" : "BELOW", text_color = color.new(close > wkVwap ? th.bull : th.bear, 0), text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(dash, 0, 6, "Session", text_color = color.new(th.key, 0), text_size = size.tiny, text_halign = text.align_left)
+    table.cell(dash, 1, 6, inOR ? "OPENING RANGE" : inNY ? "NEW YORK" : inLondon ? "LONDON" : inTokyo ? "TOKYO" : "OFF HOURS",
+         text_color = color.new(inKill ? th.bull : th.key, 0), text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(dash, 0, 7, "Pivots held", text_color = color.new(th.key, 0), text_size = size.tiny, text_halign = text.align_left)
+    table.cell(dash, 1, 7, str.tostring(lows.size()) + "L / " + str.tostring(highs.size()) + "H", text_color = color.new(th.key, 0), text_size = size.tiny, text_halign = text.align_right)
+
+    table.cell(dash, 0, 8, "Last signal", text_color = color.new(th.key, 0), text_size = size.tiny, text_halign = text.align_left)
+    table.cell(dash, 1, 8, lastDir == 0 ? "-" : lastTag + str.tostring(lastScore) + "  " + str.tostring(bar_index - lastBar) + "b ago",
+         text_color = color.new(lastDir == 1 ? th.bull : lastDir == -1 ? th.bear : th.key, 0), text_size = size.tiny, text_halign = text.align_right)
+
+// =============================================================================
+//  ALERTS
+//  Dynamic alert() carries the score and SMT breakdown; the alertcondition()
+//  entries stay for anyone who prefers the static dropdown.
+// =============================================================================
+alertMsg(Sig sig, bool bullish) =>
+    str.format("{0} {1} CVD DIV | {2} | score {3}/100 | SMT {4} | z {5} | RVOL {6} | {7}",
+         syminfo.ticker, bullish ? "BULLISH" : "BEARISH",
+         timeframe.period, sig.score,
+         sig.smtN > 0 ? str.trim(sig.smtTxt) : "none",
+         str.tostring(sig.cur.z, "#.##"), str.tostring(sig.cur.rvol, "#.##"),
+         str.tostring(close, format.mintick))
+
+if bullFire and alBull
+    alert(alertMsg(bullSig, true), alert.freq_once_per_bar_close)
+if bearFire and alBear
+    alert(alertMsg(bearSig, false), alert.freq_once_per_bar_close)
+if alGrail and ((bullFire and bullSig.score >= grailScore) or (bearFire and bearSig.score >= grailScore))
+    alert(alertMsg(bullFire and bullSig.score >= grailScore ? bullSig : bearSig, bullFire and bullSig.score >= grailScore), alert.freq_once_per_bar_close)
+
+alertcondition(bullFire, "CVD Bullish Divergence", "Bullish CVD divergence confirmed on {{ticker}} {{interval}} at {{close}}")
+alertcondition(bearFire, "CVD Bearish Divergence", "Bearish CVD divergence confirmed on {{ticker}} {{interval}} at {{close}}")
+alertcondition(bullFire and bullSig.score >= grailScore, "A+ Bullish", "A+ bullish confluence on {{ticker}} {{interval}} at {{close}}")
+alertcondition(bearFire and bearSig.score >= grailScore, "A+ Bearish", "A+ bearish confluence on {{ticker}} {{interval}} at {{close}}")
+alertcondition(bareSmtBull, "SMT Bullish (bare)", "Cross-asset bullish SMT on {{ticker}} {{interval}}")
+alertcondition(bareSmtBear, "SMT Bearish (bare)", "Cross-asset bearish SMT on {{ticker}} {{interval}}")
