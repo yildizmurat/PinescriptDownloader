@@ -1,0 +1,431 @@
+//@version=6
+indicator("Binance Macro Confluence Structure Engine v2", shorttitle="Confluence S&R v2", overlay=true, max_lines_count=500, max_labels_count=500, max_boxes_count=100)
+
+// ════════════════════════════════════════════════════════════════════
+// WHAT CHANGED vs v1 (audit-driven rebuild, 2026-06-10)
+//  - Macro levels are now REAL completed higher-timeframe closes pulled
+//    via request.security (D / W / M), offset N completed bars back.
+//    v1 sampled the current bar close via a timenow remainder trick,
+//    which never returned a historical close and repainted on reload.
+//  - Levels persist: pivots are stored in a rolling pool, so a pivot
+//    from bar N can cluster with a pivot from bar M and with macro
+//    closes. v1 cleared its candidate array every bar, so cross-bar
+//    confluence was structurally impossible.
+//  - Confluence count = number of DISTINCT sources. Body+wick of the
+//    same pivot candle share one id and count once (v1 counted 2).
+//  - Removal: default is close-beyond-confirmed (a wick touch that
+//    bounces KEEPS the level - that is a successful retest). The v1
+//    behavior (any touch deletes, intrabar) remains as an option.
+//  - Breaks are tested against the LEVELS THE USER SAW (the committed
+//    previous-bar drawn set), not against freshly recomputed cluster
+//    centers - no phantom breaks from center drift or HTF rollover.
+//  - All same-bar breaks are aggregated into ONE alert() fired at bar
+//    close (the confirming execution recomputes the complete break set,
+//    so the once-per-bar alert throttle can never drop a break).
+//  - Labels list pivot count + every macro component; counts, colors
+//    and widths update live as confluence accrues.
+//  - Drawing only on the last bar, capped, full redraw per bar: no
+//    object churn, no stale handles past the 500-line garbage collector.
+// ════════════════════════════════════════════════════════════════════
+
+// ─────────────────────────────────────────────
+// 1. INPUTS
+// ─────────────────────────────────────────────
+float groupingPct    = input.float(1.25, "S&R Zone Cluster Tolerance (%)", minval=0.05, step=0.05, group="Clustering") / 100.0
+int   minWeight      = input.int(2, "Min Confluence Count To Draw", minval=1, maxval=10, group="Clustering", tooltip="A level is drawn only when at least this many DISTINCT sources (pivot events / HTF closes) cluster together. Body+wick of the same pivot candle count as ONE source.")
+int   maxLevelsShown = input.int(24, "Max Levels On Chart", minval=1, maxval=100, group="Clustering", tooltip="Highest-confluence levels win when there are more clusters than this. Break detection and alerts apply to exactly this drawn set.")
+
+int pivotLookwindow  = input.int(10, "Local Pivot Search Window", minval=2, maxval=50, group="Pivot Sources")
+int maxPivotsStored  = input.int(40, "Max Stored Pivot Events", minval=4, maxval=200, group="Pivot Sources", tooltip="Rolling pool: older pivot levels age out beyond this count so memory stays bounded.")
+
+string dailyCsv   = input.string("1,7,30,350",    "Daily close offsets (days ago)",     group="Macro Close Sources", tooltip="Comma-separated. 1 = the most recent COMPLETED daily close. Max 500. Ignored on chart timeframes above 1D.")
+string weeklyCsv  = input.string("1,3,14,21,144", "Weekly close offsets (weeks ago)",   group="Macro Close Sources", tooltip="Comma-separated completed weekly closes back. Max 500. Ignored on chart timeframes above 1W.")
+string monthlyCsv = input.string("1,3,12,24",     "Monthly close offsets (months ago)", group="Macro Close Sources", tooltip="Comma-separated completed monthly closes back. Max 500. Ignored on chart timeframes above 1M.")
+
+string removalMode    = input.string("Close beyond (confirmed)", "Level Removal Trigger", options=["Close beyond (confirmed)", "Touch (intrabar)"], group="Level Lifecycle", tooltip="Close beyond: the level is removed only when a bar CLOSES across it - wick touches that bounce keep the level alive, and gaps across the level still count as breaks. Touch: v1 behavior, any overlap of the bar range removes it immediately (a full gap past a level without touching it is NOT caught in this mode).")
+int  lineExtendLength = input.int(35, "Right-Side Line Extension Length (Bars)", minval=5, maxval=100, group="Display")
+bool showZoneBoxes    = input.bool(false, "Draw Cluster Zone Boxes", group="Display", tooltip="Also shade each cluster from its lowest to highest member price.")
+bool fireAlerts       = input.bool(true, "alert() When A Drawn Level Breaks", group="Alerts", tooltip="Create an alert on this indicator with condition: Any alert() function call. Fires once at bar close; all breaks of that bar arrive as one combined message.")
+
+// ─────────────────────────────────────────────
+// 2. HELPERS
+// ─────────────────────────────────────────────
+int MAX_OFF = 500       // hard cap for HTF close offsets; also statically sizes the security-context history buffer
+int DEAD_KEY_MAX = 300  // tombstone memory bound
+int DEAD_KEY_AGE = 2000 // tombstones expire after this many chart bars (stale exact-price recurrences come back)
+
+// token-delimited matching: tokens are stored as "|tok|tok|" so "1W" can never collide with "21W"
+f_hasTok(string hay, string tok) =>
+    str.contains(hay, "|" + tok + "|")
+
+// parse "1, 7, 30" -> int[]; invalid or out-of-range entries become -1 so positions stay aligned with the values array
+// entry count capped at 20 per timeframe to bound security-context work and candidate inflation
+f_parseOffsets(string csv) =>
+    int[] out = array.new_int()
+    string[] parts = str.split(csv, ",")
+    int n = math.min(array.size(parts), 20)
+    if n > 0
+        for i = 0 to n - 1
+            float f = str.tonumber(str.replace_all(array.get(parts, i), " ", ""))
+            int off = na(f) ? -1 : int(f)
+            array.push(out, off >= 1 and off <= MAX_OFF ? off : -1)
+    out
+
+// runs INSIDE request.security: close[off] of completed HTF bars, position-aligned with the csv entries
+f_sampleCloses(string csv) =>
+    float _buf = close[MAX_OFF] // constant-offset reference: forces a static history buffer for the dynamic offsets below (documented RE10143 idiom)
+    int[] offs = f_parseOffsets(csv)
+    float[] vals = array.new_float()
+    int n = array.size(offs)
+    if n > 0
+        for i = 0 to n - 1
+            int off = array.get(offs, i)
+            array.push(vals, off >= 1 and off <= bar_index ? close[off] : na)
+    vals
+
+// tombstone key for a broken macro close: name + value. When the HTF close value changes, the key
+// stops matching and the (new) level is allowed back automatically.
+f_macroKey(string nm, float price) =>
+    nm + "@" + str.tostring(math.round(price / syminfo.mintick))
+
+// ─────────────────────────────────────────────
+// 3. MACRO CLOSE SOURCES (request.security, repaint-safe)
+//    offsets >= 1 + lookahead_on = the canonical confirmed-HTF-close
+//    pattern: on every chart bar these are closes of COMPLETED D/W/M
+//    bars only, identical live and after reload.
+// ─────────────────────────────────────────────
+float[] dailyVals   = request.security(syminfo.tickerid, "D", f_sampleCloses(dailyCsv),   lookahead=barmerge.lookahead_on)
+float[] weeklyVals  = request.security(syminfo.tickerid, "W", f_sampleCloses(weeklyCsv),  lookahead=barmerge.lookahead_on)
+float[] monthlyVals = request.security(syminfo.tickerid, "M", f_sampleCloses(monthlyCsv), lookahead=barmerge.lookahead_on)
+
+var int[] dailyOffs   = f_parseOffsets(dailyCsv)
+var int[] weeklyOffs  = f_parseOffsets(weeklyCsv)
+var int[] monthlyOffs = f_parseOffsets(monthlyCsv)
+
+// only ingest HTF data when the chart timeframe is at or below it (requesting below-chart data is unreliable)
+bool dailyOK   = timeframe.in_seconds(timeframe.period) <= timeframe.in_seconds("D")
+bool weeklyOK  = timeframe.in_seconds(timeframe.period) <= timeframe.in_seconds("W")
+bool monthlyOK = timeframe.in_seconds(timeframe.period) <= timeframe.in_seconds("M")
+
+// ─────────────────────────────────────────────
+// 4. PERSISTENT STATE
+// ─────────────────────────────────────────────
+// pivot source pool: body+wick of one pivot candle share one id -> count once
+var float[]  pvPrice = array.new_float()
+var string[] pvName  = array.new_string()
+var string[] pvId    = array.new_string()
+
+// broken macro levels are remembered here (pivot sources are removed from the pool instead)
+var string[] deadKeys   = array.new_string()
+var int[]    deadKeyBar = array.new_int()
+
+// the committed drawn set from the previous bar: break detection runs against THESE
+// levels (the ones the user actually saw), giving levels a stable cross-bar identity.
+var float[]  liveLvl  = array.new_float()
+var int[]    liveW    = array.new_int()
+var string[] liveIds  = array.new_string() // "|id|id|" distinct source ids (pivot H123/L123 or macro 30D)
+var string[] liveKeys = array.new_string() // "|nm@ticks|" macro tombstone keys captured when the cluster formed
+var string[] liveDisp = array.new_string() // label component text
+var bool[]   liveMac  = array.new_bool()
+var float[]  liveMin  = array.new_float()
+var float[]  liveMax  = array.new_float()
+
+// ─────────────────────────────────────────────
+// 5. BREAK ENGINE (runs FIRST, against last bar's committed levels)
+//    Touch mode  : v1 behavior - any bar-range overlap removes the level.
+//    Close mode  : removed only when the bar CLOSES across the level
+//                  (handles gaps too, since the close jumps sides).
+//    On break: pivot entries near the broken level leave the pool,
+//    macro members are tombstoned by the name+value they had when the
+//    level formed. All breaks on one bar -> ONE aggregated alert().
+// ─────────────────────────────────────────────
+bool touchMode = removalMode == "Touch (intrabar)"
+string alertMsg = ""
+
+int nLive = array.size(liveLvl)
+if nLive > 0
+    for j = nLive - 1 to 0
+        float L = array.get(liveLvl, j)
+        bool brokenTouch = low <= L and high >= L
+        bool brokenClose = barstate.isconfirmed and not na(close[1]) and (close > L) != (close[1] > L)
+        if touchMode ? brokenTouch : brokenClose
+            // 1) pivot sources: drop pool entries with a member id whose price sits inside this level's zone
+            string ids = array.get(liveIds, j)
+            string[] toks = str.split(ids, "|")
+            int nT = array.size(toks)
+            if nT > 0
+                for t = 0 to nT - 1
+                    string tk = array.get(toks, t)
+                    if tk != "" and (str.startswith(tk, "H") or str.startswith(tk, "L"))
+                        if array.size(pvId) > 0
+                            for q = array.size(pvId) - 1 to 0
+                                if array.get(pvId, q) == tk and math.abs(array.get(pvPrice, q) - L) / L <= groupingPct
+                                    array.remove(pvPrice, q)
+                                    array.remove(pvName, q)
+                                    array.remove(pvId, q)
+            // 2) macro sources: tombstone the exact name+value members captured at cluster formation
+            string keys = array.get(liveKeys, j)
+            string[] ktoks = str.split(keys, "|")
+            int nK = array.size(ktoks)
+            if nK > 0
+                for t = 0 to nK - 1
+                    string kk = array.get(ktoks, t)
+                    if kk != "" and not array.includes(deadKeys, kk)
+                        array.push(deadKeys, kk)
+                        array.push(deadKeyBar, bar_index)
+            // 3) aggregate the alert
+            alertMsg += (alertMsg == "" ? "" : " ; ") + str.tostring(L, format.mintick) + " [Count " + str.tostring(array.get(liveW, j)) + ": " + array.get(liveDisp, j) + "]"
+            // 4) retire the level immediately
+            array.remove(liveLvl, j)
+            array.remove(liveW, j)
+            array.remove(liveIds, j)
+            array.remove(liveKeys, j)
+            array.remove(liveDisp, j)
+            array.remove(liveMac, j)
+            array.remove(liveMin, j)
+            array.remove(liveMax, j)
+
+// fire at bar close only: in touch mode the confirming execution recomputes the FULL set of
+// this bar's breaks (intrabar removals roll back and re-derive), so aggregating here means the
+// once-per-bar alert throttle can never silently drop a later same-bar break.
+if fireAlerts and alertMsg != "" and barstate.isconfirmed
+    string fullMsg = "Confluence S&R level broken @ " + alertMsg
+    alert(str.length(fullMsg) > 2800 ? str.substring(fullMsg, 0, 2800) + " ..." : fullMsg, alert.freq_once_per_bar)
+
+// tombstone hygiene: hard cap + age expiry
+while array.size(deadKeys) > DEAD_KEY_MAX
+    array.remove(deadKeys, 0)
+    array.remove(deadKeyBar, 0)
+while array.size(deadKeyBar) > 0 and bar_index - array.get(deadKeyBar, 0) > DEAD_KEY_AGE
+    array.remove(deadKeys, 0)
+    array.remove(deadKeyBar, 0)
+
+// ─────────────────────────────────────────────
+// 6. PIVOT INGESTION (confirmed-bar gated)
+// ─────────────────────────────────────────────
+float pHigh = ta.pivothigh(high, pivotLookwindow, pivotLookwindow)
+float pLow  = ta.pivotlow(low,  pivotLookwindow, pivotLookwindow)
+
+if barstate.isconfirmed
+    if not na(pHigh)
+        string idH = "H" + str.tostring(bar_index)
+        array.push(pvPrice, math.max(open[pivotLookwindow], close[pivotLookwindow]))
+        array.push(pvName, "PivotBody")
+        array.push(pvId, idH)
+        array.push(pvPrice, pHigh)
+        array.push(pvName, "PivotWick")
+        array.push(pvId, idH)
+    if not na(pLow)
+        string idL = "L" + str.tostring(bar_index)
+        array.push(pvPrice, math.min(open[pivotLookwindow], close[pivotLookwindow]))
+        array.push(pvName, "PivotBody")
+        array.push(pvId, idL)
+        array.push(pvPrice, pLow)
+        array.push(pvName, "PivotWick")
+        array.push(pvId, idL)
+    while array.size(pvPrice) > maxPivotsStored * 2
+        array.remove(pvPrice, 0)
+        array.remove(pvName, 0)
+        array.remove(pvId, 0)
+
+// ─────────────────────────────────────────────
+// 7. CANDIDATE ASSEMBLY (rebuilt every bar)
+//    Pivots first (structure seeds the zones, as in v1), then macro
+//    closes join as confirmation. cdKey is "" for pivots.
+// ─────────────────────────────────────────────
+float[]  cdPrice = array.new_float()
+string[] cdName  = array.new_string()
+string[] cdId    = array.new_string()
+string[] cdKey   = array.new_string()
+bool[]   cdMacro = array.new_bool()
+
+if array.size(pvPrice) > 0
+    for i = 0 to array.size(pvPrice) - 1
+        array.push(cdPrice, array.get(pvPrice, i))
+        array.push(cdName, array.get(pvName, i))
+        array.push(cdId, array.get(pvId, i))
+        array.push(cdKey, "")
+        array.push(cdMacro, false)
+
+if dailyOK and not na(dailyVals) and array.size(dailyOffs) > 0
+    for i = 0 to array.size(dailyOffs) - 1
+        int off = array.get(dailyOffs, i)
+        if off > 0 and i < array.size(dailyVals)
+            float v = array.get(dailyVals, i)
+            string nm = str.tostring(off) + "D"
+            if not na(v)
+                string key = f_macroKey(nm, v)
+                if not array.includes(deadKeys, key)
+                    array.push(cdPrice, v)
+                    array.push(cdName, nm)
+                    array.push(cdId, nm)
+                    array.push(cdKey, key)
+                    array.push(cdMacro, false)
+if weeklyOK and not na(weeklyVals) and array.size(weeklyOffs) > 0
+    for i = 0 to array.size(weeklyOffs) - 1
+        int off = array.get(weeklyOffs, i)
+        if off > 0 and i < array.size(weeklyVals)
+            float v = array.get(weeklyVals, i)
+            string nm = str.tostring(off) + "W"
+            if not na(v)
+                string key = f_macroKey(nm, v)
+                if not array.includes(deadKeys, key)
+                    array.push(cdPrice, v)
+                    array.push(cdName, nm)
+                    array.push(cdId, nm)
+                    array.push(cdKey, key)
+                    array.push(cdMacro, true)
+if monthlyOK and not na(monthlyVals) and array.size(monthlyOffs) > 0
+    for i = 0 to array.size(monthlyOffs) - 1
+        int off = array.get(monthlyOffs, i)
+        if off > 0 and i < array.size(monthlyVals)
+            float v = array.get(monthlyVals, i)
+            string nm = str.tostring(off) + "M"
+            if not na(v)
+                string key = f_macroKey(nm, v)
+                if not array.includes(deadKeys, key)
+                    array.push(cdPrice, v)
+                    array.push(cdName, nm)
+                    array.push(cdId, nm)
+                    array.push(cdKey, key)
+                    array.push(cdMacro, true)
+
+// ─────────────────────────────────────────────
+// 8. CLUSTERING (greedy, weighted-average center,
+//    weight = count of DISTINCT source ids)
+// ─────────────────────────────────────────────
+float[]  clPrice  = array.new_float()  // running weighted-average center
+float[]  clMin    = array.new_float()
+float[]  clMax    = array.new_float()
+int[]    clWeight = array.new_int()    // distinct source ids
+int[]    clCount  = array.new_int()    // total members (for the running average)
+int[]    clPivN   = array.new_int()    // distinct pivot events in the cluster
+string[] clIds    = array.new_string() // "|id|id|"
+string[] clKeys   = array.new_string() // "|nm@ticks|" macro member tombstone keys
+string[] clMacDsp = array.new_string() // "1D, 7D" macro display names
+bool[]   clMacro  = array.new_bool()
+
+if array.size(cdPrice) > 0
+    for i = 0 to array.size(cdPrice) - 1
+        float  p   = array.get(cdPrice, i)
+        string id  = array.get(cdId, i)
+        string key = array.get(cdKey, i)
+        bool   mac = array.get(cdMacro, i)
+        bool isPivot = key == ""
+        bool matched = false
+        if array.size(clPrice) > 0
+            for j = 0 to array.size(clPrice) - 1
+                float c = array.get(clPrice, j)
+                if math.abs(p - c) / c <= groupingPct
+                    int n = array.get(clCount, j)
+                    array.set(clPrice, j, (c * n + p) / (n + 1))
+                    array.set(clCount, j, n + 1)
+                    array.set(clMin, j, math.min(array.get(clMin, j), p))
+                    array.set(clMax, j, math.max(array.get(clMax, j), p))
+                    if not f_hasTok(array.get(clIds, j), id)
+                        array.set(clIds, j, array.get(clIds, j) + id + "|")
+                        array.set(clWeight, j, array.get(clWeight, j) + 1)
+                        if isPivot
+                            array.set(clPivN, j, array.get(clPivN, j) + 1)
+                        else
+                            array.set(clKeys, j, array.get(clKeys, j) + key + "|")
+                            array.set(clMacDsp, j, array.get(clMacDsp, j) == "" ? array.get(cdName, i) : array.get(clMacDsp, j) + ", " + array.get(cdName, i))
+                    if mac
+                        array.set(clMacro, j, true)
+                    matched := true
+                    break
+        if not matched
+            array.push(clPrice, p)
+            array.push(clMin, p)
+            array.push(clMax, p)
+            array.push(clWeight, 1)
+            array.push(clCount, 1)
+            array.push(clPivN, isPivot ? 1 : 0)
+            array.push(clIds, "|" + id + "|")
+            array.push(clKeys, isPivot ? "|" : "|" + key + "|")
+            array.push(clMacDsp, isPivot ? "" : array.get(cdName, i))
+            array.push(clMacro, mac)
+
+// ─────────────────────────────────────────────
+// 9. COMMIT THE DRAWN SET
+//    Top maxLevelsShown clusters with weight >= minWeight become the
+//    live levels: the set that is drawn, watched for breaks, and
+//    alerted on. Nothing outside this set is alerted or destroyed.
+// ─────────────────────────────────────────────
+array.clear(liveLvl)
+array.clear(liveW)
+array.clear(liveIds)
+array.clear(liveKeys)
+array.clear(liveDisp)
+array.clear(liveMac)
+array.clear(liveMin)
+array.clear(liveMax)
+
+int nCl = array.size(clPrice)
+if nCl > 0
+    bool[] used = array.new_bool(nCl, false)
+    int kept = 0
+    while kept < maxLevelsShown
+        int bestJ = -1
+        int bestW = minWeight - 1
+        for j = 0 to nCl - 1
+            if not array.get(used, j) and array.get(clWeight, j) > bestW
+                bestW := array.get(clWeight, j)
+                bestJ := j
+        if bestJ == -1
+            break
+        array.set(used, bestJ, true)
+        kept += 1
+
+        int pn = array.get(clPivN, bestJ)
+        string pivPart = pn == 0 ? "" : pn == 1 ? "Pivot" : "Pivots x" + str.tostring(pn)
+        string macPart = array.get(clMacDsp, bestJ)
+        string disp = pivPart == "" ? macPart : macPart == "" ? pivPart : pivPart + ", " + macPart
+
+        array.push(liveLvl, array.get(clPrice, bestJ))
+        array.push(liveW, array.get(clWeight, bestJ))
+        array.push(liveIds, array.get(clIds, bestJ))
+        array.push(liveKeys, array.get(clKeys, bestJ))
+        array.push(liveDisp, disp)
+        array.push(liveMac, array.get(clMacro, bestJ))
+        array.push(liveMin, array.get(clMin, bestJ))
+        array.push(liveMax, array.get(clMax, bestJ))
+
+// ─────────────────────────────────────────────
+// 10. DRAWING (last bar only, full redraw)
+//     Same visual language as v1: above price = red(macro)/orange,
+//     below = green(macro)/yellow, width 4 when a W/M close is in the
+//     cluster, label shows live count + components.
+// ─────────────────────────────────────────────
+var line[]  drawnLines  = array.new_line()
+var label[] drawnLabels = array.new_label()
+var box[]   drawnBoxes  = array.new_box()
+
+if barstate.islast
+    if array.size(drawnLines) > 0
+        for i = 0 to array.size(drawnLines) - 1
+            line.delete(array.get(drawnLines, i))
+    if array.size(drawnLabels) > 0
+        for i = 0 to array.size(drawnLabels) - 1
+            label.delete(array.get(drawnLabels, i))
+    if array.size(drawnBoxes) > 0
+        for i = 0 to array.size(drawnBoxes) - 1
+            box.delete(array.get(drawnBoxes, i))
+    array.clear(drawnLines)
+    array.clear(drawnLabels)
+    array.clear(drawnBoxes)
+
+    int nDraw = array.size(liveLvl)
+    if nDraw > 0
+        for i = 0 to nDraw - 1
+            float L     = array.get(liveLvl, i)
+            bool  isMac = array.get(liveMac, i)
+            bool  above = L > close
+            color col   = above ? (isMac ? color.red : color.orange) : (isMac ? color.green : color.yellow)
+            int   wd    = isMac ? 4 : 2
+            string lbl  = "Count: " + str.tostring(array.get(liveW, i)) + " (" + array.get(liveDisp, i) + ")"
+
+            array.push(drawnLines, line.new(bar_index, L, bar_index + lineExtendLength, L, color=col, width=wd, style=line.style_solid))
+            array.push(drawnLabels, label.new(bar_index + lineExtendLength, L, lbl, color=color.new(color.black, 100), textcolor=col, style=label.style_label_left, size=size.small))
+            if showZoneBoxes and array.get(liveMax, i) > array.get(liveMin, i)
+                array.push(drawnBoxes, box.new(bar_index, array.get(liveMax, i), bar_index + lineExtendLength, array.get(liveMin, i), border_color=color.new(col, 70), bgcolor=color.new(col, 88)))

@@ -1,0 +1,379 @@
+//@version=6
+//
+// 03-orderblocks -- order blocks, and the breakers and mitigation blocks
+// they become. Pine v6.
+//
+// The algorithm is ../SPEC.md and, executably, ../reference.py. port.py is a
+// transliteration of THIS file and is what actually tests it.
+//
+// THE NATURAL STREAMING SHAPE IS THE WRONG ONE, and that is the single thing to
+// understand before editing this.
+//
+//   Tracking a candidate block bar and extending a run after it consumes the
+//   middle bar of `U D U U` and never evaluates it as a block bar. But that D IS
+//   the last opposing bar before the UU run, and the batch reference finds it.
+//   Measured on the Quantower core before it was restructured: four of eight
+//   fixtures differed, every difference a record the reference had and the core
+//   did not.
+//
+//   So: track RUNS. When one ends, look at the bar immediately before it
+//   started. And note that the bar which ENDS a run is the first bar after it --
+//   the bar the reference's forward scan begins on -- so a record created there
+//   must be advanced by that same bar at once, or every timestamp on it lands
+//   one bar late.
+//
+// GEOMETRY IS THE CANDLE'S FULL RANGE, settled by measurement: body geometry
+// collapses `filled` onto `touch` on 97% of records, because the far body edge
+// IS the block bar's own close and the next bar opens at or below it. The body
+// survives as the LEVEL -- the reactive line sits at (open + close)/2, which
+// equals the geometric midpoint on 0 of 119 records.
+//
+// A labelled box is ONE Pine object (`box` carries `text`) and TWO on
+// MotiveWave. This package is MotiveWave-bound; Pine is comfortable. Boxes still
+// may not use native right-extension -- `extend.right` appends area beside the
+// box rather than moving its border -- so every right edge is explicit.
+//
+indicator("Order blocks 03 - OB / BB / MB", "Order blocks 03",
+     overlay          = true,
+     max_boxes_count  = 150,
+     max_lines_count  = 20,
+     max_labels_count = 0,
+     max_bars_back    = 5000)
+
+DAY_MS = 86400000
+
+gWhat = "What to draw"
+showOb = input.bool(true, "Order blocks   OB", group = gWhat)
+showBb = input.bool(true, "Breakers       BB", group = gWhat)
+showMean = input.bool(true, "The body mean threshold (the reactive line)", group = gWhat)
+
+gRules = "Rules"
+minRun = input.int(2, "Displacement run (bars)", minval = 1, maxval = 10, group = gRules,
+     tooltip = "Contiguous same-direction bars required after the block bar. 2 " +
+       "rather than 3, and the reason is measured: before es-blocks existed no " +
+       "up-run exceeded two bars anywhere in the test set, so a three-candle " +
+       "rule could not have been validated at all.")
+minHeightShare = input.float(0.75, "Minimum block height (share of median bar range)",
+     minval = 0.0, maxval = 3.0, step = 0.05, group = gRules,
+     tooltip = "Relative, so it needs no re-tuning per instrument or timeframe.")
+lookbackDays = input.int(5, "Max lookback (days)", minval = 1, maxval = 30, group = gRules)
+strength = input.int(3, "Swing strength (bars)", minval = 1, maxval = 20, group = gRules,
+     tooltip = "Used for ONE thing: telling a breaker from a mitigation block. " +
+       "A breaker's run took out the most recent prior swing extreme -- " +
+       "liquidity taken. One that did not is a mitigation block. 3, matching " +
+       "04, 05 and 06, because it is the same copied primitive.")
+
+gStyle = "Style"
+hideMitigated = input.bool(false, "Hide once mitigated", group = gStyle)
+labelOn = input.bool(true, "Label", group = gStyle)
+cBull = input.color(color.new(#26A69A, 82), "Bullish", group = gStyle, inline = "c")
+cBear = input.color(color.new(#EF5350, 82), "Bearish", group = gStyle, inline = "c")
+
+type Rec
+    string label = "OB"
+    string dir
+    float  bottom
+    float  top
+    float  mean          // body mean threshold, NOT the geometric midpoint
+    int    originMs
+    int    confirmedMs
+    int    run
+    int    extendToMs = 0
+    int    meanMs     = na
+    int    filledMs   = na
+    int    invertedMs = na
+    int    spentMs    = na
+    string state      = "live"
+    string colour     = "neutral"
+    bool   swept      = false        // the run took out the prior swing
+
+var array<Rec>    records = array.new<Rec>()
+var array<string> seen    = array.new<string>()
+var array<float>  ranges  = array.new<float>()
+var array<box>    drawnBoxes = array.new<box>()
+var array<line>   drawnLines = array.new<line>()
+
+var int   runPolarity = 0
+var int   runLength   = 0
+var float runHigh     = na
+var float runLow      = na
+var int   runStartMs  = 0
+var int   runLastMs   = 0
+
+var bool  haveBefore  = false
+var float beforeOpen  = na
+var float beforeHigh  = na
+var float beforeLow   = na
+var float beforeClose = na
+var int   beforeMs    = 0
+var int   beforePol   = 0
+
+var bool  havePrev    = false
+var float prevOpen    = na
+var float prevHigh    = na
+var float prevLow     = na
+var float prevClose   = na
+var int   prevMs      = 0
+var int   prevPol     = 0
+
+// THE SWING STATE IS SNAPSHOTTED PER BAR, not read when a run ends. The rule
+// asks for the last swing confirmed AT OR BEFORE the block bar; by the time a
+// run finishes, later pivots have confirmed, and reading the live value then
+// would credit the run with liquidity that did not exist when it started.
+var float lastSwingHigh  = na
+var float lastSwingLow   = na
+var float prevSwingHigh  = na
+var float prevSwingLow   = na
+var float beforeSwingHigh = na
+var float beforeSwingLow  = na
+
+var int   spacingMs   = na
+var int   dupes       = 0
+var int   tooSmall    = 0
+var string refusal    = na
+
+advance(Rec r, int t, float h, float l, float c) =>
+    if t > r.confirmedMs          // the run's own bars never touch it
+        bull = r.dir == "bullish"
+        if r.state == "live" or r.state == "filled"
+            if na(r.meanMs) and (bull ? c < r.mean : c > r.mean)
+                r.meanMs := t
+            // The far edge of a BULLISH block is its LOW.
+            if na(r.filledMs) and (bull ? l <= r.bottom : h >= r.top)
+                r.filledMs := t
+                r.state := "filled"
+        if r.state == "filled" and showBb
+            if bull ? c < r.bottom : c > r.top
+                r.invertedMs := t
+                r.state := "inverted"
+        else if r.state == "inverted"
+            if bull ? c > r.top : c < r.bottom
+                r.spentMs := t
+                r.state := "spent"          // TERMINAL
+
+// RETURNS the number of duplicate geometries it dropped, 0 or 1, and the caller
+// adds it to `dupes`. It cannot do that itself: a Pine function may mutate an
+// object through a reference, and may mutate an ARRAY's contents, but it may
+// NOT assign to a global. `dupes += 1` in here is CE10088, and it is what
+// TradingView rejected the first time any of this was put in front of a
+// compiler. Nothing in the repository could have caught it -- port.py checks
+// that the ALGORITHM matches the reference, and says so in its own docstring;
+// it has never claimed the file is valid Pine.
+flush(int nowMs, float nowH, float nowL, float nowC) =>
+    int dup = 0
+    if showOb and runLength >= minRun and haveBefore and beforePol == -runPolarity
+         and (runStartMs - beforeMs) <= spacingMs
+        bullish = runPolarity > 0           // an UP run means a BULLISH block
+        // The run must TAKE OUT the block bar's far extreme.
+        //
+        // KNOWN UNVERIFIED at minRun >= 2: on the seven fixtures predating
+        // es-blocks this clause changes no count at all.
+        took = bullish ? runHigh > beforeHigh : runLow < beforeLow
+        if took
+            key = (bullish ? "bullish" : "bearish") + "|" +
+                 str.tostring(beforeLow) + "|" + str.tostring(beforeHigh)
+            // TWO SEPARATE `if`s RATHER THAN if/else, deliberately. Pine
+            // compares the types the two branches of an if/else end on, and
+            // these end on different ones by nature -- a counter and a record's
+            // state string -- which was the compiler's second complaint,
+            // CE10235. Splitting removes the comparison instead of contriving a
+            // matching tail that means nothing.
+            repeated = seen.includes(key)
+            if repeated
+                dup := 1
+            if not repeated
+                seen.push(key)
+                // THE BREAKER / MITIGATION PREDICATE: did this run take out the
+                // most recent prior swing extreme? No prior swing means nothing
+                // was taken, so it is not a breaker.
+                float lvl = bullish ? beforeSwingHigh : beforeSwingLow
+                bool tookLiq = na(lvl) ? false :
+                     (bullish ? runHigh > lvl : runLow < lvl)
+                rec = Rec.new(
+                     dir = bullish ? "bullish" : "bearish",
+                     bottom = beforeLow, top = beforeHigh,
+                     mean = (beforeOpen + beforeClose) / 2.0,
+                     originMs = beforeMs, confirmedMs = runLastMs, run = runLength,
+                     swept = tookLiq)
+                records.push(rec)
+                if nowMs > 0
+                    advance(rec, nowMs, nowH, nowL, nowC)
+    dup
+
+if barstate.isconfirmed
+    if na(spacingMs)
+        // The chart's own bar interval, from the platform. Never inferred as the
+        // minimum delta seen so far: that makes streaming and batch disagree.
+        spacingMs := timeframe.in_seconds() * 1000
+    if timeframe.in_seconds() > 3600
+        refusal := "chart timeframe is " + timeframe.period +
+             "; above one hour a displacement run spans most of a session"
+
+    if na(refusal)
+        for r in records
+            advance(r, time, high, low, close)
+        ranges.push(high - low)
+
+        // The pivot `strength` bars back. Strict LEFT, weak RIGHT -- the same
+        // convention swings.py defines and 04, 05 and 06 all copy.
+        if bar_index >= 2 * strength
+            c = strength
+            candHigh = high[c]
+            candLow = low[c]
+            bool contig = true
+            for j = 0 to 2 * strength - 1
+                if (time[j] - time[j + 1]) > spacingMs
+                    contig := false
+            bool isHigh = contig
+            bool isLow = contig
+            for j = c + 1 to 2 * strength
+                if not (candHigh > high[j])
+                    isHigh := false
+                if not (candLow < low[j])
+                    isLow := false
+            for j = 0 to c - 1
+                if not (candHigh >= high[j])
+                    isHigh := false
+                if not (candLow <= low[j])
+                    isLow := false
+            if isHigh
+                lastSwingHigh := candHigh
+            if isLow
+                lastSwingLow := candLow
+
+        pol = close == open ? 0 : (close > open ? 1 : -1)
+        contiguous = runLastMs == 0 or (time - runLastMs) <= spacingMs
+
+        if pol != 0 and pol == runPolarity and contiguous
+            runLength += 1
+            runHigh := math.max(runHigh, high)
+            runLow := math.min(runLow, low)
+            runLastMs := time
+        else
+            dupes += flush(time, high, low, close)
+            runPolarity := pol
+            runLength := pol == 0 ? 0 : 1
+            runHigh := high
+            runLow := low
+            runStartMs := time
+            runLastMs := time
+            haveBefore := havePrev
+            beforeOpen := prevOpen
+            beforeHigh := prevHigh
+            beforeLow := prevLow
+            beforeClose := prevClose
+            beforeMs := prevMs
+            beforePol := prevPol
+            beforeSwingHigh := prevSwingHigh
+            beforeSwingLow := prevSwingLow
+
+        havePrev := true
+        prevOpen := open
+        prevHigh := high
+        prevLow := low
+        prevClose := close
+        prevMs := time
+        prevPol := pol
+        prevSwingHigh := lastSwingHigh
+        prevSwingLow := lastSwingLow
+
+finish(Rec r, int lastMs) =>
+    inverted = r.state == "inverted" or r.state == "spent"
+    r.colour := inverted ? (r.dir == "bullish" ? "bearish" : "bullish") : r.dir
+    // A breaker is the same record wearing a different name -- and there are
+    // THREE names, because an inverted block whose run took no liquidity is a
+    // MITIGATION block. 03 refused that split once; see ../SPEC.md for why the
+    // two reasons it gave both stopped being true.
+    r.label := inverted ? (r.swept ? "BB" : "MB") : "OB"
+    r.extendToMs := r.state == "live" ? lastMs :
+         r.state == "filled" ? r.filledMs :
+         r.state == "inverted" ? lastMs : r.spentMs
+
+var table status = table.new(position.bottom_right, 1, 1, border_width = 0)
+
+if barstate.islast
+    for b in drawnBoxes
+        box.delete(b)
+    drawnBoxes.clear()
+    for l in drawnLines
+        line.delete(l)
+    drawnLines.clear()
+    table.clear(status, 0, 0)
+
+    if not na(refusal)
+        table.cell(status, 0, 0, "Order blocks 03: " + refusal,
+             text_color = cBear, text_size = size.small, text_halign = text.align_right)
+    else
+        dupes += flush(0, 0.0, 0.0, 0.0)   // a run still open at the last bar counts
+
+        sorted = ranges.copy()
+        sorted.sort()
+        median = sorted.size() > 0 ? sorted.get(sorted.size() / 2) : 0.0
+        floor = median * minHeightShare
+        horizon = time - lookbackDays * DAY_MS
+
+        array<Rec> kept = array.new<Rec>()
+        for r in records
+            if (r.top - r.bottom) < floor
+                tooSmall += 1
+            else
+                finish(r, time)
+                if r.confirmedMs >= horizon
+                    kept.push(r)
+
+        // The pin set is EMPTY, and that is a decision: conventions.md's pin
+        // clause names the GS gap and unfilled opening gaps, both 02-specific.
+        // Nothing here must survive at any budget. Pine's cap is garbage
+        // collection, so eviction still runs first -- oldest and spent go before
+        // live -- but nothing is protected.
+        int budget = 150
+        int evicted = 0
+        while kept.size() > budget
+            int worst = -1
+            for i = 0 to kept.size() - 1
+                r = kept.get(i)
+                if worst == -1
+                    worst := i
+                else
+                    w = kept.get(worst)
+                    spent = na(w.filledMs) and not na(r.filledMs)
+                    older = na(w.filledMs) == na(r.filledMs) and r.confirmedMs < w.confirmedMs
+                    if spent or older
+                        worst := i
+            if worst == -1
+                break
+            kept.remove(worst)
+            evicted += 1
+
+        for r in kept
+            if not (hideMitigated and not na(r.filledMs))
+                spent = not na(r.filledMs)
+                hue = r.colour == "bullish" ? cBull : cBear
+                drawnBoxes.push(box.new(r.originMs, r.top, r.extendToMs, r.bottom,
+                     xloc = xloc.bar_time,
+                     border_color = color.new(hue, spent ? 90 : 60), border_width = 1,
+                     bgcolor = color.new(hue, spent ? 92 : 82),
+                     text = labelOn ? r.label : "",
+                     text_size = size.tiny,
+                     text_color = color.new(hue, spent ? 60 : 20),
+                     text_halign = text.align_left, text_valign = text.align_top))
+                if showMean
+                    // The BODY MEAN THRESHOLD, not the geometric midpoint. On
+                    // MotiveWave the label rides this line; on Pine the box
+                    // carries its own text and lines come from a separate pool.
+                    drawnLines.push(line.new(r.originMs, r.mean, r.extendToMs, r.mean,
+                         xloc = xloc.bar_time,
+                         color = color.new(hue, spent ? 80 : 40),
+                         style = na(r.meanMs) ? line.style_dotted : line.style_dashed))
+
+        if evicted > 0
+            table.cell(status, 0, 0,
+                 "Order blocks 03: budget " + str.tostring(kept.size()) + "/" +
+                 str.tostring(budget) + " -- " + str.tostring(evicted) + " dropped",
+                 text_color = cBear, text_size = size.small, text_halign = text.align_right)
+        else if tooSmall > 0 or dupes > 0
+            table.cell(status, 0, 0,
+                 "Order blocks 03: " + str.tostring(tooSmall) + " below minimum height, " +
+                 str.tostring(dupes) + " duplicate geometry",
+                 text_color = color.new(#787B86, 0), text_size = size.small,
+                 text_halign = text.align_right)

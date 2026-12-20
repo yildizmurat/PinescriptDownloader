@@ -1,0 +1,444 @@
+//@version=6
+strategy("V-Shape Strategy", overlay=true, max_labels_count=500, max_bars_back=5000,
+         default_qty_type=strategy.fixed, default_qty_value=1)
+
+//=============================
+// Inputs
+//=============================
+lookback     = input.int(10,    "Left leg lookback (bars)",               minval=2,   maxval=50)
+minLegRTH    = input.float(30.0,"Min leg size RTH (pts, 08:30–15:00 CT)", minval=1.0, step=1.0)
+minLegETH    = input.float(20.0,"Min leg size ETH (pts, outside RTH)",    minval=1.0, step=1.0)
+minR2        = input.float(0.70,"Min R² (leg linearity, 0–1)",            minval=0.0, maxval=1.0, step=0.05)
+slPts        = input.float(10.0,"Stop Loss (pts from entry)",             minval=0.5, step=0.5)
+tpPts        = input.float(30.0,"TP base (pts from entry)",               minval=0.5, step=0.5)
+tpMult       = input.float(3.0, "TP multiplier (× TP base)",              minval=0.1, step=0.1)
+trailTrigger = input.float(17.0,"Trail trigger (points profit)",          minval=1.0, step=0.5,  group="Trailing Stop")
+trailDist    = input.float(9.0, "Trail distance (points)",                minval=1.0, step=0.5,  group="Trailing Stop")
+dojiPct      = input.float(10.0,"Doji body % of range (excluded from R²)", minval=1.0, maxval=49.0, step=1.0, group="R² Filter")
+momCheckBars = input.int(5,    "Momentum exit: check after N bars in trade", minval=1, maxval=20,              group="R² Filter")
+enableChop   = input.bool(false,"Enable chop mode on momentum exit",                                          group="Chop Mode")
+chopOnly     = input.bool(false,"Chop only (skip normal V trades)",                                           group="Chop Mode")
+chopTPPts    = input.float(10.0,"Chop TP (pts)",                          minval=0.5, step=0.5,                group="Chop Mode")
+chopSLPts    = input.float(10.0,"Chop SL (pts)",                          minval=0.5, step=0.5,                group="Chop Mode")
+blockNYOpen  = input.bool(false,"Block NY open first 30 min (08:30–09:00 CT)", group="Session Filter")
+startDate    = input.time(timestamp("2000-01-01T00:00:00-06:00"), "Backtest Start", group="Backtest")
+endDate      = input.time(timestamp("2099-12-31T23:59:00-06:00"), "Backtest End",   group="Backtest")
+
+//=============================
+// Per-bar metrics
+//=============================
+ctMins      = hour(time, "America/Chicago") * 60 + minute(time, "America/Chicago")
+inRTH       = ctMins >= 510 and ctMins < 900
+eodClose    = ctMins >= 900 and ctMins < 960
+nyOpenBlock = blockNYOpen and ctMins >= 510 and ctMins < 540
+minLeg      = inRTH ? minLegRTH : minLegETH
+
+// Doji detection — exclude from R² buffers
+_range   = high - low
+_bodyPct = _range > 0.0 ? (math.abs(close - open) / _range) * 100.0 : 0.0
+isDoji   = _bodyPct < dojiPct
+
+//=============================
+// State
+//=============================
+var bool  inTrade       = false
+var bool  inChop        = false
+var int   tradeDir      = 0
+var float entryPrice    = na
+var float bestPrice     = na
+var float trailStop     = na
+
+var int   barCount      = 0
+var int   cooldown      = 0
+var float winHigh       = na
+var float winLow        = na
+var int   prevWindowDir = 0
+var bool  slideReset    = false
+var bool  pendingChop   = false
+var int   pendingChopDir = 0
+
+// Continuous rolling buffer — always accumulates every bar for legR2
+var float[] contBuf = array.new_float(0)
+
+
+// In-trade buffer — accumulates from entry to close, growing window
+var float[] tradeBuf   = array.new_float(0)
+var float   tradeR2    = na
+var float   tradeSlope = na
+var int     tradeBarsIn = 0
+
+
+//=============================
+// Per-bar flag resets — MUST be first
+//=============================
+slideReset := false
+var bool pendingReset = false
+if pendingReset
+    pendingReset := false
+    barCount     := 0
+
+// Fire pending chop entry — next bar after MOM close, position now confirmed flat
+if pendingChop and strategy.position_size == 0 and not eodClose and not nyOpenBlock and time >= startDate and time <= endDate
+    pendingChop := false
+    if pendingChopDir == 1
+        strategy.entry("Long",  strategy.long,  comment="C↑")
+        strategy.exit("Exit-Long",  "Long",  limit=close + chopTPPts, stop=close - chopSLPts)
+    else
+        strategy.entry("Short", strategy.short, comment="C↓")
+        strategy.exit("Exit-Short", "Short", limit=close - chopTPPts, stop=close + chopSLPts)
+    tradeDir   := pendingChopDir
+    entryPrice := close
+    trailStop  := na
+    bestPrice  := na
+    inTrade    := true
+    inChop     := true
+    tradeBarsIn := 0
+    cooldown   := 0
+
+//=============================
+// EOD reset
+//=============================
+if eodClose and strategy.position_size != 0
+    strategy.close_all(comment="EOD")
+if eodClose
+    tradeDir      := 0
+    trailStop     := na
+    bestPrice     := na
+    inTrade        := false
+    inChop         := false
+    barCount       := 0
+    cooldown       := 0
+    winHigh        := na
+    winLow         := na
+    prevWindowDir  := 0
+    pendingChop    := false
+    pendingChopDir := 0
+
+//=============================
+// Sync on TP/SL close
+//=============================
+if strategy.position_size == 0 and (inTrade or inChop or tradeDir != 0)
+    if inChop and not eodClose and not nyOpenBlock and time >= startDate and time <= endDate
+        // Chop trade closed via TP/SL — clear state first
+        newDir = tradeDir == 1 ? -1 : 1
+        prevWindowDir := tradeDir != 0 ? tradeDir : prevWindowDir
+        tradeDir      := 0
+        trailStop     := na
+        bestPrice     := na
+        inTrade       := false
+        inChop        := false
+        // Queue next chop entry for next bar
+        if enableChop or chopOnly
+            pendingChop    := true
+            pendingChopDir := newDir
+    else
+        // Regular V trade closed — full reset
+        prevWindowDir := tradeDir != 0 ? tradeDir : prevWindowDir
+        tradeDir      := 0
+        trailStop     := na
+        bestPrice     := na
+        inTrade       := false
+        inChop        := false
+        pendingReset  := true
+        cooldown      := lookback
+        winHigh       := na
+        winLow        := na
+
+//=============================
+// Trailing stop (V-shape trades only)
+//=============================
+var bool trailFired = false
+trailFired := false
+
+if tradeDir == 1 and strategy.position_size != 0 and not inChop
+    bestPrice := na(bestPrice) ? high : math.max(bestPrice, high)
+    if bestPrice - entryPrice >= trailTrigger
+        trailStop := math.max(na(trailStop) ? bestPrice - trailDist : trailStop, bestPrice - trailDist)
+    if not na(trailStop) and low <= trailStop
+        trailFired    := true
+        strategy.close("Long", comment="TRAIL")
+        prevWindowDir := tradeDir
+        tradeDir      := 0
+        trailStop     := na
+        bestPrice     := na
+        inTrade       := false
+        pendingReset  := true
+        cooldown      := lookback
+        winHigh       := na
+        winLow        := na
+
+else if tradeDir == -1 and strategy.position_size != 0 and not inChop
+    bestPrice := na(bestPrice) ? low : math.min(bestPrice, low)
+    if entryPrice - bestPrice >= trailTrigger
+        trailStop := math.min(na(trailStop) ? bestPrice + trailDist : trailStop, bestPrice + trailDist)
+    if not na(trailStop) and high >= trailStop
+        trailFired    := true
+        strategy.close("Short", comment="TRAIL")
+        prevWindowDir := tradeDir
+        tradeDir      := 0
+        trailStop     := na
+        bestPrice     := na
+        inTrade       := false
+        pendingReset  := true
+        cooldown      := lookback
+        winHigh       := na
+        winLow        := na
+
+else
+    trailStop := na
+    bestPrice := na
+
+//=============================
+// Accumulate lookback window — only when flat
+//=============================
+if cooldown > 0 and not inTrade
+    cooldown -= 1
+
+if (not inTrade or inChop) and not eodClose
+    barCount := barCount + 1
+    winHigh  := na(winHigh) ? high : math.max(winHigh, high)
+    winLow   := na(winLow)  ? low  : math.min(winLow,  low)
+
+var int barCountDisplay = 0
+if not inTrade or inChop
+    barCountDisplay := barCount
+
+//=============================
+// Continuous R² — every bar regardless of trade state
+//=============================
+var float legR2     = na
+var float legSlope  = na
+var float prevLegR2 = na
+legR2    := na
+legSlope := na
+
+if not eodClose and not isDoji
+    array.push(contBuf, close)
+    if array.size(contBuf) > lookback
+        array.shift(contBuf)
+
+if array.size(contBuf) == lookback
+    n = lookback
+    sumX  = 0.0
+    sumY  = 0.0
+    sumXY = 0.0
+    sumX2 = 0.0
+    for i = 0 to n - 1
+        x = float(i)
+        y = array.get(contBuf, i)
+        sumX  += x
+        sumY  += y
+        sumXY += x * y
+        sumX2 += x * x
+    meanY     = sumY / n
+    ssTot     = 0.0
+    ssRes     = 0.0
+    denom     = n * sumX2 - sumX * sumX
+    slope     = denom != 0.0 ? (n * sumXY - sumX * sumY) / denom : 0.0
+    legSlope := math.round(slope, 2)
+    intercept = (sumY - slope * sumX) / n
+    for i = 0 to n - 1
+        y     = array.get(contBuf, i)
+        yHat  = slope * float(i) + intercept
+        ssTot += math.pow(y - meanY, 2)
+        ssRes += math.pow(y - yHat, 2)
+    legR2 := ssTot > 0 ? math.round(1.0 - ssRes / ssTot, 2) : 1.0
+
+//=============================
+// V-shape detection — range + R² + slope
+//=============================
+winRange  = not na(winHigh) and not na(winLow) ? winHigh - winLow : 0.0
+
+_baseOk   = barCount >= lookback and cooldown == 0 and not na(legR2) and legR2 >= minR2 and not na(legSlope) and not eodClose and not nyOpenBlock and time >= startDate and time <= endDate and (not inTrade or inChop)
+bullSetup = _baseOk and winRange >= minLeg and legSlope > 0
+bearSetup = _baseOk and winRange >= minLeg and legSlope < 0
+
+//=============================
+// Slide window: reset only when R² drops below minR2
+// While R² is good, keep extending the window
+//=============================
+if (not inTrade or inChop) and barCount >= lookback and not bullSetup and not bearSetup and not eodClose and (na(legR2) or legR2 < minR2)
+    prevWindowDir := legSlope > 0 ? 1 : legSlope < 0 ? -1 : prevWindowDir
+    slideReset    := true
+    barCount      := 0
+    winHigh       := na
+    winLow        := na
+
+//=============================
+// Entry on V detection
+//=============================
+if bullSetup and (not inTrade or inChop) and not chopOnly
+    strategy.cancel_all()
+    sl = close - slPts
+    tp = close + tpPts * tpMult
+    strategy.entry("Long", strategy.long, comment="V↑")
+    strategy.exit("Exit-Long", "Long", limit=tp, stop=sl)
+    tradeDir    := 1
+    entryPrice  := close
+    trailStop   := na
+    bestPrice   := na
+    inTrade     := true
+    inChop      := false
+    prevLegR2   := legR2
+    tradeBarsIn := 0
+    barCount    := 0
+    winHigh     := na
+    winLow      := na
+    label.new(bar_index, low,
+              text      = "V↑\n" + str.tostring(close, "#.##"),
+              style     = label.style_label_up,
+              color     = color.new(color.green, 10),
+              textcolor = color.white,
+              size      = size.normal)
+
+else if bearSetup and (not inTrade or inChop) and not chopOnly
+    strategy.cancel_all()
+    sl = close + slPts
+    tp = close - tpPts * tpMult
+    strategy.entry("Short", strategy.short, comment="R↓")
+    strategy.exit("Exit-Short", "Short", limit=tp, stop=sl)
+    tradeDir    := -1
+    entryPrice  := close
+    trailStop   := na
+    bestPrice   := na
+    inTrade     := true
+    inChop      := false
+    prevLegR2   := legR2
+    tradeBarsIn := 0
+    barCount    := 0
+    winHigh     := na
+    winLow      := na
+    label.new(bar_index, high,
+              text      = "R↓\n" + str.tostring(close, "#.##"),
+              style     = label.style_label_down,
+              color     = color.new(color.red, 10),
+              textcolor = color.white,
+              size      = size.normal)
+
+// Chop-only mode: use V signal to seed first chop entry in same direction (no V trade taken)
+else if chopOnly and not inTrade and not pendingChop and not eodClose and not nyOpenBlock and time >= startDate and time <= endDate
+    seedDir = bullSetup ? 1 : bearSetup ? -1 : 0
+    if seedDir != 0
+        barCount       := 0
+        winHigh        := na
+        winLow         := na
+        pendingChop    := true
+        pendingChopDir := seedDir
+
+
+//=============================
+// In-trade R² — grows from entry bar to close
+// Runs AFTER entry block so inTrade is already true on entry bar
+//=============================
+tradeR2    := na
+tradeSlope := na
+if inTrade and not eodClose and not isDoji
+    tradeBarsIn += 1
+    array.push(tradeBuf, close)
+    n2 = array.size(tradeBuf)
+    if n2 >= 2
+        sx  = 0.0
+        sy  = 0.0
+        sxy = 0.0
+        sx2 = 0.0
+        for i = 0 to n2 - 1
+            x    = float(i)
+            y    = array.get(tradeBuf, i)
+            sx  += x
+            sy  += y
+            sxy += x * y
+            sx2 += x * x
+        my     = sy / n2
+        stot   = 0.0
+        sres   = 0.0
+        den    = n2 * sx2 - sx * sx
+        slp    = den != 0.0 ? (n2 * sxy - sx * sy) / den : 0.0
+        icp    = (sy - slp * sx) / n2
+        for i = 0 to n2 - 1
+            y     = array.get(tradeBuf, i)
+            yh    = slp * float(i) + icp
+            stot += math.pow(y - my, 2)
+            sres += math.pow(y - yh, 2)
+        tradeR2    := stot > 0 ? math.round(1.0 - sres / stot, 2) : 1.0
+        tradeSlope := math.round(slp, 2)
+else if not inTrade
+    array.clear(tradeBuf)
+    tradeBarsIn := 0
+
+//=============================
+// Momentum exit — fires after momCheckBars non-doji bars in V trade
+//=============================
+if inTrade and not inChop and tradeBarsIn >= momCheckBars and not na(tradeSlope)
+    momentumGone = (tradeDir == 1 and tradeSlope < 1) or (tradeDir == -1 and tradeSlope > -1)
+    if momentumGone
+        priorDir      = tradeDir
+        strategy.close("Long",  comment="MOM")
+        strategy.close("Short", comment="MOM")
+        prevWindowDir := priorDir
+        tradeDir      := 0
+        trailStop     := na
+        bestPrice     := na
+        inTrade       := false
+        inChop        := false
+        array.clear(tradeBuf)
+        tradeBarsIn   := 0
+        winHigh       := na
+        winLow        := na
+        label.new(bar_index, priorDir == 1 ? low : high,
+                  text      = "MOM",
+                  style     = priorDir == 1 ? label.style_label_up : label.style_label_down,
+                  color     = color.new(color.purple, 10),
+                  textcolor = color.white,
+                  size      = size.small)
+        // Set pending chop flag — actual entry fires next bar via sync block
+        if enableChop and not eodClose
+            pendingChop    := true
+            pendingChopDir := priorDir == 1 ? -1 : 1
+
+//=============================
+// Exit labels
+//=============================
+exitFired = strategy.position_size == 0 and strategy.position_size[1] != 0 and not trailFired and not eodClose
+if exitFired
+    isTP = strategy.netprofit > strategy.netprofit[1]
+    label.new(bar_index, isTP ? low : high,
+              text      = isTP ? "TP" : "SL",
+              style     = isTP ? label.style_label_up : label.style_label_down,
+              color     = isTP ? color.new(color.green, 20) : color.new(color.red, 20),
+              textcolor = color.white,
+              size      = size.small)
+
+if trailFired
+    label.new(bar_index, tradeDir[1] == 1 ? low : high,
+              text      = "TRAIL",
+              style     = tradeDir[1] == 1 ? label.style_label_up : label.style_label_down,
+              color     = color.new(color.green, 20),
+              textcolor = color.white,
+              size      = size.small)
+
+//=============================
+// Debug plots — remove later
+//=============================
+plot(isDoji ? 1 : 0,               "isDoji",     color=color.yellow,           display=display.data_window)
+plot(barCountDisplay,              "barCount",   color=color.blue,             display=display.data_window)
+plot(cooldown > 0 ? cooldown : na, "cooldown",   color=color.aqua,             display=display.data_window)
+plot(legR2,                        "legR2",      color=color.rgb(255,105,180), display=display.data_window)
+plot(prevLegR2,                    "prevLegR2",  color=color.rgb(255,200,0),   display=display.data_window)
+plot(tradeR2,                      "tradeR2",    color=color.rgb(255,165,0),   display=display.data_window)
+plot(tradeSlope,                   "tradeSlope", color=color.rgb(200,100,255), display=display.data_window)
+plot(tradeBarsIn,                  "tradeBarsIn",color=color.rgb(150,255,150), display=display.data_window)
+plot(legSlope,                     "legSlope",   color=color.rgb(100,180,255), display=display.data_window)
+plot(prevWindowDir,                "prevWinDir", color=color.purple,           display=display.data_window)
+plot(winRange,                      "winRange",   color=color.green,            display=display.data_window)
+plot(slideReset ? 1 : 0,          "slideReset", color=color.rgb(255,105,180), display=display.data_window)
+plot(inTrade  ? 1 : 0,            "inTrade",    color=color.purple,           display=display.data_window)
+plot(inChop   ? 1 : 0,            "inChop",     color=color.rgb(255,0,255),   display=display.data_window)
+plot(tradeDir,                     "tradeDir",   color=color.white,            display=display.data_window)
+
+//=============================
+// Alerts
+//=============================
+if tradeDir == 1 and tradeDir[1] == 0
+    alert("V-Strategy: LONG entry at " + str.tostring(close), alert.freq_once_per_bar)
+if tradeDir == -1 and tradeDir[1] == 0
+    alert("V-Strategy: SHORT entry at " + str.tostring(close), alert.freq_once_per_bar)

@@ -1,0 +1,342 @@
+//@version=6
+// =============================================================================
+// ATOM/USDT 15m — Katsayı İndikatörü (Python lojistik modelinden export)
+// Kaynak: atom_indicator/coef_indicator.py  ->  artifacts/coef_indicator.json
+// Model: ElasticNet lojistik regresyon, directional triple-barrier (3.5 ATR / 96 bar)
+// Skor   = Σ wᵢ·(featureᵢ - meanᵢ)/scaleᵢ + intercept
+// Olasılık = 1/(1+e^-skor) ;  prob>üst eşik -> LONG, prob<alt eşik -> SHORT
+//
+// ⚠️ DÜRÜSTLÜK: Bu, Python modelinin YAKLAŞIK bir portudur (özellikle FVG
+//    feature'larının state-takibi). OOS AUC ~0.52 — sinyal ZAYIF ve REJİM-BAĞIMLI.
+//    Görselleştirme/alarm için; gerçek doğrulama Python tarafında yapıldı.
+//    ATOM/USDT-SWAP 15m üzerinde kullan (OKX:ATOMUSDT.P), başka sembol/TF'de katsayılar geçersiz.
+// =============================================================================
+indicator("ATOM Katsayı İndikatörü (logit)", shorttitle="ATOM-Coef", overlay=true, max_boxes_count=500)
+
+upTh = input.float(0.55, "LONG eşiği (prob)", minval=0.5, maxval=0.7, step=0.01, group="Sinyal")
+dnTh = input.float(0.45, "SHORT eşiği (prob)", minval=0.3, maxval=0.5, step=0.01, group="Sinyal")
+tpAtr = input.float(3.5, "TP (ATR katı)", minval=0.5, step=0.5, group="Risk")
+slAtr = input.float(2.0, "SL (ATR katı)", minval=0.5, step=0.5, group="Risk")
+fvgMinAtr = input.float(0.05, "FVG min boşluk (ATR oranı)", group="Feature")
+eqTolAtr  = input.float(0.10, "Eşit seviye toleransı (ATR oranı)", group="Feature")
+// --- görsel (modelden bağımsız çizim) ---
+showFvg = input.bool(true, "FVG kutuları göster", group="Görsel")
+showOb  = input.bool(true, "Order Block kutuları göster", group="Görsel")
+boxExt  = input.int(20, "Kutu sağa uzatma (bar)", minval=0, group="Görsel")
+maxFvgDraw = input.int(12, "Maks çizilen FVG (yön başına)", minval=1, group="Görsel")
+maxObDraw  = input.int(6, "Maks çizilen OB (yön başına)", minval=1, group="Görsel")
+obLookback = input.int(10, "OB geri tarama (bar)", minval=2, group="Görsel")
+
+// --- yardımcı: NaN -> 0 katkı (Python coef_score nan_to_num davranışı) ---
+f_term(float feat, float coef, float mean, float scale) =>
+    na(feat) ? 0.0 : coef * (feat - mean) / scale
+
+// ============================== TEMEL ========================================
+atr = ta.atr(14)
+
+// MACD
+macd       = ta.ema(close, 12) - ta.ema(close, 26)
+macdSignal = ta.ema(macd, 9)
+macdHist   = macd - macdSignal
+macdSlope  = macdHist - macdHist[1]
+
+// Getiri / volatilite / orderflow proxy
+ret1 = close / close[1] - 1
+ret4 = close / close[4] - 1
+volRealized = ta.stdev(ret1, 96)
+rng = high - low
+clv = rng > 0 ? ((close - low) - (high - close)) / rng : na
+signedVol = na(clv) ? 0.0 : clv * volume
+cumDelta = math.sum(signedVol, 96)
+ofCumDeltaZ = (cumDelta - ta.sma(cumDelta, 96)) / (ta.stdev(cumDelta, 96) + 1e-9)
+volZ = (volume - ta.sma(volume, 96)) / (ta.stdev(volume, 96) + 1e-9)
+bodyFrac = rng > 0 ? math.abs(close - open) / rng : 0.0
+
+// Swing (confirm-gecikmeli: pivot 3 bar sonra kesinleşir) -> likidite & yapı
+ph = ta.pivothigh(3, 3)
+pl = ta.pivotlow(3, 3)
+var float lastSH = na
+var float lastSL = na
+if not na(ph)
+    lastSH := ph
+if not na(pl)
+    lastSL := pl
+liqBuyside  = (na(lastSH) or na(atr)) ? na : (lastSH - close) / atr
+liqSellside = (na(lastSL) or na(atr)) ? na : (close - lastSL) / atr
+
+// Eşit yüksek/düşük baskısı (son 12 confirmed swing kümelenmesi); default 0 (na değil)
+var array<float> shArr = array.new_float()
+var array<float> slArr = array.new_float()
+if not na(ph)
+    array.push(shArr, ph)
+if not na(pl)
+    array.push(slArr, pl)
+f_pressure(array<float> arr) =>
+    float cnt = 0.0
+    int n = array.size(arr)
+    if n > 0 and not na(atr)
+        float ref = array.get(arr, n - 1)
+        float tol = eqTolAtr * atr
+        int start = math.max(0, n - 12)
+        for i = start to n - 1
+            if math.abs(array.get(arr, i) - ref) <= tol
+                cnt += 1
+    cnt
+eqhPressure = f_pressure(shArr)
+eqlPressure = f_pressure(slArr)
+
+// Destek/direnç mesafesi (sadece geçmiş 50 bar)
+distRes = na(atr) ? na : (ta.highest(high, 50)[1] - close) / atr
+distSup = na(atr) ? na : (close - ta.lowest(low, 50)[1]) / atr
+
+// ============================== FVG / IFVG ===================================
+// Aktif (doldurulmamış) FVG bölgeleri (top, bottom). Causal state-takibi.
+var array<float> bullTop = array.new_float()
+var array<float> bullBot = array.new_float()
+var array<float> bearTop = array.new_float()
+var array<float> bearBot = array.new_float()
+
+// 1) fill / inversion kontrolü (mevcut bar)
+if array.size(bullBot) > 0
+    for i = array.size(bullBot) - 1 to 0
+        float bot = array.get(bullBot, i)
+        if low <= bot
+            if close < bot
+                array.push(bearTop, bot)
+                array.push(bearBot, low)
+            array.remove(bullTop, i)
+            array.remove(bullBot, i)
+if array.size(bearTop) > 0
+    for i = array.size(bearTop) - 1 to 0
+        float top = array.get(bearTop, i)
+        if high >= top
+            if close > top
+                array.push(bullTop, high)
+                array.push(bullBot, top)
+            array.remove(bearTop, i)
+            array.remove(bearBot, i)
+
+// 2) yeni FVG tespiti (i, i-1, i-2)
+if not na(atr) and atr > 0 and bar_index >= 2
+    if low > high[2] and (low - high[2]) >= fvgMinAtr * atr
+        array.push(bullTop, low)
+        array.push(bullBot, high[2])
+    if high < low[2] and (low[2] - high) >= fvgMinAtr * atr
+        array.push(bearTop, low[2])
+        array.push(bearBot, high)
+
+// 3) feature'lar
+fvgNBull = array.size(bullTop)
+fvgNBear = array.size(bearTop)
+f_nearest(array<float> tops, array<float> bots) =>
+    float best = na
+    int n = array.size(tops)
+    if n > 0 and not na(atr) and atr > 0
+        for i = 0 to n - 1
+            float mid = 0.5 * (array.get(tops, i) + array.get(bots, i))
+            float d = math.abs(close - mid) / atr
+            best := na(best) ? d : math.min(best, d)
+    best
+fvgNearestBull = f_nearest(bullTop, bullBot)
+fvgNearestBear = f_nearest(bearTop, bearBot)
+
+// Zaman (UTC). Python dow: Mon=0..Sun=6  ->  (Pine dayofweek + 5) % 7
+hourUtc = hour(time, "UTC")
+dowUtc  = (dayofweek(time, "UTC") + 5) % 7
+
+// ============================== SKOR =========================================
+// intercept'e funding katkısı (funding=0) gömüldü: -0.09149501 + (-0.00114868)
+score = -0.09264369
+score += f_term(macd,           -0.014942720,  -0.0013512755, 0.10010097)
+score += f_term(macdSignal,     -0.021598746,  -0.0011790913, 0.094196882)
+// macd_hist katsayısı 0 -> atlandı
+score += f_term(macdSlope,      -0.013353679,  -4.116273e-05, 0.0085395222)
+score += f_term(ret1,            0.006404413,  -2.965606e-07, 0.0056848294)
+score += f_term(ret4,           -0.009320886,  -6.254458e-07, 0.011000817)
+score += f_term(volRealized,     0.083376405,   0.0049465314, 0.0030754347)
+score += f_term(clv,            -0.010423888,   0.017104706,  0.63047209)
+score += f_term(ofCumDeltaZ,    -0.083330213,   0.016147820,  1.3969593)
+score += f_term(volZ,            0.024045868,  -0.0022335472, 1.0562129)
+score += f_term(bodyFrac,        0.006651954,   0.47794119,   0.26640486)
+score += f_term(liqBuyside,      0.009256235,   1.5006957,    2.0152012)
+score += f_term(liqSellside,     0.035351206,   1.6678695,    2.0275583)
+score += f_term(eqhPressure,     0.011624268,   1.2305825,    0.49945459)
+score += f_term(eqlPressure,     0.013605982,   1.2148286,    0.48436566)
+score += f_term(distRes,        -0.032606309,   3.6266171,    2.5647414)
+score += f_term(distSup,         0.050042482,   3.9242627,    2.7096286)
+score += f_term(fvgNearestBull, -0.041198431,   2.2615283,    2.8585287)
+score += f_term(fvgNearestBear,  0.036098831,   2.1799810,    2.1104536)
+score += f_term(fvgNBull,       -0.105463773,  41.670119,    24.942138)
+score += f_term(fvgNBear,       -0.066983331,  99.737197,    60.505872)
+score += f_term(hourUtc,        -0.004085252,  11.407021,    6.9079870)
+score += f_term(dowUtc,         -0.003764415,   2.9973734,    2.0141849)
+
+prob = 1.0 / (1.0 + math.exp(-score))
+
+// ============================== SİNYAL + POZİSYON DURUMU =====================
+longSig  = prob > upTh
+shortSig = prob < dnTh
+newLong  = longSig and not longSig[1]
+newShort = shortSig and not shortSig[1]
+
+var int   dir    = 0      // +1 long, -1 short, 0 flat
+var float entryP = na
+var float tpP    = na
+var float slP    = na
+
+// 1) açık pozisyon TP/SL'e değdi mi -> kapat
+if dir == 1 and (high >= tpP or low <= slP)
+    dir := 0
+if dir == -1 and (low <= tpP or high >= slP)
+    dir := 0
+
+// 2) yeni sinyal -> giriş + TP/SL kur (ATR'ye göre)
+if newLong and not na(atr)
+    dir := 1
+    entryP := close
+    tpP := close + tpAtr * atr
+    slP := close - slAtr * atr
+else if newShort and not na(atr)
+    dir := -1
+    entryP := close
+    tpP := close - tpAtr * atr
+    slP := close + slAtr * atr
+
+// ============================== ÇIKTI: oklar + çizgiler + tablo ===============
+// yön okları (mum üstünde)
+plotshape(newLong,  "LONG",  shape.triangleup,   location.belowbar, color.new(color.green, 0), size=size.small, text="AL")
+plotshape(newShort, "SHORT", shape.triangledown, location.abovebar, color.new(color.red, 0),   size=size.small, text="SAT")
+
+// TP/SL/giriş çizgileri (pozisyon açıkken)
+plot(dir != 0 ? tpP : na,    "TP",    color=color.new(color.green, 0), style=plot.style_linebr, linewidth=2)
+plot(dir != 0 ? slP : na,    "SL",    color=color.new(color.red, 0),   style=plot.style_linebr, linewidth=2)
+plot(dir != 0 ? entryP : na, "Giriş", color=color.new(color.gray, 0),  style=plot.style_linebr, linewidth=1)
+
+// yüzde mesafeler (her zaman pozitif büyüklük)
+tpPct = dir == 1 ? (tpP / entryP - 1) * 100 : (1 - tpP / entryP) * 100
+slPct = dir == 1 ? (1 - slP / entryP) * 100 : (slP / entryP - 1) * 100
+sigTxt = dir == 1 ? "LONG ▲" : dir == -1 ? "SHORT ▼" : "BEKLE"
+sigCol = dir == 1 ? color.green : dir == -1 ? color.red : color.gray
+
+// ekranın üstünde tablo
+var table tb = table.new(position.top_center, 2, 6, border_width=1, frame_width=1, frame_color=color.gray)
+kc = color.white
+bg = color.new(color.black, 10)
+if barstate.islast
+    table.cell(tb, 0, 0, "ATOM-Coef 15m", text_color=kc, bgcolor=bg)
+    table.cell(tb, 1, 0, sigTxt, text_color=sigCol, bgcolor=bg)
+    table.cell(tb, 0, 1, "Prob ↑", text_color=kc, bgcolor=bg)
+    table.cell(tb, 1, 1, str.tostring(prob, "#.###"), text_color=(prob > 0.5 ? color.green : color.red), bgcolor=bg)
+    table.cell(tb, 0, 2, "Giriş", text_color=kc, bgcolor=bg)
+    table.cell(tb, 1, 2, dir != 0 ? str.tostring(entryP, format.mintick) : "-", text_color=kc, bgcolor=bg)
+    table.cell(tb, 0, 3, "TP", text_color=kc, bgcolor=bg)
+    table.cell(tb, 1, 3, dir != 0 ? str.tostring(tpP, format.mintick) + "  (+" + str.tostring(tpPct, "#.#") + "%)" : "-", text_color=color.green, bgcolor=bg)
+    table.cell(tb, 0, 4, "SL", text_color=kc, bgcolor=bg)
+    table.cell(tb, 1, 4, dir != 0 ? str.tostring(slP, format.mintick) + "  (-" + str.tostring(slPct, "#.#") + "%)" : "-", text_color=color.red, bgcolor=bg)
+    table.cell(tb, 0, 5, "R:R", text_color=kc, bgcolor=bg)
+    table.cell(tb, 1, 5, dir != 0 ? str.tostring(tpPct / slPct, "#.##") : "-", text_color=kc, bgcolor=bg)
+
+// SL/TP/Giriş yazıları (grafikte, çizgilerin sağ ucunda)
+var label tpLab = na
+var label slLab = na
+var label enLab = na
+if barstate.islast
+    if not na(tpLab)
+        label.delete(tpLab)
+    if not na(slLab)
+        label.delete(slLab)
+    if not na(enLab)
+        label.delete(enLab)
+    if dir != 0
+        tpLab := label.new(bar_index, tpP, "TP  " + str.tostring(tpP, format.mintick) + "  (+" + str.tostring(tpPct, "#.#") + "%)", style=label.style_label_left, color=color.new(color.green, 0), textcolor=color.white, size=size.normal)
+        slLab := label.new(bar_index, slP, "SL  " + str.tostring(slP, format.mintick) + "  (-" + str.tostring(slPct, "#.#") + "%)", style=label.style_label_left, color=color.new(color.red, 0), textcolor=color.white, size=size.normal)
+        enLab := label.new(bar_index, entryP, "Giriş  " + str.tostring(entryP, format.mintick) + "  " + sigTxt, style=label.style_label_left, color=color.new(color.gray, 0), textcolor=color.white, size=size.small)
+
+alertcondition(newLong,  "ATOM LONG",  "ATOM-Coef: LONG sinyali")
+alertcondition(newShort, "ATOM SHORT", "ATOM-Coef: SHORT sinyali")
+
+// ============================== GÖRSEL: FVG + OB KUTULARI =====================
+// Modelden BAĞIMSIZ çizim katmanı (OB modele dahil DEĞİL — held-out faydasız çıktı).
+// Dolan/geçersizleşen kutu silinir; en eskiler cap ile sınırlanır.
+f_capDelete(array<box> arr, int cap) =>
+    if array.size(arr) > cap
+        box.delete(array.shift(arr))
+
+// ---- FVG kutuları ----
+var array<box> fvgBull = array.new<box>()
+var array<box> fvgBear = array.new<box>()
+if showFvg
+    if array.size(fvgBull) > 0
+        for i = array.size(fvgBull) - 1 to 0
+            b = array.get(fvgBull, i)
+            if low <= box.get_bottom(b)
+                box.delete(b)
+                array.remove(fvgBull, i)
+            else
+                box.set_right(b, bar_index + boxExt)
+    if array.size(fvgBear) > 0
+        for i = array.size(fvgBear) - 1 to 0
+            b = array.get(fvgBear, i)
+            if high >= box.get_top(b)
+                box.delete(b)
+                array.remove(fvgBear, i)
+            else
+                box.set_right(b, bar_index + boxExt)
+    if not na(atr) and atr > 0 and bar_index >= 2
+        if low > high[2] and (low - high[2]) >= fvgMinAtr * atr
+            bx = box.new(bar_index - 2, low, bar_index + boxExt, high[2], border_color=color.new(color.teal, 40), bgcolor=color.new(color.teal, 85))
+            array.push(fvgBull, bx)
+            f_capDelete(fvgBull, maxFvgDraw)
+        if high < low[2] and (low[2] - high) >= fvgMinAtr * atr
+            bx = box.new(bar_index - 2, low[2], bar_index + boxExt, high, border_color=color.new(color.maroon, 40), bgcolor=color.new(color.maroon, 85))
+            array.push(fvgBear, bx)
+            f_capDelete(fvgBear, maxFvgDraw)
+
+// ---- Order Block kutuları (GÖRSEL; modelde değil) ----
+var array<box> obBull = array.new<box>()
+var array<box> obBear = array.new<box>()
+var bool obPrevAbove = false
+var bool obPrevBelow = false
+if showOb
+    if array.size(obBull) > 0
+        for i = array.size(obBull) - 1 to 0
+            b = array.get(obBull, i)
+            if close < box.get_bottom(b)
+                box.delete(b)
+                array.remove(obBull, i)
+            else
+                box.set_right(b, bar_index + boxExt)
+    if array.size(obBear) > 0
+        for i = array.size(obBear) - 1 to 0
+            b = array.get(obBear, i)
+            if close > box.get_top(b)
+                box.delete(b)
+                array.remove(obBear, i)
+            else
+                box.set_right(b, bar_index + boxExt)
+    // bullish BOS -> son düşüş mumu = bullish OB
+    if not na(lastSH) and not na(atr)
+        bbos = close > lastSH
+        if bbos and not obPrevAbove
+            int kf = na
+            for k = 1 to obLookback
+                if na(kf) and close[k] < open[k]
+                    kf := k
+            if not na(kf)
+                bx = box.new(bar_index - kf, high[kf], bar_index + boxExt, low[kf], border_color=color.new(color.green, 25), bgcolor=color.new(color.green, 80))
+                array.push(obBull, bx)
+                f_capDelete(obBull, maxObDraw)
+        obPrevAbove := bbos
+    // bearish BOS -> son yükseliş mumu = bearish OB
+    if not na(lastSL) and not na(atr)
+        sbos = close < lastSL
+        if sbos and not obPrevBelow
+            int kf = na
+            for k = 1 to obLookback
+                if na(kf) and close[k] > open[k]
+                    kf := k
+            if not na(kf)
+                bx = box.new(bar_index - kf, high[kf], bar_index + boxExt, low[kf], border_color=color.new(color.red, 25), bgcolor=color.new(color.red, 80))
+                array.push(obBear, bx)
+                f_capDelete(obBear, maxObDraw)
+        obPrevBelow := sbos

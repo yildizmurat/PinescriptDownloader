@@ -1,0 +1,1565 @@
+//@version=6
+// ============================================================================================
+//  CRYPTO ICT LIQUIDITY SWEEP REVERSAL STRATEGY v1              ( "ICT-LSR v1" )
+// ============================================================================================
+//  Traded sequence, enforced by an explicit state machine - never by loose if-statements:
+//
+//      HTF BIAS -> LIQUIDITY -> SWEEP -> DISPLACEMENT -> MSS/CHoCH -> FVG
+//               -> FVG RETRACEMENT ENTRY -> LIQUIDITY-BASED TAKE PROFIT
+//
+//  --------------------------------------------------------------------------------------
+//  NON-REPAINTING CONTRACT (see docs/04_REPAINTING_AUDIT.md for the full audit)
+//  --------------------------------------------------------------------------------------
+//   1. calc_on_every_tick = false  -> every decision is taken on a CLOSED bar, historically
+//      and in realtime. Historical and realtime logic are therefore identical.
+//   2. request.security() is called ONCE, with lookahead = barmerge.lookahead_off, and the
+//      returned value is additionally gated on the HTF bar's own close time, so a value is
+//      adopted only after the HTF bar that produced it is provably finished. lookahead_on is
+//      never used anywhere in this script.
+//   3. Pivots come from ta.pivothigh/ta.pivotlow(n, n) and are consumed ONLY on their
+//      confirmation bar (n bars after the pivot). A pivot is never treated as if it had been
+//      known at the pivot bar itself.
+//   4. Previous day / week levels are accumulated from closed chart bars in a user-configurable
+//      timezone. No daily/weekly security() request, hence no HTF merge ambiguity.
+//   5. No rule reads a future bar, and no drawing feeds back into a trading decision.
+//   6. Orders are placed only on closed bars. Limit orders rest at a fixed price; market orders
+//      fill on the next bar's open (process_orders_on_close = false).
+//
+//  Every place where a confirmation delay exists is marked with the tag  [DELAY]  in comments.
+// ============================================================================================
+
+strategy(
+     title                        = "Crypto ICT Liquidity Sweep Reversal Strategy v1",
+     shorttitle                   = "ICT-LSR v1",
+     overlay                      = true,
+     pyramiding                   = 0,
+     initial_capital              = 10000,
+     default_qty_type             = strategy.fixed,
+     default_qty_value            = 1,
+     currency                     = currency.NONE,
+     commission_type              = strategy.commission.percent,
+     commission_value             = 0.04,
+     slippage                     = 2,
+     calc_on_every_tick           = false,
+     calc_on_order_fills          = false,
+     process_orders_on_close      = false,
+     fill_orders_on_standard_ohlc = true,
+     close_entries_rule           = "ANY",
+     max_boxes_count              = 500,
+     max_lines_count              = 500,
+     max_labels_count             = 500,
+     max_bars_back                = 1000)
+
+// NOTE ON COMMISSION / SLIPPAGE / INITIAL CAPITAL
+// Pine requires const-qualified arguments in the strategy() declaration, so these three cannot
+// be driven by input.*() calls. They are set above to realistic crypto-perp defaults
+// (0.04 % taker per side, 2 ticks slippage, 10 000 quote units) and are editable in
+// Settings -> Properties. The mirror inputs in group 1 below do NOT change the engine; they
+// feed the internal net-RR estimate and the dashboard so the research numbers stay honest.
+// If you prefer hard-wired values, edit the three literals above directly.
+
+// ============================================================================================
+//  SECTION 1 - INPUTS
+// ============================================================================================
+G_EXEC = "1 · Execution & backtest realism"
+G_HTF  = "2 · HTF bias"
+G_STR  = "3 · Market structure"
+G_LIQ  = "4 · Liquidity model"
+G_SWP  = "5 · Liquidity sweep"
+G_DSP  = "6 · Displacement"
+G_MSS  = "7 · MSS / CHoCH"
+G_FVG  = "8 · Fair value gap"
+G_ENT  = "9 · Entry engine"
+G_FLT  = "10 · Entry filters"
+G_SES  = "11 · Sessions & kill zones"
+G_SL   = "12 · Stop loss"
+G_TP   = "13 · Take profit"
+G_RSK  = "14 · Risk management"
+G_VIS  = "15 · Visualisation"
+G_DSH  = "16 · Dashboard"
+G_DBG  = "17 · Debug"
+
+// -------- 1.1 Backtest window & cost mirror -------------------------------------------------
+useDateFilter = input.bool(true, "Restrict backtest window", group = G_EXEC)
+startDate     = input.time(timestamp("01 Jan 2021 00:00 +0000"), "Backtest start", group = G_EXEC)
+endDate       = input.time(timestamp("01 Jan 2035 00:00 +0000"), "Backtest end", group = G_EXEC)
+commPctMirror = input.float(0.04, "Commission % per side (mirror)", minval = 0.0, step = 0.005, group = G_EXEC, tooltip = "Mirror of Properties -> Commission. Used for the net-RR estimate and the dashboard only.")
+slipTickMirror= input.int(2, "Slippage in ticks (mirror)", minval = 0, group = G_EXEC, tooltip = "Mirror of Properties -> Slippage. Used for the net-RR estimate only.")
+execModel     = input.string("Limit order at FVG level", "Order execution model", options = ["Limit order at FVG level", "Market on confirmed FVG touch"], group = G_EXEC, tooltip = "Limit: a resting order at the FVG entry level, filled when price trades there.\nMarket: the touch is detected on a closed bar and the order fills at the NEXT bar's open (pessimistic).")
+cancelOnSessEnd = input.bool(true, "Cancel resting entry when session ends", group = G_EXEC)
+
+// -------- 1.2 HTF bias ----------------------------------------------------------------------
+htfTf         = input.timeframe("60", "HTF bias timeframe", group = G_HTF)
+useHtf2       = input.bool(false, "Use second HTF confirmation", group = G_HTF)
+htf2Tf        = input.timeframe("240", "Second HTF timeframe", group = G_HTF)
+htfSwingLen   = input.int(2, "HTF swing length", minval = 1, maxval = 20, group = G_HTF, tooltip = "Pivot half-width used to build HTF structure. [DELAY] an HTF pivot is knowable only htfSwingLen HTF bars after it forms.")
+requireHtfBias= input.bool(true, "Require HTF bias alignment", group = G_HTF)
+allowNeutral  = input.bool(false, "Allow trades on neutral HTF bias", group = G_HTF)
+invalidOnFlip = input.bool(true, "Invalidate pending setup when HTF bias flips against it", group = G_HTF)
+
+// -------- 1.3 Market structure --------------------------------------------------------------
+swingLen      = input.int(3, "Swing length (chart TF)", minval = 1, maxval = 20, group = G_STR, tooltip = "[DELAY] a pivot is confirmed exactly swingLen bars after it prints.")
+atrLen        = input.int(14, "ATR length", minval = 2, group = G_STR)
+
+// -------- 1.4 Liquidity model ---------------------------------------------------------------
+useSwingLiq   = input.bool(true, "Use confirmed swing highs / lows", group = G_LIQ)
+useEqLiq      = input.bool(true, "Use equal highs / equal lows", group = G_LIQ)
+usePdLiq      = input.bool(true, "Use previous day high / low", group = G_LIQ)
+usePwLiq      = input.bool(true, "Use previous week high / low", group = G_LIQ)
+maxLevelsSide = input.int(12, "Max stored levels per side", minval = 3, maxval = 40, group = G_LIQ)
+eqTolATR      = input.float(0.10, "Equal level tolerance (× ATR)", minval = 0.0, step = 0.01, group = G_LIQ)
+eqLookbackSw  = input.int(3, "Equal level: max swings back to compare", minval = 1, maxval = 10, group = G_LIQ)
+eqMaxBarsApart= input.int(100, "Equal level: max bars apart", minval = 5, group = G_LIQ)
+liqMaxAgeBars = input.int(0, "Discard levels older than N bars (0 = never)", minval = 0, group = G_LIQ)
+
+// -------- 1.5 Liquidity sweep ---------------------------------------------------------------
+sweepConfirm  = input.string("Close back through level", "Sweep confirmation", options = ["Close back through level"], group = G_SWP, tooltip = "v1 supports exactly one confirmation rule, deliberately: the close-back-through is what separates a sweep from a break. The option list exists so future variants can be added without breaking saved settings.")
+maxSweepDist  = input.float(0.25, "Maximum sweep distance (× ATR)", minval = 0.01, step = 0.05, group = G_SWP, tooltip = "How far beyond the level price may trade and still count as a sweep rather than an expansion.")
+minWickRatio  = input.float(0.30, "Minimum wick / range ratio", minval = 0.0, maxval = 1.0, step = 0.05, group = G_SWP)
+sweepValidity = input.int(10, "Sweep validity (bars)", minval = 1, group = G_SWP, tooltip = "Displacement AND MSS must both occur within this many bars of the sweep bar.")
+trackRunExtreme = input.bool(true, "Track running sweep extreme", group = G_SWP, tooltip = "Extends the structural invalidation point if price makes a deeper low (long) after the sweep.")
+
+// -------- 1.6 Displacement ------------------------------------------------------------------
+dispATRMult   = input.float(1.20, "Displacement range (× ATR)", minval = 0.1, step = 0.1, group = G_DSP)
+minBodyRatio  = input.float(0.60, "Minimum body / range ratio", minval = 0.1, maxval = 1.0, step = 0.05, group = G_DSP)
+allowSweepDisp= input.bool(true, "Sweep candle may itself be the displacement candle", group = G_DSP)
+
+// -------- 1.7 MSS ---------------------------------------------------------------------------
+requireMSS    = input.bool(true, "Require MSS / CHoCH", group = G_MSS, tooltip = "Research switch only. Turning this off removes the structural confirmation and is NOT the intended model.")
+
+// -------- 1.8 FVG ---------------------------------------------------------------------------
+minFvgATR     = input.float(0.05, "Minimum FVG size (× ATR)", minval = 0.0, step = 0.01, group = G_FVG)
+fvgSearchBars = input.int(5, "Bars after MSS to find a qualifying FVG", minval = 0, group = G_FVG)
+fvgNeedDisp   = input.bool(true, "FVG must contain the displacement candle", group = G_FVG)
+fvgRetraceMax = input.int(20, "Max bars from FVG creation to entry", minval = 1, group = G_FVG)
+maxFvgStored  = input.int(20, "Max stored FVGs", minval = 3, maxval = 60, group = G_FVG)
+
+// -------- 1.9 Entry engine ------------------------------------------------------------------
+entryModel    = input.string("Midpoint (50% of FVG)", "FVG entry level", options = ["Midpoint (50% of FVG)", "Proximal edge (first touch)", "Distal edge (full fill)", "Any touch"], group = G_ENT)
+
+// -------- 1.10 Filters ----------------------------------------------------------------------
+usePDFilter   = input.bool(false, "Use premium / discount filter", group = G_FLT)
+discountThr   = input.float(0.50, "Discount threshold (longs, ≤)", minval = 0.0, maxval = 1.0, step = 0.05, group = G_FLT)
+premiumThr    = input.float(0.50, "Premium threshold (shorts, ≥)", minval = 0.0, maxval = 1.0, step = 0.05, group = G_FLT)
+useAtrFilter  = input.bool(false, "Use ATR volatility filter", group = G_FLT)
+atrMinPct     = input.float(0.15, "Min ATR % of price", minval = 0.0, step = 0.05, group = G_FLT)
+atrMaxPct     = input.float(5.00, "Max ATR % of price", minval = 0.1, step = 0.25, group = G_FLT)
+useRangeFilt  = input.bool(false, "Use entry-bar range filter (spread proxy)", group = G_FLT)
+maxBarRangeATR= input.float(3.0, "Max entry-bar range (× ATR)", minval = 0.5, step = 0.5, group = G_FLT)
+
+// -------- 1.11 Sessions ---------------------------------------------------------------------
+useSessFilter = input.bool(true, "Use session filter", group = G_SES)
+sessMode      = input.string("Both", "Allowed sessions", options = ["London", "New York", "Both", "All sessions"], group = G_SES)
+sessTz        = input.string("UTC", "Session timezone", group = G_SES, tooltip = "IANA name (e.g. UTC, Europe/London, America/New_York) or UTC offset (e.g. UTC-5). The chart timezone is never assumed.")
+sessDays      = input.string("1234567", "Session days mask", group = G_SES)
+londonSess    = input.session("0700-1600", "London session", group = G_SES)
+nySess        = input.session("1200-2100", "New York session", group = G_SES)
+useKillzone   = input.bool(false, "Restrict further to kill zones", group = G_SES)
+londonKz      = input.session("0700-1000", "London kill zone", group = G_SES)
+nyKz          = input.session("1200-1500", "New York kill zone", group = G_SES)
+
+// -------- 1.12 Stop loss --------------------------------------------------------------------
+slMode        = input.string("Liquidity sweep invalidation", "Stop loss model", options = ["Liquidity sweep invalidation", "FVG invalidation", "ATR"], group = G_SL)
+slBufferATR   = input.float(0.10, "Stop buffer (× ATR)", minval = 0.0, step = 0.05, group = G_SL)
+slATRMult     = input.float(1.50, "ATR stop multiplier", minval = 0.1, step = 0.1, group = G_SL)
+useBE         = input.bool(false, "Move stop to break-even", group = G_SL)
+beTriggerR    = input.float(1.0, "Break-even trigger (R)", minval = 0.1, step = 0.1, group = G_SL)
+beOffsetATR   = input.float(0.02, "Break-even offset (× ATR)", minval = 0.0, step = 0.01, group = G_SL)
+
+// -------- 1.13 Take profit ------------------------------------------------------------------
+tpMode        = input.string("Opposing liquidity", "Take profit model", options = ["Opposing liquidity", "Fixed RR", "Previous day level", "Previous week level", "Hybrid (partial + liquidity)"], group = G_TP)
+targetPolicy  = input.string("ICT hierarchy (EQ/Swing → PD → PW)", "Target selection policy", options = ["ICT hierarchy (EQ/Swing → PD → PW)", "Nearest qualifying (any tier)"], group = G_TP)
+minRR         = input.float(1.5, "Minimum reward : risk", minval = 0.1, step = 0.1, group = G_TP)
+noTargetAct   = input.string("Skip trade", "If no target meets min RR", options = ["Skip trade", "Use fixed RR"], group = G_TP)
+fixedRR       = input.float(2.0, "Fixed RR", minval = 0.1, step = 0.1, group = G_TP)
+useNetRR      = input.bool(false, "Apply cost-adjusted (net) RR filter", group = G_TP, tooltip = "Uses the commission and slippage mirror inputs from group 1 to test RR net of round-trip costs instead of gross. Strictly more conservative.")
+partialPct    = input.float(50, "Hybrid: % closed at fixed RR", minval = 1, maxval = 99, step = 5, group = G_TP)
+
+// -------- 1.14 Risk management --------------------------------------------------------------
+sizeMode      = input.string("Risk % of equity", "Position sizing", options = ["Risk % of equity", "Fixed quantity"], group = G_RSK)
+riskPct       = input.float(1.0, "Risk % per trade", minval = 0.01, maxval = 100, step = 0.1, group = G_RSK)
+fixedQty      = input.float(0.10, "Fixed quantity (base units)", minval = 0.0, step = 0.01, group = G_RSK)
+maxNotionalPct= input.float(300, "Max notional % of equity (leverage cap)", minval = 1, group = G_RSK)
+qtyDecimals   = input.int(4, "Quantity decimals", minval = 0, maxval = 8, group = G_RSK)
+maxTradesDay  = input.int(3, "Max trades per day", minval = 1, group = G_RSK)
+maxConsecLoss = input.int(3, "Max consecutive losses", minval = 1, group = G_RSK)
+dailyLossPct  = input.float(3.0, "Daily loss limit %", minval = 0.1, step = 0.5, group = G_RSK)
+cooldownBars  = input.int(5, "Cooldown after a closed trade (bars)", minval = 0, group = G_RSK)
+riskTz        = input.string("UTC", "Risk / day-boundary timezone", group = G_RSK, tooltip = "Also defines the PDH/PDL and PWH/PWL boundaries so the risk day and the liquidity day agree.")
+
+// -------- 1.15 Visualisation ----------------------------------------------------------------
+visSwings     = input.bool(true,  "Swing highs / lows", group = G_VIS)
+visStructure  = input.bool(true,  "BOS / CHoCH labels", group = G_VIS)
+visLiquidity  = input.bool(true,  "Liquidity lines (BSL / SSL)", group = G_VIS)
+visEq         = input.bool(true,  "EQH / EQL labels", group = G_VIS)
+visPdPw       = input.bool(true,  "PDH / PDL / PWH / PWL", group = G_VIS)
+visSweeps     = input.bool(true,  "Sweep markers", group = G_VIS)
+visMss        = input.bool(true,  "Setup MSS markers", group = G_VIS)
+visFvg        = input.bool(true,  "FVG boxes", group = G_VIS)
+visTrade      = input.bool(true,  "Entry / SL / TP lines", group = G_VIS)
+visPD         = input.bool(false, "Premium / discount equilibrium", group = G_VIS)
+visSessions   = input.bool(false, "Session background", group = G_VIS)
+visBiasPlot   = input.bool(true,  "HTF bias ribbon", group = G_VIS)
+colBull       = input.color(color.new(#26a69a, 0),  "Bullish", inline = "c1", group = G_VIS)
+colBear       = input.color(color.new(#ef5350, 0),  "Bearish", inline = "c1", group = G_VIS)
+colLiq        = input.color(color.new(#787b86, 20), "Liquidity", inline = "c2", group = G_VIS)
+colEq         = input.color(color.new(#ff9800, 0),  "Equal levels", inline = "c2", group = G_VIS)
+
+// -------- 1.16 Dashboard --------------------------------------------------------------------
+showDash      = input.bool(true, "Show dashboard", group = G_DSH)
+dashPos       = input.string("Top right", "Position", options = ["Top right", "Middle right", "Bottom right", "Top left", "Bottom left"], group = G_DSH)
+dashSize      = input.string("Small", "Text size", options = ["Tiny", "Small", "Normal"], group = G_DSH)
+showStats     = input.bool(true, "Show performance block", group = G_DSH)
+
+// -------- 1.17 Debug ------------------------------------------------------------------------
+debugMode     = input.bool(false, "Debug mode", group = G_DBG)
+debugLabels   = input.bool(true, "Show rejection / invalidation labels", group = G_DBG)
+debugMaxLbl   = input.int(50, "Max debug labels", minval = 5, maxval = 400, group = G_DBG)
+
+// ============================================================================================
+//  SECTION 2 - TYPES, BASE SERIES AND GENERIC HELPERS
+// ============================================================================================
+
+// -------- 2.1 User defined types ------------------------------------------------------------
+// A liquidity level. `side` = +1 buy-side (above price), -1 sell-side (below price).
+// `grp` classifies the origin and drives the take-profit hierarchy: EQ > SWING > PD > PW.
+type LiqLevel
+    float price    = na
+    int   side     = 0
+    string grp     = "SWING"
+    int   bar      = 0
+    bool  active   = true
+    bool  swept    = false
+    int   sweptBar = na
+    line  ln       = na
+    label lb       = na
+
+// A three-candle fair value gap. `bar` is the CONFIRMATION bar (the third candle);
+// `midBar` = bar - 1 is the candle that produced the imbalance (usually the displacement bar).
+type Fvg
+    float top    = na
+    float bot    = na
+    bool  bull   = true
+    int   bar    = 0
+    int   midBar = 0
+    bool  active = true
+    bool  filled = false
+    box   bx     = na
+
+// The single live setup. Exactly one instance exists for the whole life of the script.
+type Setup
+    int    state       = 0
+    int    dir         = 0
+    int    sweepBar    = na
+    float  sweepLevel  = na
+    float  sweepExtr   = na
+    string sweepGrp    = ""
+    bool   displaced   = false
+    int    dispBar     = na
+    bool   mssDone     = false
+    int    mssBar      = na
+    float  mssLevel    = na
+    bool   hasFvg      = false
+    float  fvgTop      = na
+    float  fvgBot      = na
+    int    fvgBar      = na
+    float  entryPx     = na
+    float  slPx        = na
+    float  tpPx        = na
+    float  tp1Px       = na
+    float  riskPx      = na
+    float  qty         = na
+    bool   ordered     = false
+    int    orderBar    = na
+
+// Mutable diagnostic context. Pine forbids assigning to global scalars from inside a function,
+// but object FIELDS of an object passed as an argument may be mutated - so all cross-function
+// mutable diagnostics live here.
+type Ctx
+    string reject     = ""
+    int    rejectBar  = na
+    string invalid    = ""
+    int    invalidBar = na
+
+// -------- 2.2 State machine constants --------------------------------------------------------
+ST_IDLE      = 0        // no setup
+ST_WAIT_SWP  = 1        // armed, scanning liquidity for a sweep
+ST_SWEEP     = 2        // sweep confirmed on a closed bar
+ST_WAIT_DISP = 3        // sweep held, waiting for displacement
+ST_DISP      = 4        // displacement confirmed
+ST_MSS       = 5        // MSS / CHoCH confirmed
+ST_FVG       = 6        // qualifying FVG located
+ST_WAIT_RETR = 7        // order working / waiting for retracement
+ST_ENTRY     = 8        // entry triggered, fill pending
+ST_IN_POS    = 9        // position open
+ST_INVALID   = 10       // transient - reset to IDLE in the same bar
+
+f_stateName(int s) =>
+    string r = "IDLE"
+    if s == ST_WAIT_SWP
+        r := "WAITING_FOR_SWEEP"
+    else if s == ST_SWEEP
+        r := "SWEEP_DETECTED"
+    else if s == ST_WAIT_DISP
+        r := "WAITING_FOR_DISPLACEMENT"
+    else if s == ST_DISP
+        r := "DISPLACEMENT"
+    else if s == ST_MSS
+        r := "MSS_CONFIRMED"
+    else if s == ST_FVG
+        r := "FVG_CREATED"
+    else if s == ST_WAIT_RETR
+        r := "WAITING_FOR_RETRACEMENT"
+    else if s == ST_ENTRY
+        r := "ENTRY_TRIGGERED"
+    else if s == ST_IN_POS
+        r := "IN_POSITION"
+    else if s == ST_INVALID
+        r := "SETUP_INVALIDATED"
+    r
+
+// -------- 2.3 Base series --------------------------------------------------------------------
+// ta.* functions are evaluated unconditionally on every bar, at global scope, so their internal
+// state can never be corrupted by conditional execution.
+atr         = ta.atr(atrLen)
+barRange    = high - low
+barBody     = math.abs(close - open)
+bodyRatio   = barRange > 0 ? barBody / barRange : 0.0
+upWickRatio = barRange > 0 ? (high - math.max(open, close)) / barRange : 0.0
+dnWickRatio = barRange > 0 ? (math.min(open, close) - low) / barRange : 0.0
+
+// -------- 2.4 Generic helpers ----------------------------------------------------------------
+f_px(float v) =>
+    na(v) ? "n/a" : str.tostring(math.round_to_mintick(v))
+
+f_pct(float v) =>
+    na(v) ? "n/a" : str.tostring(v, "#.##") + " %"
+
+f_pushCapF(array<float> a, float v, int cap) =>
+    array.push(a, v)
+    while array.size(a) > cap
+        array.shift(a)
+    array.size(a)
+
+f_pushCapI(array<int> a, int v, int cap) =>
+    array.push(a, v)
+    while array.size(a) > cap
+        array.shift(a)
+    array.size(a)
+
+// Rounds a quantity DOWN to the exchange step so the engine never sizes above the risk budget.
+f_floorQty(float q, int dec) =>
+    float m = math.pow(10, dec)
+    math.floor(q * m) / m
+
+// ============================================================================================
+//  SECTION 3 - TIME, SESSION AND DAY/WEEK CONFIGURATION
+// ============================================================================================
+// Every session test is timezone-explicit. The chart timezone is never consulted, so the same
+// settings behave identically for every user regardless of their TradingView locale.
+
+f_inSess(simple string sess) =>
+    not na(time(timeframe.period, sess + ":" + sessDays, sessTz))
+
+inLondon   = f_inSess(londonSess)
+inNY       = f_inSess(nySess)
+inLondonKz = f_inSess(londonKz)
+inNyKz     = f_inSess(nyKz)
+
+sessionAllowed = not useSessFilter ? true : sessMode == "All sessions" ? true : sessMode == "London" ? inLondon : sessMode == "New York" ? inNY : (inLondon or inNY)
+
+kzAllowed = not useKillzone ? true : sessMode == "London" ? inLondonKz : sessMode == "New York" ? inNyKz : (inLondonKz or inNyKz)
+
+// Human readable session tag for the dashboard / alerts.
+sessTag = inLondon and inNY ? "LDN+NY" : inLondon ? "LONDON" : inNY ? "NY" : "OFF"
+
+inDateWindow = not useDateFilter or (time >= startDate and time <= endDate)
+
+// -------- 3.1 Day / week boundaries (configurable timezone) ---------------------------------
+dNum = year(time, riskTz) * 10000 + month(time, riskTz) * 100 + dayofmonth(time, riskTz)
+wNum = year(time, riskTz) * 100 + weekofyear(time, riskTz)
+isNewDay  = na(dNum[1]) ? false : dNum != dNum[1]
+isNewWeek = na(wNum[1]) ? false : wNum != wNum[1]
+
+// -------- 3.2 Previous day / previous week levels --------------------------------------------
+// Accumulated from CLOSED chart bars only. The published value changes exactly once per period
+// boundary and is therefore immutable for the whole period. [DELAY] PDH/PDL for day D are first
+// available on the first bar of day D+1 - which is precisely when they become tradable liquidity.
+var float runDayH = na
+var float runDayL = na
+var float runWkH  = na
+var float runWkL  = na
+var float pdh     = na
+var float pdl     = na
+var float pwh     = na
+var float pwl     = na
+
+if isNewDay
+    pdh := runDayH
+    pdl := runDayL
+    runDayH := high
+    runDayL := low
+else
+    runDayH := na(runDayH) ? high : math.max(runDayH, high)
+    runDayL := na(runDayL) ? low  : math.min(runDayL, low)
+
+if isNewWeek
+    pwh := runWkH
+    pwl := runWkL
+    runWkH := high
+    runWkL := low
+else
+    runWkH := na(runWkH) ? high : math.max(runWkH, high)
+    runWkL := na(runWkL) ? low  : math.min(runWkL, low)
+
+// ============================================================================================
+//  SECTION 4 - HTF BIAS (confirmed higher timeframe market structure)
+// ============================================================================================
+// The bias is NOT a moving average. It is pure swing structure on the HTF:
+//    bullish  <=>  last confirmed HTF swing high > previous  AND  last swing low > previous
+//    bearish  <=>  last confirmed HTF swing high < previous  AND  last swing low < previous
+//    neutral  <=>  anything else (e.g. HH + LL = expanding range, no directional read)
+//
+// NON-REPAINTING MECHANISM
+//   * lookahead is barmerge.lookahead_off - lookahead_on appears nowhere in this file.
+//   * The HTF bar's own close time is requested alongside the bias value. The chart adopts a new
+//     bias only when that HTF bar has provably finished (htfClose <= chart bar close time).
+//     This makes history and realtime byte-identical and removes all HTF-merge ambiguity.
+//   [DELAY] the bias can therefore change at most once per HTF bar, on the first chart bar at or
+//   after the HTF close, plus htfSwingLen HTF bars for the pivot itself.
+
+f_htfStructBias(int len) =>
+    var float lph = na
+    var float pph = na
+    var float lpl = na
+    var float ppl = na
+    float ph = ta.pivothigh(high, len, len)
+    float pl = ta.pivotlow(low, len, len)
+    if not na(ph)
+        pph := lph
+        lph := ph
+    if not na(pl)
+        ppl := lpl
+        lpl := pl
+    bool hh = not na(lph) and not na(pph) and lph > pph
+    bool hl = not na(lpl) and not na(ppl) and lpl > ppl
+    bool lh = not na(lph) and not na(pph) and lph < pph
+    bool ll = not na(lpl) and not na(ppl) and lpl < ppl
+    int b = hh and hl ? 1 : lh and ll ? -1 : 0
+    b
+
+[htf1Raw, htf1Close] = request.security(syminfo.tickerid, htfTf, [f_htfStructBias(htfSwingLen), time_close], lookahead = barmerge.lookahead_off)
+[htf2Raw, htf2Close] = request.security(syminfo.tickerid, htf2Tf, [f_htfStructBias(htfSwingLen), time_close], lookahead = barmerge.lookahead_off)
+
+var int htfBias  = 0
+var int htf2Bias = 0
+if not na(htf1Raw) and not na(htf1Close) and htf1Close <= time_close
+    htfBias := int(htf1Raw)
+if not na(htf2Raw) and not na(htf2Close) and htf2Close <= time_close
+    htf2Bias := int(htf2Raw)
+
+biasFlipped = htfBias != htfBias[1]
+
+// Direction test used by the entry gate. dir = +1 long, -1 short.
+f_biasOk(int dir) =>
+    bool ok = true
+    if requireHtfBias
+        ok := htfBias == dir or (htfBias == 0 and allowNeutral)
+    if ok and useHtf2
+        ok := htf2Bias == dir or (htf2Bias == 0 and allowNeutral)
+    ok
+
+// Guard: an HTF lower than the chart timeframe is a configuration error, not a signal.
+htfMisconfig = timeframe.in_seconds(htfTf) < timeframe.in_seconds(timeframe.period)
+
+// ============================================================================================
+//  SECTION 5 - SWING STRUCTURE ENGINE (chart timeframe)
+// ============================================================================================
+// ta.pivothigh(high, n, n) returns a value on bar i referring to the pivot at bar i - n.
+// The pivot is therefore CONSUMED ONLY ON ITS CONFIRMATION BAR. [DELAY] = swingLen bars.
+//
+// Causality note: by the pivot definition no bar in (p, p+n] has a high above H(p), so a swing
+// high can never have been swept during its own confirmation window. Registering it as fresh
+// liquidity at bar p+n is causally sound and introduces no hindsight.
+
+phRaw = ta.pivothigh(high, swingLen, swingLen)
+plRaw = ta.pivotlow(low, swingLen, swingLen)
+newPH = not na(phRaw)
+newPL = not na(plRaw)
+pivBar = bar_index - swingLen
+
+var float lastSwH    = na
+var int   lastSwHBar = na
+var float prevSwH    = na
+var float lastSwL    = na
+var int   lastSwLBar = na
+var float prevSwL    = na
+var bool  swHBroken  = true
+var bool  swLBroken  = true
+var int   ltfTrend   = 0
+
+// Recent confirmed pivots, used for equal-high / equal-low detection.
+var array<float> swHPx  = array.new_float()
+var array<int>   swHBr  = array.new_int()
+var array<float> swLPx  = array.new_float()
+var array<int>   swLBr  = array.new_int()
+
+// Equal level detection is evaluated BEFORE the new pivot is pushed, against the previous
+// eqLookbackSw confirmed pivots, and is volatility scaled - never a hard coded tick tolerance.
+eqhHit = false
+eqlHit = false
+float eqhPx = na
+float eqlPx = na
+
+if newPH and useEqLiq and array.size(swHPx) > 0
+    int n = array.size(swHPx)
+    int startIdx = math.max(0, n - eqLookbackSw)
+    for k = n - 1 to startIdx
+        float refPx = array.get(swHPx, k)
+        int   refBr = array.get(swHBr, k)
+        if not eqhHit and math.abs(refPx - phRaw) <= atr * eqTolATR and (pivBar - refBr) <= eqMaxBarsApart
+            eqhHit := true
+            eqhPx  := math.max(refPx, phRaw)
+
+if newPL and useEqLiq and array.size(swLPx) > 0
+    int n2 = array.size(swLPx)
+    int startIdx2 = math.max(0, n2 - eqLookbackSw)
+    for k2 = n2 - 1 to startIdx2
+        float refPx2 = array.get(swLPx, k2)
+        int   refBr2 = array.get(swLBr, k2)
+        if not eqlHit and math.abs(refPx2 - plRaw) <= atr * eqTolATR and (pivBar - refBr2) <= eqMaxBarsApart
+            eqlHit := true
+            eqlPx  := math.min(refPx2, plRaw)
+
+if newPH
+    prevSwH    := lastSwH
+    lastSwH    := phRaw
+    lastSwHBar := pivBar
+    swHBroken  := false
+    f_pushCapF(swHPx, phRaw, 10)
+    f_pushCapI(swHBr, pivBar, 10)
+
+if newPL
+    prevSwL    := lastSwL
+    lastSwL    := plRaw
+    lastSwLBar := pivBar
+    swLBroken  := false
+    f_pushCapF(swLPx, plRaw, 10)
+    f_pushCapI(swLBr, pivBar, 10)
+
+// -------- 5.1 BOS / CHoCH on the chart timeframe ---------------------------------------------
+// A break requires a CLOSE beyond the confirmed level. A wick through the level is, by
+// construction, a sweep candidate instead - that distinction is the heart of this strategy.
+bosUp   = false
+bosDn   = false
+chochUp = false
+chochDn = false
+
+if not na(lastSwH) and not swHBroken and close > lastSwH
+    swHBroken := true
+    if ltfTrend == 1
+        bosUp := true
+    else
+        chochUp := true
+    ltfTrend := 1
+
+if not na(lastSwL) and not swLBroken and close < lastSwL
+    swLBroken := true
+    if ltfTrend == -1
+        bosDn := true
+    else
+        chochDn := true
+    ltfTrend := -1
+
+// -------- 5.2 Dealing range / premium - discount ---------------------------------------------
+// Chart-timeframe structural read, same definition as the HTF bias but on the execution TF.
+ltfHH = not na(lastSwH) and not na(prevSwH) and lastSwH > prevSwH
+ltfHL = not na(lastSwL) and not na(prevSwL) and lastSwL > prevSwL
+ltfLH = not na(lastSwH) and not na(prevSwH) and lastSwH < prevSwH
+ltfLL = not na(lastSwL) and not na(prevSwL) and lastSwL < prevSwL
+ltfStructTxt = ltfHH and ltfHL ? "HH + HL" : ltfLH and ltfLL ? "LH + LL" : ltfHH and ltfLL ? "EXPANDING" : ltfLH and ltfHL ? "CONTRACTING" : "UNCLEAR"
+
+rangeValid = not na(lastSwH) and not na(lastSwL) and lastSwH > lastSwL
+equilibrium = rangeValid ? (lastSwH + lastSwL) / 2.0 : na
+
+f_rangePos(float px) =>
+    rangeValid and not na(px) ? (px - lastSwL) / (lastSwH - lastSwL) : na
+
+// ============================================================================================
+//  SECTION 6 - LIQUIDITY REGISTRY
+// ============================================================================================
+// Two pools: buy-side (resting stops above price) and sell-side (resting stops below price).
+// Every level carries its origin group, which drives the take-profit hierarchy.
+
+var array<LiqLevel> bslPool = array.new<LiqLevel>()
+var array<LiqLevel> sslPool = array.new<LiqLevel>()
+
+f_addLiq(array<LiqLevel> pool, float px, int side, string grp, int br, int maxN) =>
+    if not na(px)
+        array.push(pool, LiqLevel.new(price = px, side = side, grp = grp, bar = br))
+        // FIFO prune so Pine's 500-object ceilings are never approached.
+        while array.size(pool) > maxN
+            LiqLevel old = array.shift(pool)
+            if not na(old.ln)
+                line.delete(old.ln)
+            if not na(old.lb)
+                label.delete(old.lb)
+    array.size(pool)
+
+// -------- 6.1 Registration (all sources are confirmed-only) ----------------------------------
+if newPH and useSwingLiq
+    f_addLiq(bslPool, phRaw, 1, "SWING", pivBar, maxLevelsSide)
+if newPL and useSwingLiq
+    f_addLiq(sslPool, plRaw, -1, "SWING", pivBar, maxLevelsSide)
+if eqhHit
+    f_addLiq(bslPool, eqhPx, 1, "EQ", pivBar, maxLevelsSide)
+if eqlHit
+    f_addLiq(sslPool, eqlPx, -1, "EQ", pivBar, maxLevelsSide)
+if isNewDay and usePdLiq
+    f_addLiq(bslPool, pdh, 1, "PD", bar_index, maxLevelsSide)
+    f_addLiq(sslPool, pdl, -1, "PD", bar_index, maxLevelsSide)
+if isNewWeek and usePwLiq
+    f_addLiq(bslPool, pwh, 1, "PW", bar_index, maxLevelsSide)
+    f_addLiq(sslPool, pwl, -1, "PW", bar_index, maxLevelsSide)
+
+// ============================================================================================
+//  SECTION 7 - LIQUIDITY SWEEP DETECTION
+// ============================================================================================
+// A SWEEP is not a touch and not a break:
+//     touch  : price reaches the level                        -> nothing happens
+//     break  : price CLOSES beyond the level                  -> level is consumed, no setup
+//     sweep  : price trades THROUGH the level and CLOSES BACK -> setup armed
+// The close-back-through requirement is mandatory and is what makes the trigger deterministic.
+//
+// Sweep detection runs BEFORE the break/lifecycle pass. The two are mutually exclusive by
+// construction (close < level vs close > level), so the ordering is safe either way, but running
+// sweeps first guarantees a swept level is never also flagged "broken".
+
+float sweptPxBSL  = na
+string sweptGrpBSL = ""
+float sweptPxSSL  = na
+string sweptGrpSSL = ""
+
+// Pick the deepest liquidity taken: the HIGHEST BSL / LOWEST SSL run by this candle.
+// Ties are resolved in favour of the EQ group (equal highs/lows are the stronger magnet).
+if array.size(bslPool) > 0
+    for l in bslPool
+        if l.active and not l.swept and not na(l.price) and high > l.price and close < l.price
+            if na(sweptPxBSL) or l.price > sweptPxBSL
+                sweptPxBSL  := l.price
+                sweptGrpBSL := l.grp
+            else if l.price == sweptPxBSL and l.grp == "EQ"
+                sweptGrpBSL := "EQ"
+
+if array.size(sslPool) > 0
+    for l in sslPool
+        if l.active and not l.swept and not na(l.price) and low < l.price and close > l.price
+            if na(sweptPxSSL) or l.price < sweptPxSSL
+                sweptPxSSL  := l.price
+                sweptGrpSSL := l.grp
+            else if l.price == sweptPxSSL and l.grp == "EQ"
+                sweptGrpSSL := "EQ"
+
+// Every level actually run by this candle is consumed, whether or not the sweep passes the
+// quality filters. Liquidity that has been taken is gone; it must not re-arm the same setup.
+if not na(sweptPxBSL)
+    for l in bslPool
+        if l.active and not l.swept and not na(l.price) and high > l.price and close < l.price
+            l.swept    := true
+            l.sweptBar := bar_index
+            l.active   := false
+
+if not na(sweptPxSSL)
+    for l in sslPool
+        if l.active and not l.swept and not na(l.price) and low < l.price and close > l.price
+            l.swept    := true
+            l.sweptBar := bar_index
+            l.active   := false
+
+// -------- 7.1 Sweep quality filters ----------------------------------------------------------
+// maxSweepDist  : how far beyond the level price may travel and still be a stop-run rather than
+//                 a genuine expansion leg.
+// minWickRatio  : the candle must show rejection, not merely close on the right side.
+sweepRuleOk   = sweepConfirm == "Close back through level"
+sweepBSLValid = sweepRuleOk and not na(sweptPxBSL) and barRange > 0 and (high - sweptPxBSL) <= atr * maxSweepDist and upWickRatio >= minWickRatio
+sweepSSLValid = sweepRuleOk and not na(sweptPxSSL) and barRange > 0 and (sweptPxSSL - low) <= atr * maxSweepDist and dnWickRatio >= minWickRatio
+
+// If both sides are swept by the same candle (an outside bar), the one with the deeper
+// penetration relative to ATR wins; ties fall to no-setup rather than an arbitrary pick.
+bothSwept = sweepBSLValid and sweepSSLValid
+penBSL = bothSwept ? (high - sweptPxBSL) : 0.0
+penSSL = bothSwept ? (sweptPxSSL - low) : 0.0
+takeBSL = sweepBSLValid and (not bothSwept or penBSL > penSSL)
+takeSSL = sweepSSLValid and (not bothSwept or penSSL > penBSL)
+
+// Public sweep state: NO_SWEEP / BSL_SWEPT / SSL_SWEPT
+var string sweepState = "NO_SWEEP"
+if takeBSL
+    sweepState := "BSL_SWEPT"
+else if takeSSL
+    sweepState := "SSL_SWEPT"
+
+// -------- 7.2 Level lifecycle (break / expiry) -----------------------------------------------
+f_liqLifecycle(array<LiqLevel> pool, int maxAge) =>
+    if array.size(pool) > 0
+        for l in pool
+            if l.active and not na(l.price)
+                if maxAge > 0 and (bar_index - l.bar) > maxAge
+                    l.active := false
+                else if l.side == 1 and close > l.price
+                    l.active := false
+                else if l.side == -1 and close < l.price
+                    l.active := false
+    array.size(pool)
+
+f_liqLifecycle(bslPool, liqMaxAgeBars)
+f_liqLifecycle(sslPool, liqMaxAgeBars)
+
+// ============================================================================================
+//  SECTION 8 - DISPLACEMENT
+// ============================================================================================
+// Displacement is NOT "a big candle". It is an energetic, directional, body-dominated expansion:
+//     range  > ATR * dispATRMult      (expansion relative to current volatility)
+//     body   / range >= minBodyRatio  (conviction, not a wick-heavy indecision bar)
+//     close  on the correct side of the open (direction)
+// ATR includes the current bar, which makes the test strictly harder to pass than using ATR[1] -
+// the conservative choice.
+dispBull = barRange > atr * dispATRMult and bodyRatio >= minBodyRatio and close > open
+dispBear = barRange > atr * dispATRMult and bodyRatio >= minBodyRatio and close < open
+
+// ============================================================================================
+//  SECTION 9 - FAIR VALUE GAP REGISTRY
+// ============================================================================================
+// Three-candle imbalance, confirmed on the third candle:
+//     bullish : low(i)  > high(i-2)      gap = [high(i-2) , low(i)]
+//     bearish : high(i) < low(i-2)       gap = [high(i)   , low(i-2)]
+// [DELAY] an FVG is knowable one bar after the displacement candle that created it.
+
+var array<Fvg> fvgPool = array.new<Fvg>()
+
+newFvgBull = false
+newFvgBear = false
+float newFvgTop = na
+float newFvgBot = na
+
+if bar_index >= 2 and not na(atr)
+    if low > high[2]
+        float t = low
+        float b = high[2]
+        if (t - b) >= atr * minFvgATR
+            newFvgBull := true
+            newFvgTop  := t
+            newFvgBot  := b
+            array.push(fvgPool, Fvg.new(top = t, bot = b, bull = true, bar = bar_index, midBar = bar_index - 1))
+    if high < low[2]
+        float t2 = low[2]
+        float b2 = high
+        if (t2 - b2) >= atr * minFvgATR
+            newFvgBear := true
+            newFvgTop  := t2
+            newFvgBot  := b2
+            array.push(fvgPool, Fvg.new(top = t2, bot = b2, bull = false, bar = bar_index, midBar = bar_index - 1))
+
+// -------- 9.1 Mitigation --------------------------------------------------------------------
+// A gap is dead once price has traded fully through it. Partial fills leave it active, which is
+// exactly what the retracement entry needs.
+if array.size(fvgPool) > 0
+    for f in fvgPool
+        if f.active and f.bar < bar_index
+            if f.bull and low <= f.bot
+                f.active := false
+                f.filled := true
+            else if not f.bull and high >= f.top
+                f.active := false
+                f.filled := true
+
+// -------- 9.2 Prune ---------------------------------------------------------------------------
+while array.size(fvgPool) > maxFvgStored
+    Fvg oldF = array.shift(fvgPool)
+    if not na(oldF.bx)
+        box.delete(oldF.bx)
+
+// ============================================================================================
+//  SECTION 10 - RISK ACCOUNTING AND TRADE BOOK-KEEPING
+// ============================================================================================
+// equityBase uses CLOSED-trade equity only. There is never an open position at the moment an
+// entry is sized (one-position-at-a-time is enforced), so this is exact and immune to
+// mark-to-market noise.
+equityBase = strategy.initial_capital + strategy.netprofit
+
+var float dayStartEq  = na
+var int   tradesToday = 0
+var int   dayWins     = 0
+var int   dayLosses   = 0
+var int   consecLoss  = 0
+var int   lastExitBar = na
+var int   closedSeen  = 0
+var float largestWin  = 0.0
+var float largestLoss = 0.0
+var int   longTrades  = 0
+var int   shortTrades = 0
+var float eqPeak      = na
+var float maxDDPct    = 0.0
+var string lastSignal = "NONE"
+var bool  beMoved     = false
+var int   entriesSeen = 0
+
+if isNewDay or na(dayStartEq)
+    dayStartEq  := equityBase
+    tradesToday := 0
+    dayWins     := 0
+    dayLosses   := 0
+
+// Incremental scan of newly closed trades. Runs at most once per closed trade.
+if strategy.closedtrades > closedSeen
+    for ti = closedSeen to strategy.closedtrades - 1
+        float p = strategy.closedtrades.profit(ti)
+        if p > 0
+            dayWins    += 1
+            consecLoss := 0
+            largestWin := math.max(largestWin, p)
+        else if p < 0
+            dayLosses  += 1
+            consecLoss += 1
+            largestLoss := math.min(largestLoss, p)
+        string eid = strategy.closedtrades.entry_id(ti)
+        if str.contains(eid, "LONG")
+            longTrades += 1
+        else
+            shortTrades += 1
+    closedSeen  := strategy.closedtrades
+    lastExitBar := bar_index
+
+// Entry counter: opentrades + closedtrades is monotonic in the number of FILLED entries, so a
+// trade that opens and closes inside a single bar is still counted against the daily limit.
+totalEntries = strategy.closedtrades + strategy.opentrades
+if totalEntries > entriesSeen
+    tradesToday += totalEntries - entriesSeen
+    entriesSeen := totalEntries
+
+// Round-trip cost estimate expressed in PRICE units: commission on both sides plus slippage on
+// both sides. Mirrors the Properties tab; used by the optional net-RR filter and the dashboard.
+costPx = close * (commPctMirror / 100.0) * 2.0 + slipTickMirror * syminfo.mintick * 2.0
+
+eqPeak := na(eqPeak) ? equityBase : math.max(eqPeak, equityBase)
+ddPctNow = eqPeak > 0 ? 100.0 * (eqPeak - equityBase) / eqPeak : 0.0
+maxDDPct := math.max(maxDDPct, ddPctNow)
+dayPnLPct = not na(dayStartEq) and dayStartEq > 0 ? 100.0 * (equityBase - dayStartEq) / dayStartEq : 0.0
+
+// ============================================================================================
+//  SECTION 11 - PURE DECISION FUNCTIONS (entry level, stop, target, size, gates)
+// ============================================================================================
+f_entryLevel(float top, float bot, bool isLong) =>
+    float lvl = (top + bot) / 2.0
+    if entryModel == "Proximal edge (first touch)" or entryModel == "Any touch"
+        lvl := isLong ? top : bot
+    else if entryModel == "Distal edge (full fill)"
+        lvl := isLong ? bot : top
+    lvl
+
+f_stopLevel(bool isLong, float ePx, float sweepExtr, float fTop, float fBot) =>
+    float sl = na
+    if slMode == "Liquidity sweep invalidation"
+        sl := isLong ? sweepExtr - atr * slBufferATR : sweepExtr + atr * slBufferATR
+    else if slMode == "FVG invalidation"
+        sl := isLong ? fBot - atr * slBufferATR : fTop + atr * slBufferATR
+    else
+        sl := isLong ? ePx - atr * slATRMult : ePx + atr * slATRMult
+    sl
+
+// Scans one priority tier and returns the NEAREST level that is beyond the entry and satisfies
+// the minimum RR. "Nearest" maximises the probability the target is actually reached.
+f_scanTier(array<LiqLevel> pool, bool isLong, float ePx, float risk, string gA, string gB) =>
+    float best = na
+    if array.size(pool) > 0 and risk > 0
+        for l in pool
+            if l.active and not l.swept and not na(l.price) and (l.grp == gA or l.grp == gB)
+                bool beyond = isLong ? l.price > ePx : l.price < ePx
+                float rrl = beyond ? (useNetRR ? (math.abs(l.price - ePx) - costPx) / (risk + costPx) : math.abs(l.price - ePx) / risk) : 0.0
+                if beyond and rrl >= minRR
+                    if na(best) or (isLong ? l.price < best : l.price > best)
+                        best := l.price
+    best
+
+// ICT hierarchy: equal highs/lows and confirmed swings first (the true "meaningful" opposing
+// liquidity), then previous-day, then previous-week levels. The first tier that yields a
+// qualifying level wins - a farther swing is preferred over a nearer PDH, exactly as in the spec.
+f_findTarget(array<LiqLevel> pool, bool isLong, float ePx, float risk) =>
+    float t = na
+    if targetPolicy == "Nearest qualifying (any tier)"
+        t := f_scanTier(pool, isLong, ePx, risk, "EQ", "SWING")
+        float t2 = f_scanTier(pool, isLong, ePx, risk, "PD", "PW")
+        if na(t)
+            t := t2
+        else if not na(t2) and (isLong ? t2 < t : t2 > t)
+            t := t2
+    else
+        t := f_scanTier(pool, isLong, ePx, risk, "EQ", "SWING")
+        if na(t)
+            t := f_scanTier(pool, isLong, ePx, risk, "PD", "PD")
+        if na(t)
+            t := f_scanTier(pool, isLong, ePx, risk, "PW", "PW")
+    t
+
+f_qty(float ePx, float sPx) =>
+    float q = 0.0
+    if sizeMode == "Fixed quantity"
+        q := fixedQty
+    else
+        float riskAmt = equityBase * riskPct / 100.0
+        float dist = math.abs(ePx - sPx)
+        q := dist > 0 ? riskAmt / dist : 0.0
+        float maxQ = ePx > 0 ? (equityBase * maxNotionalPct / 100.0) / ePx : 0.0
+        q := math.min(q, maxQ)
+    f_floorQty(math.max(q, 0.0), qtyDecimals)
+
+// Portfolio-level blocks. Returns "" when the trade is allowed.
+f_riskBlock() =>
+    string r = ""
+    if not inDateWindow
+        r := "OUTSIDE_BACKTEST_WINDOW"
+    else if strategy.position_size != 0
+        r := "POSITION_ALREADY_OPEN"
+    else if tradesToday >= maxTradesDay
+        r := "MAX_TRADES_PER_DAY"
+    else if consecLoss >= maxConsecLoss
+        r := "MAX_CONSECUTIVE_LOSSES"
+    else if dayPnLPct <= -dailyLossPct
+        r := "DAILY_LOSS_LIMIT"
+    else if not na(lastExitBar) and (bar_index - lastExitBar) < cooldownBars
+        r := "COOLDOWN"
+    r
+
+// Setup-level blocks. Returns "" when the trade is allowed.
+f_filterBlock(int dir, float ePx) =>
+    string r = ""
+    if not sessionAllowed
+        r := "OUTSIDE_SESSION"
+    else if not kzAllowed
+        r := "OUTSIDE_KILLZONE"
+    else if not f_biasOk(dir)
+        r := "HTF_BIAS_CONFLICT"
+    else if useAtrFilter and close > 0 and (100.0 * atr / close < atrMinPct or 100.0 * atr / close > atrMaxPct)
+        r := "ATR_OUT_OF_RANGE"
+    else if useRangeFilt and barRange > maxBarRangeATR * atr
+        r := "BAR_RANGE_TOO_WIDE"
+    else if usePDFilter
+        float pos = f_rangePos(ePx)
+        if na(pos)
+            r := "NO_DEALING_RANGE"
+        else if dir == 1 and pos > discountThr
+            r := "NOT_IN_DISCOUNT"
+        else if dir == -1 and pos < premiumThr
+            r := "NOT_IN_PREMIUM"
+    r
+
+// Permanent rejections kill the setup; transient ones are retried on later bars until the
+// retracement window expires (a session can open, a cooldown can lapse - the FVG is still valid).
+f_permanentReject(string r) =>
+    r == "INVALID_SL" or r == "NO_TARGET_MIN_RR" or r == "NO_TARGET" or r == "QTY_TOO_SMALL" or r == "ENTRY_LEVEL_BREACHED"
+
+f_resetSetup(Setup s) =>
+    s.state      := ST_IDLE
+    s.dir        := 0
+    s.sweepBar   := na
+    s.sweepLevel := na
+    s.sweepExtr  := na
+    s.sweepGrp   := ""
+    s.displaced  := false
+    s.dispBar    := na
+    s.mssDone    := false
+    s.mssBar     := na
+    s.mssLevel   := na
+    s.hasFvg     := false
+    s.fvgTop     := na
+    s.fvgBot     := na
+    s.fvgBar     := na
+    s.entryPx    := na
+    s.slPx       := na
+    s.tpPx       := na
+    s.tp1Px      := na
+    s.riskPx     := na
+    s.qty        := na
+    s.ordered    := false
+    s.orderBar   := na
+    s.state
+
+// ============================================================================================
+//  SECTION 12 - DEBUG LABEL POOL
+// ============================================================================================
+var array<label> dbgPool = array.new<label>()
+
+f_dbg(string txt, color col, bool above) =>
+    if debugMode and debugLabels
+        label lb = label.new(bar_index, above ? high : low, txt, style = above ? label.style_label_down : label.style_label_up, color = color.new(col, 25), textcolor = color.white, size = size.tiny)
+        array.push(dbgPool, lb)
+        while array.size(dbgPool) > debugMaxLbl
+            label.delete(array.shift(dbgPool))
+    0
+
+// ============================================================================================
+//  SECTION 13 - ALERT MESSAGE BUILDER
+// ============================================================================================
+G_ALR = "18 · Alerts"
+alertFormat = input.string("Human readable", "Alert payload format", options = ["Human readable", "JSON (webhook)"], group = G_ALR)
+alertPrefix = input.string("", "Optional payload prefix / API key", group = G_ALR)
+
+f_msg(string event, int dir, float ePx, float sPx, float tPx, float qty) =>
+    string dirTxt  = dir == 1 ? "LONG" : dir == -1 ? "SHORT" : "NONE"
+    string liqTxt  = dir == 1 ? "SSL" : dir == -1 ? "BSL" : "NONE"
+    string strTxt  = dir == 1 ? "Bullish" : dir == -1 ? "Bearish" : "-"
+    string biasTxt = htfBias == 1 ? "BULLISH" : htfBias == -1 ? "BEARISH" : "NEUTRAL"
+    float  risk    = not na(ePx) and not na(sPx) ? math.abs(ePx - sPx) : na
+    float  rr      = not na(risk) and risk > 0 and not na(tPx) ? math.abs(tPx - ePx) / risk : na
+    string rrTxt   = na(rr) ? "0" : str.tostring(rr, "#.##")
+    string qtyTxt  = na(qty) ? "0" : str.tostring(qty)
+    string body    = ""
+    if alertFormat == "JSON (webhook)"
+        body := '{"strategy":"ICT-LSR-v1","event":"' + event + '","symbol":"' + syminfo.ticker + '","tf":"' + timeframe.period + '","direction":"' + dirTxt + '","liquidity":"' + liqTxt + '","htf_bias":"' + biasTxt + '","session":"' + sessTag + '","entry":' + f_px(ePx) + ',"sl":' + f_px(sPx) + ',"tp":' + f_px(tPx) + ',"rr":' + rrTxt + ',"qty":' + qtyTxt + ',"time":"' + str.format_time(time_close, "yyyy-MM-dd'T'HH:mm:ss'Z'", "UTC") + '"}'
+    else
+        body := syminfo.ticker + "\nStrategy: ICT Liquidity Sweep Reversal v1" + "\nTF: " + timeframe.period + "\nEvent: " + event + "\nDirection: " + dirTxt + "\nLiquidity: " + liqTxt + "\nMSS: " + strTxt + "\nFVG: " + strTxt + "\nEntry: " + f_px(ePx) + "\nSL: " + f_px(sPx) + "\nTP: " + f_px(tPx) + "\nRR: " + rrTxt + "\nQty: " + qtyTxt + "\nHTF bias: " + biasTxt + "\nSession: " + sessTag + "\nTime (UTC): " + str.format_time(time_close, "yyyy-MM-dd HH:mm", "UTC")
+    alertPrefix == "" ? body : alertPrefix + "\n" + body
+
+// ============================================================================================
+//  SECTION 14 - TRADE STATE MACHINE
+// ============================================================================================
+//  IDLE -> SWEEP_DETECTED -> WAITING_FOR_DISPLACEMENT -> DISPLACEMENT -> MSS_CONFIRMED
+//       -> FVG_CREATED -> WAITING_FOR_RETRACEMENT -> ENTRY_TRIGGERED -> IN_POSITION -> IDLE
+//  Any branch may fall to SETUP_INVALIDATED, which resets every field of the single Setup
+//  object. Because exactly one Setup exists and it is fully cleared on exit, a stale setup can
+//  never fire a trade later - that property is structural, not defensive.
+// ============================================================================================
+var Setup S   = Setup.new()
+var Ctx   CTX = Ctx.new()
+
+ID_L   = "ICT-LONG"
+ID_S   = "ICT-SHORT"
+XID_L  = "X-LONG"
+XID_S  = "X-SHORT"
+XID_L1 = "X-LONG-P1"
+XID_S1 = "X-SHORT-P1"
+
+inPos      = strategy.position_size != 0
+justOpened = inPos and not inPos[1]
+justClosed = not inPos and inPos[1]
+
+// Event flags consumed by the alert and visualisation sections.
+evSweepBSL = takeBSL
+evSweepSSL = takeSSL
+bool evMSS   = false
+bool evFVG   = false
+bool evReady = false
+bool evEntry = false
+
+// -------- 14.1 Position closed -> cooldown starts, setup cleared -----------------------------
+if justClosed
+    lastExitBar := bar_index
+    beMoved     := false
+    sweepState  := "NO_SWEEP"
+    f_resetSetup(S)
+
+// -------- 14.2 Position opened -> book-keeping ------------------------------------------------
+if justOpened
+    S.state    := ST_IN_POS
+    lastSignal := S.dir == 1 ? "LONG" : S.dir == -1 ? "SHORT" : lastSignal
+    evEntry    := true
+
+// -------- 14.3 Invalidation (evaluated before any forward transition) -------------------------
+string invalidRsn = ""
+if S.state != ST_IDLE and S.state != ST_IN_POS and not inPos
+    if not na(S.sweepBar) and not S.mssDone and (bar_index - S.sweepBar) > sweepValidity
+        invalidRsn := "SWEEP_EXPIRED_NO_MSS"
+    else if S.mssDone and not S.hasFvg and not na(S.mssBar) and (bar_index - S.mssBar) > fvgSearchBars
+        invalidRsn := "NO_VALID_FVG"
+    else if S.hasFvg and not na(S.fvgBar) and (bar_index - S.fvgBar) > fvgRetraceMax
+        invalidRsn := "RETRACE_WINDOW_EXPIRED"
+    else if S.dir == 1 and not na(S.sweepExtr) and close < S.sweepExtr
+        invalidRsn := "CLOSE_BELOW_SWEEP_LOW"
+    else if S.dir == -1 and not na(S.sweepExtr) and close > S.sweepExtr
+        invalidRsn := "CLOSE_ABOVE_SWEEP_HIGH"
+    else if invalidOnFlip and requireHtfBias and S.dir != 0 and htfBias == -S.dir
+        invalidRsn := "HTF_BIAS_FLIPPED"
+    else if cancelOnSessEnd and S.ordered and not sessionAllowed
+        invalidRsn := "SESSION_ENDED"
+
+if invalidRsn != ""
+    strategy.cancel(ID_L)
+    strategy.cancel(ID_S)
+    strategy.cancel(XID_L)
+    strategy.cancel(XID_S)
+    strategy.cancel(XID_L1)
+    strategy.cancel(XID_S1)
+    CTX.invalid    := invalidRsn
+    CTX.invalidBar := bar_index
+    f_dbg("INVALID · " + invalidRsn, color.gray, true)
+    f_resetSetup(S)
+    sweepState := "NO_SWEEP"
+
+// -------- 14.4 Running sweep extreme (strictly AFTER the structural invalidation test) --------
+// Order matters: if the extreme were extended first, "close below the sweep low" could never
+// fire, because the low of the current bar would already have been folded into the extreme.
+if S.state != ST_IDLE and S.state != ST_IN_POS and trackRunExtreme and not na(S.sweepExtr)
+    S.sweepExtr := S.dir == 1 ? math.min(S.sweepExtr, low) : math.max(S.sweepExtr, high)
+
+// -------- 14.5 New sweep -> arm a setup --------------------------------------------------------
+newDir = takeSSL ? 1 : takeBSL ? -1 : 0
+locked = inPos or S.state == ST_IN_POS or S.state == ST_ENTRY
+// A fresh sweep replaces a pre-MSS setup unconditionally, and replaces a post-MSS setup only if
+// it points the other way (the market has just told us the previous read was wrong).
+replaceOk = S.state <= ST_DISP or ((S.state == ST_MSS or S.state == ST_FVG or S.state == ST_WAIT_RETR) and newDir != S.dir)
+
+if newDir != 0 and not locked and replaceOk
+    if S.ordered
+        strategy.cancel(ID_L)
+        strategy.cancel(ID_S)
+        strategy.cancel(XID_L)
+        strategy.cancel(XID_S)
+        strategy.cancel(XID_L1)
+        strategy.cancel(XID_S1)
+    f_resetSetup(S)
+    S.state      := ST_SWEEP
+    S.dir        := newDir
+    S.sweepBar   := bar_index
+    S.sweepLevel := newDir == 1 ? sweptPxSSL : sweptPxBSL
+    S.sweepExtr  := newDir == 1 ? low : high
+    S.sweepGrp   := newDir == 1 ? sweptGrpSSL : sweptGrpBSL
+    // MSS reference = most recent CONFIRMED swing on the opposite side, known at this instant.
+    S.mssLevel   := newDir == 1 ? lastSwH : lastSwL
+    if debugMode
+        f_dbg("SWEEP " + (newDir == 1 ? "SSL " : "BSL ") + S.sweepGrp + " @" + f_px(S.sweepLevel), newDir == 1 ? colBull : colBear, newDir != 1)
+
+// -------- 14.6 Displacement --------------------------------------------------------------------
+if (S.state == ST_SWEEP or S.state == ST_WAIT_DISP) and S.dir != 0 and not na(S.sweepBar)
+    bool eligible = bar_index > S.sweepBar or (bar_index == S.sweepBar and allowSweepDisp)
+    bool dispHit  = S.dir == 1 ? dispBull : dispBear
+    if eligible and dispHit
+        S.displaced := true
+        S.dispBar   := bar_index
+        S.state     := ST_DISP
+        if debugMode
+            f_dbg("DISPLACEMENT", S.dir == 1 ? colBull : colBear, S.dir != 1)
+    else if S.state == ST_SWEEP
+        S.state := ST_WAIT_DISP
+
+// -------- 14.7 MSS reference refresh -----------------------------------------------------------
+// A pivot whose PIVOT BAR is at or before the sweep bar may only become CONFIRMED after the
+// sweep (pivots confirm swingLen bars late). Adopting it then is legal - it is confirmed
+// information about the past - and it yields the most recent pre-sweep structural high/low,
+// which is exactly the level ICT uses for the MSS.
+if S.state != ST_IDLE and S.state < ST_MSS and S.dir != 0 and not na(S.sweepBar)
+    if S.dir == 1 and newPH and pivBar <= S.sweepBar and not na(S.sweepExtr) and phRaw > S.sweepExtr
+        S.mssLevel := phRaw
+    if S.dir == -1 and newPL and pivBar <= S.sweepBar and not na(S.sweepExtr) and plRaw < S.sweepExtr
+        S.mssLevel := plRaw
+
+// -------- 14.8 MSS / CHoCH confirmation --------------------------------------------------------
+if S.state == ST_DISP and S.displaced
+    bool mssHit = false
+    if requireMSS
+        mssHit := not na(S.mssLevel) and (S.dir == 1 ? close > S.mssLevel : close < S.mssLevel)
+    else
+        mssHit := true
+    if mssHit and not na(S.dispBar) and bar_index >= S.dispBar
+        S.mssDone := true
+        S.mssBar  := bar_index
+        S.state   := ST_MSS
+        evMSS     := true
+        if debugMode
+            f_dbg("MSS @" + f_px(S.mssLevel), S.dir == 1 ? colBull : colBear, S.dir != 1)
+
+// -------- 14.9 FVG selection --------------------------------------------------------------------
+if S.state == ST_MSS and not S.hasFvg and array.size(fvgPool) > 0
+    int bestIdx = -1
+    for k = array.size(fvgPool) - 1 to 0
+        Fvg f = array.get(fvgPool, k)
+        if bestIdx == -1 and f.active and f.bull == (S.dir == 1) and not na(S.dispBar) and f.bar >= S.dispBar
+            bool contains = not fvgNeedDisp or (S.dispBar >= f.bar - 2 and S.dispBar <= f.bar)
+            if contains
+                float lvl = f_entryLevel(f.top, f.bot, S.dir == 1)
+                bool room = S.dir == 1 ? lvl < close : lvl > close
+                if room
+                    bestIdx := k
+    if bestIdx >= 0
+        Fvg fs   = array.get(fvgPool, bestIdx)
+        S.fvgTop := fs.top
+        S.fvgBot := fs.bot
+        S.fvgBar := fs.bar
+        S.hasFvg := true
+        S.state  := ST_FVG
+        evFVG    := true
+        if debugMode
+            f_dbg("FVG " + f_px(fs.bot) + " - " + f_px(fs.top), S.dir == 1 ? colBull : colBear, S.dir != 1)
+
+// -------- 14.10 Order preparation, gating and placement ------------------------------------------
+if S.state == ST_FVG and S.dir != 0
+    bool   isLong = S.dir == 1
+    float  ePx    = f_entryLevel(S.fvgTop, S.fvgBot, isLong)
+    float  sPx    = f_stopLevel(isLong, ePx, S.sweepExtr, S.fvgTop, S.fvgBot)
+    float  rsk    = math.abs(ePx - sPx)
+    string rej    = ""
+
+    // (a) structural validity of the stop
+    if na(sPx) or na(ePx) or rsk <= 0 or (isLong ? sPx >= ePx : sPx <= ePx)
+        rej := "INVALID_SL"
+
+    // (b) the entry level must still be un-traded, otherwise a "limit" would become a market fill
+    if rej == "" and (isLong ? close <= ePx : close >= ePx)
+        rej := "ENTRY_LEVEL_BREACHED"
+
+    // (c) target selection
+    float tgt  = na
+    float tp1  = na
+    if rej == ""
+        if tpMode == "Opposing liquidity" or tpMode == "Hybrid (partial + liquidity)"
+            tgt := f_findTarget(isLong ? bslPool : sslPool, isLong, ePx, rsk)
+        else if tpMode == "Fixed RR"
+            tgt := isLong ? ePx + fixedRR * rsk : ePx - fixedRR * rsk
+        else if tpMode == "Previous day level"
+            tgt := isLong ? pdh : pdl
+        else if tpMode == "Previous week level"
+            tgt := isLong ? pwh : pwl
+        // universal validation: a target behind the entry, or below the RR floor, is not a target
+        bool beyond = not na(tgt) and (isLong ? tgt > ePx : tgt < ePx)
+        float rrv = beyond and rsk > 0 ? (useNetRR ? (math.abs(tgt - ePx) - costPx) / (rsk + costPx) : math.abs(tgt - ePx) / rsk) : 0.0
+        if not beyond or rrv < minRR
+            if noTargetAct == "Use fixed RR"
+                tgt := isLong ? ePx + fixedRR * rsk : ePx - fixedRR * rsk
+            else
+                rej := "NO_TARGET_MIN_RR"
+        if rej == "" and tpMode == "Hybrid (partial + liquidity)"
+            tp1 := isLong ? ePx + fixedRR * rsk : ePx - fixedRR * rsk
+            // The partial must be the NEARER of the two targets. If the liquidity target happens
+            // to sit inside the fixed-RR distance, an unclamped tp1 would place TP1 beyond TP2.
+            tp1 := isLong ? math.min(tp1, tgt) : math.max(tp1, tgt)
+
+    // (d) portfolio and setup filters
+    if rej == ""
+        rej := f_riskBlock()
+    if rej == ""
+        rej := f_filterBlock(S.dir, ePx)
+
+    // (e) position size
+    float q = 0.0
+    if rej == ""
+        q := f_qty(ePx, sPx)
+        if q <= 0
+            rej := "QTY_TOO_SMALL"
+
+    if rej == ""
+        S.entryPx := ePx
+        S.slPx    := sPx
+        S.tpPx    := tgt
+        S.tp1Px   := tp1
+        S.riskPx  := rsk
+        S.qty     := q
+        S.state   := ST_WAIT_RETR
+        evReady   := true
+        if execModel == "Limit order at FVG level"
+            // Resting limit order. It cannot fill on the bar it is submitted (submission happens
+            // at this bar's close), so no same-bar look-ahead is possible.
+            if isLong
+                strategy.entry(ID_L, strategy.long, qty = q, limit = math.round_to_mintick(ePx), comment = "L @FVG", alert_message = f_msg("ENTRY_LONG", 1, ePx, sPx, tgt, q))
+                if tpMode == "Hybrid (partial + liquidity)"
+                    strategy.exit(XID_L1, from_entry = ID_L, qty_percent = partialPct, stop = math.round_to_mintick(sPx), limit = math.round_to_mintick(tp1), comment_profit = "TP1", comment_loss = "SL", alert_message = f_msg("EXIT_LONG_P1", 1, ePx, sPx, tp1, q))
+                strategy.exit(XID_L, from_entry = ID_L, stop = math.round_to_mintick(sPx), limit = math.round_to_mintick(tgt), comment_profit = "TP", comment_loss = "SL", alert_message = f_msg("EXIT_LONG", 1, ePx, sPx, tgt, q))
+            else
+                strategy.entry(ID_S, strategy.short, qty = q, limit = math.round_to_mintick(ePx), comment = "S @FVG", alert_message = f_msg("ENTRY_SHORT", -1, ePx, sPx, tgt, q))
+                if tpMode == "Hybrid (partial + liquidity)"
+                    strategy.exit(XID_S1, from_entry = ID_S, qty_percent = partialPct, stop = math.round_to_mintick(sPx), limit = math.round_to_mintick(tp1), comment_profit = "TP1", comment_loss = "SL", alert_message = f_msg("EXIT_SHORT_P1", -1, ePx, sPx, tp1, q))
+                strategy.exit(XID_S, from_entry = ID_S, stop = math.round_to_mintick(sPx), limit = math.round_to_mintick(tgt), comment_profit = "TP", comment_loss = "SL", alert_message = f_msg("EXIT_SHORT", -1, ePx, sPx, tgt, q))
+            S.ordered  := true
+            S.orderBar := bar_index
+        if debugMode
+            f_dbg("ARMED " + (isLong ? "LONG" : "SHORT") + " E:" + f_px(ePx) + " SL:" + f_px(sPx) + " TP:" + f_px(tgt), isLong ? colBull : colBear, not isLong)
+    else
+        CTX.reject    := rej
+        CTX.rejectBar := bar_index
+        if debugMode
+            f_dbg("REJECT · " + rej, color.orange, S.dir != 1)
+        if f_permanentReject(rej)
+            f_resetSetup(S)
+            sweepState := "NO_SWEEP"
+
+// -------- 14.11 Market-on-touch execution model --------------------------------------------------
+// The touch is detected on a CLOSED bar; the market order therefore fills at the NEXT bar's open
+// (process_orders_on_close = false). This is the pessimistic, unambiguously non-repainting path.
+if S.state == ST_WAIT_RETR and execModel == "Market on confirmed FVG touch" and not S.ordered and not inPos
+    bool isLong2 = S.dir == 1
+    bool touched = isLong2 ? low <= S.entryPx : high >= S.entryPx
+    if touched
+        string rej2 = f_riskBlock()
+        if rej2 == ""
+            rej2 := f_filterBlock(S.dir, S.entryPx)
+        float q2 = rej2 == "" ? f_qty(S.entryPx, S.slPx) : 0.0
+        if rej2 == "" and q2 > 0
+            S.qty := q2
+            if isLong2
+                strategy.entry(ID_L, strategy.long, qty = q2, comment = "L touch", alert_message = f_msg("ENTRY_LONG", 1, S.entryPx, S.slPx, S.tpPx, q2))
+                strategy.exit(XID_L, from_entry = ID_L, stop = math.round_to_mintick(S.slPx), limit = math.round_to_mintick(S.tpPx), comment_profit = "TP", comment_loss = "SL", alert_message = f_msg("EXIT_LONG", 1, S.entryPx, S.slPx, S.tpPx, q2))
+            else
+                strategy.entry(ID_S, strategy.short, qty = q2, comment = "S touch", alert_message = f_msg("ENTRY_SHORT", -1, S.entryPx, S.slPx, S.tpPx, q2))
+                strategy.exit(XID_S, from_entry = ID_S, stop = math.round_to_mintick(S.slPx), limit = math.round_to_mintick(S.tpPx), comment_profit = "TP", comment_loss = "SL", alert_message = f_msg("EXIT_SHORT", -1, S.entryPx, S.slPx, S.tpPx, q2))
+            S.ordered  := true
+            S.orderBar := bar_index
+            S.state    := ST_ENTRY
+        else
+            CTX.reject    := rej2 == "" ? "QTY_TOO_SMALL" : rej2
+            CTX.rejectBar := bar_index
+            if debugMode
+                f_dbg("REJECT@TOUCH · " + CTX.reject, color.orange, S.dir != 1)
+
+// -------- 14.12 Open position management ---------------------------------------------------------
+if inPos and S.dir != 0
+    float actEntry = strategy.opentrades > 0 ? strategy.opentrades.entry_price(strategy.opentrades - 1) : S.entryPx
+    // Optional break-even, off by default: it changes the return distribution and must be an
+    // explicit research decision rather than a hidden default.
+    if useBE and not beMoved and not na(S.riskPx) and S.riskPx > 0 and not na(actEntry)
+        bool beHit = S.dir == 1 ? high >= actEntry + beTriggerR * S.riskPx : low <= actEntry - beTriggerR * S.riskPx
+        if beHit
+            S.slPx  := S.dir == 1 ? actEntry + atr * beOffsetATR : actEntry - atr * beOffsetATR
+            beMoved := true
+            if debugMode
+                f_dbg("BREAK-EVEN", color.blue, S.dir != 1)
+    // Exit orders are (re)issued every bar with the same ids, so an updated stop replaces the
+    // previous order instead of stacking a new one.
+    if strategy.position_size > 0 and not na(S.slPx) and not na(S.tpPx)
+        if tpMode == "Hybrid (partial + liquidity)" and not na(S.tp1Px)
+            strategy.exit(XID_L1, from_entry = ID_L, qty_percent = partialPct, stop = math.round_to_mintick(S.slPx), limit = math.round_to_mintick(S.tp1Px), comment_profit = "TP1", comment_loss = "SL")
+        strategy.exit(XID_L, from_entry = ID_L, stop = math.round_to_mintick(S.slPx), limit = math.round_to_mintick(S.tpPx), comment_profit = "TP", comment_loss = "SL")
+    if strategy.position_size < 0 and not na(S.slPx) and not na(S.tpPx)
+        if tpMode == "Hybrid (partial + liquidity)" and not na(S.tp1Px)
+            strategy.exit(XID_S1, from_entry = ID_S, qty_percent = partialPct, stop = math.round_to_mintick(S.slPx), limit = math.round_to_mintick(S.tp1Px), comment_profit = "TP1", comment_loss = "SL")
+        strategy.exit(XID_S, from_entry = ID_S, stop = math.round_to_mintick(S.slPx), limit = math.round_to_mintick(S.tpPx), comment_profit = "TP", comment_loss = "SL")
+
+// ============================================================================================
+//  SECTION 15 - VISUALISATION
+// ============================================================================================
+// Every drawing is behind an enable/disable input, object pools are capped, and NOTHING drawn
+// here feeds back into a trading decision. Visuals are strictly a read-only projection of state.
+
+// -------- 15.1 HTF bias ribbon -------------------------------------------------------------
+bgcolor(visBiasPlot ? (htfBias == 1 ? color.new(colBull, 93) : htfBias == -1 ? color.new(colBear, 93) : na) : na, title = "HTF bias")
+
+// -------- 15.2 Session background ------------------------------------------------------------
+bgcolor(visSessions and inLondon ? color.new(color.blue, 95) : na, title = "London session")
+bgcolor(visSessions and inNY ? color.new(color.purple, 95) : na, title = "New York session")
+
+// -------- 15.3 Confirmed swings ---------------------------------------------------------------
+// NOTE ON `offset`: the marker is DRAWN at the pivot bar but only exists from the confirmation
+// bar onwards. It is a display convenience, not a signal - no rule reads it. This is the one
+// place in the script where a drawing appears "in the past", and it is intentional.
+plotshape(visSwings and newPH ? phRaw : na, title = "Swing high", style = shape.triangledown, location = location.absolute, color = colBear, size = size.tiny, offset = -swingLen)
+plotshape(visSwings and newPL ? plRaw : na, title = "Swing low", style = shape.triangleup, location = location.absolute, color = colBull, size = size.tiny, offset = -swingLen)
+
+// -------- 15.4 Structure labels (BOS / CHoCH) ---------------------------------------------------
+var array<label> strLbls = array.new<label>()
+
+f_strLabel(float y, string txt, color c, bool down) =>
+    label lb = label.new(bar_index, y, txt, style = down ? label.style_label_down : label.style_label_up, color = color.new(c, 20), textcolor = color.white, size = size.tiny)
+    array.push(strLbls, lb)
+    while array.size(strLbls) > 60
+        label.delete(array.shift(strLbls))
+    array.size(strLbls)
+
+if visStructure
+    if bosUp
+        f_strLabel(high, "BOS", colBull, true)
+    if chochUp
+        f_strLabel(high, "CHoCH", colBull, true)
+    if bosDn
+        f_strLabel(low, "BOS", colBear, false)
+    if chochDn
+        f_strLabel(low, "CHoCH", colBear, false)
+
+// -------- 15.5 Equal highs / lows ----------------------------------------------------------------
+plotshape(visEq and eqhHit ? eqhPx : na, title = "EQH", style = shape.xcross, location = location.absolute, color = colEq, size = size.tiny, offset = -swingLen)
+plotshape(visEq and eqlHit ? eqlPx : na, title = "EQL", style = shape.xcross, location = location.absolute, color = colEq, size = size.tiny, offset = -swingLen)
+
+// -------- 15.6 Liquidity lines (swing + equal groups; PD/PW are plotted separately) -------------
+f_drawPool(array<LiqLevel> pool, color c) =>
+    if array.size(pool) > 0
+        for l in pool
+            bool drawable = l.grp == "SWING" or l.grp == "EQ"
+            if visLiquidity and drawable and l.active and na(l.ln) and not na(l.price)
+                l.ln := line.new(l.bar, l.price, bar_index, l.price, color = l.grp == "EQ" ? colEq : c, style = line.style_dotted, width = 1)
+            if not na(l.ln)
+                if l.active and visLiquidity
+                    line.set_x2(l.ln, bar_index)
+                else if not visLiquidity
+                    line.delete(l.ln)
+                    l.ln := na
+    array.size(pool)
+
+f_drawPool(bslPool, colLiq)
+f_drawPool(sslPool, colLiq)
+
+// -------- 15.7 Previous day / week levels ----------------------------------------------------------
+plot(visPdPw and usePdLiq ? pdh : na, "PDH", color = color.new(color.orange, 30), style = plot.style_stepline, linewidth = 1)
+plot(visPdPw and usePdLiq ? pdl : na, "PDL", color = color.new(color.orange, 30), style = plot.style_stepline, linewidth = 1)
+plot(visPdPw and usePwLiq ? pwh : na, "PWH", color = color.new(color.fuchsia, 40), style = plot.style_stepline, linewidth = 1)
+plot(visPdPw and usePwLiq ? pwl : na, "PWL", color = color.new(color.fuchsia, 40), style = plot.style_stepline, linewidth = 1)
+
+// -------- 15.8 Sweep / MSS markers -------------------------------------------------------------------
+plotshape(visSweeps and takeBSL ? high : na, title = "BSL sweep", style = shape.labeldown, location = location.absolute, color = color.new(colBear, 20), text = "SWEEP", textcolor = color.white, size = size.tiny)
+plotshape(visSweeps and takeSSL ? low : na, title = "SSL sweep", style = shape.labelup, location = location.absolute, color = color.new(colBull, 20), text = "SWEEP", textcolor = color.white, size = size.tiny)
+plotshape(visMss and evMSS and S.dir == 1 ? low : na, title = "Bullish MSS", style = shape.labelup, location = location.absolute, color = color.new(colBull, 0), text = "MSS", textcolor = color.white, size = size.tiny)
+plotshape(visMss and evMSS and S.dir == -1 ? high : na, title = "Bearish MSS", style = shape.labeldown, location = location.absolute, color = color.new(colBear, 0), text = "MSS", textcolor = color.white, size = size.tiny)
+
+// -------- 15.9 FVG boxes ---------------------------------------------------------------------------
+if array.size(fvgPool) > 0
+    for f in fvgPool
+        if visFvg and na(f.bx) and not na(f.top) and not na(f.bot)
+            f.bx := box.new(math.max(f.bar - 2, 0), f.top, bar_index, f.bot, border_color = color.new(f.bull ? colBull : colBear, 60), border_width = 1, bgcolor = color.new(f.bull ? colBull : colBear, 88))
+        if not na(f.bx)
+            if not visFvg
+                box.delete(f.bx)
+                f.bx := na
+            else if f.active
+                box.set_right(f.bx, bar_index)
+
+// -------- 15.10 Live trade levels ---------------------------------------------------------------------
+plot(visTrade and inPos and not na(S.entryPx) ? S.entryPx : na, "Entry", color = color.new(color.gray, 0), style = plot.style_linebr, linewidth = 1)
+plot(visTrade and inPos and not na(S.slPx) ? S.slPx : na, "Stop loss", color = color.new(colBear, 0), style = plot.style_linebr, linewidth = 1)
+plot(visTrade and inPos and not na(S.tpPx) ? S.tpPx : na, "Take profit", color = color.new(colBull, 0), style = plot.style_linebr, linewidth = 1)
+
+// -------- 15.11 Premium / discount --------------------------------------------------------------------
+plot(visPD and rangeValid ? equilibrium : na, "Equilibrium (50%)", color = color.new(color.yellow, 40), style = plot.style_linebr, linewidth = 1)
+plot(visPD and rangeValid ? lastSwH : na, "Range high", color = color.new(color.yellow, 75), style = plot.style_linebr)
+plot(visPD and rangeValid ? lastSwL : na, "Range low", color = color.new(color.yellow, 75), style = plot.style_linebr)
+
+// ============================================================================================
+//  SECTION 16 - DASHBOARD AND PERFORMANCE STATISTICS
+// ============================================================================================
+f_nearest(array<LiqLevel> pool, bool above) =>
+    float best = na
+    if array.size(pool) > 0
+        for l in pool
+            if l.active and not l.swept and not na(l.price)
+                bool ok = above ? l.price > close : l.price < close
+                if ok and (na(best) or (above ? l.price < best : l.price > best))
+                    best := l.price
+    best
+
+nearestBSL = f_nearest(bslPool, true)
+nearestSSL = f_nearest(sslPool, false)
+
+// All figures below come from the built-in strategy.* accumulators (they are exact) except
+// max drawdown %, largest win/loss and the long/short split, which are accumulated incrementally
+// in section 10 because Pine exposes no direct built-in for them.
+totTrades = strategy.closedtrades
+winTrades = strategy.wintrades
+lossTrades = strategy.losstrades
+winRate   = totTrades > 0 ? 100.0 * winTrades / totTrades : na
+profFact  = strategy.grossloss > 0 ? strategy.grossprofit / strategy.grossloss : na
+avgTrade  = totTrades > 0 ? strategy.netprofit / totTrades : na
+avgWin    = winTrades > 0 ? strategy.grossprofit / winTrades : na
+avgLoss   = lossTrades > 0 ? strategy.grossloss / lossTrades : na
+
+f_tblPos(string p) =>
+    p == "Middle right" ? position.middle_right : p == "Bottom right" ? position.bottom_right : p == "Top left" ? position.top_left : p == "Bottom left" ? position.bottom_left : position.top_right
+
+f_tblSize(string s) =>
+    s == "Tiny" ? size.tiny : s == "Normal" ? size.normal : size.small
+
+var table dash = table.new(f_tblPos(dashPos), 2, 36, border_width = 1, frame_width = 1, frame_color = color.new(color.gray, 50))
+
+f_row(int r, string k, string v, color vc) =>
+    table.cell(dash, 0, r, k, text_size = f_tblSize(dashSize), text_color = color.new(color.gray, 0), text_halign = text.align_left, bgcolor = color.new(color.black, 85))
+    table.cell(dash, 1, r, v, text_size = f_tblSize(dashSize), text_color = vc, text_halign = text.align_right, bgcolor = color.new(color.black, 85))
+    r + 1
+
+if showDash and barstate.islast
+    table.clear(dash, 0, 0, 1, 35)
+    int r = 0
+    table.cell(dash, 0, r, "ICT-LSR v1", text_size = f_tblSize(dashSize), text_color = color.white, bgcolor = color.new(color.blue, 40))
+    table.cell(dash, 1, r, syminfo.ticker + " · " + timeframe.period, text_size = f_tblSize(dashSize), text_color = color.white, bgcolor = color.new(color.blue, 40))
+    r := 1
+    r := f_row(r, "HTF bias (" + htfTf + ")", htfBias == 1 ? "BULLISH" : htfBias == -1 ? "BEARISH" : "NEUTRAL", htfBias == 1 ? colBull : htfBias == -1 ? colBear : color.gray)
+    if useHtf2
+        r := f_row(r, "HTF2 bias (" + htf2Tf + ")", htf2Bias == 1 ? "BULLISH" : htf2Bias == -1 ? "BEARISH" : "NEUTRAL", htf2Bias == 1 ? colBull : htf2Bias == -1 ? colBear : color.gray)
+    r := f_row(r, "Nearest BSL", f_px(nearestBSL), color.new(color.silver, 0))
+    r := f_row(r, "Nearest SSL", f_px(nearestSSL), color.new(color.silver, 0))
+    r := f_row(r, "Sweep state", sweepState, sweepState == "NO_SWEEP" ? color.gray : color.orange)
+    r := f_row(r, "Setup state", f_stateName(S.state), S.state == ST_IDLE ? color.gray : S.dir == 1 ? colBull : colBear)
+    r := f_row(r, "Setup direction", S.dir == 1 ? "LONG" : S.dir == -1 ? "SHORT" : "-", S.dir == 1 ? colBull : S.dir == -1 ? colBear : color.gray)
+    r := f_row(r, "LTF structure (" + str.tostring(ltfTrend) + ")", ltfStructTxt, ltfTrend == 1 ? colBull : ltfTrend == -1 ? colBear : color.gray)
+    r := f_row(r, "Session", sessTag, sessTag == "OFF" ? color.gray : color.new(color.aqua, 0))
+    r := f_row(r, "Last signal", lastSignal, lastSignal == "LONG" ? colBull : lastSignal == "SHORT" ? colBear : color.gray)
+    r := f_row(r, "Planned E / SL / TP", f_px(S.entryPx) + " / " + f_px(S.slPx) + " / " + f_px(S.tpPx), color.new(color.silver, 0))
+    r := f_row(r, "Position", strategy.position_size == 0 ? "FLAT" : (strategy.position_size > 0 ? "LONG " : "SHORT ") + str.tostring(math.abs(strategy.position_size)), strategy.position_size > 0 ? colBull : strategy.position_size < 0 ? colBear : color.gray)
+    r := f_row(r, "Trades today", str.tostring(tradesToday) + " / " + str.tostring(maxTradesDay), tradesToday >= maxTradesDay ? colBear : color.new(color.silver, 0))
+    r := f_row(r, "Consecutive losses", str.tostring(consecLoss) + " / " + str.tostring(maxConsecLoss), consecLoss >= maxConsecLoss ? colBear : color.new(color.silver, 0))
+    r := f_row(r, "Est. round-trip cost", f_px(costPx) + (close > 0 ? "  (" + str.tostring(100.0 * costPx / close, "#.###") + " %)" : ""), color.new(color.silver, 0))
+    r := f_row(r, "Day P&L", f_pct(dayPnLPct), dayPnLPct > 0 ? colBull : dayPnLPct < 0 ? colBear : color.gray)
+    if showStats
+        table.cell(dash, 0, r, "PERFORMANCE", text_size = f_tblSize(dashSize), text_color = color.white, bgcolor = color.new(color.gray, 60))
+        table.cell(dash, 1, r, "", bgcolor = color.new(color.gray, 60))
+        r := r + 1
+        r := f_row(r, "Trades (W / L)", str.tostring(totTrades) + " (" + str.tostring(winTrades) + " / " + str.tostring(lossTrades) + ")", color.new(color.silver, 0))
+        r := f_row(r, "Win rate", na(winRate) ? "n/a" : str.tostring(winRate, "#.#") + " %", na(winRate) ? color.gray : winRate >= 50 ? colBull : colBear)
+        r := f_row(r, "Net profit", str.tostring(strategy.netprofit, "#.##"), strategy.netprofit > 0 ? colBull : strategy.netprofit < 0 ? colBear : color.gray)
+        r := f_row(r, "Profit factor", na(profFact) ? "n/a" : str.tostring(profFact, "#.##"), na(profFact) ? color.gray : profFact >= 1 ? colBull : colBear)
+        r := f_row(r, "Avg trade", na(avgTrade) ? "n/a" : str.tostring(avgTrade, "#.##"), na(avgTrade) ? color.gray : avgTrade > 0 ? colBull : colBear)
+        r := f_row(r, "Avg win / loss", (na(avgWin) ? "n/a" : str.tostring(avgWin, "#.#")) + " / " + (na(avgLoss) ? "n/a" : str.tostring(avgLoss, "#.#")), color.new(color.silver, 0))
+        r := f_row(r, "Largest win / loss", str.tostring(largestWin, "#.#") + " / " + str.tostring(largestLoss, "#.#"), color.new(color.silver, 0))
+        r := f_row(r, "Max drawdown", str.tostring(strategy.max_drawdown, "#.##") + " (" + str.tostring(maxDDPct, "#.#") + " %)", colBear)
+        r := f_row(r, "Long / short", str.tostring(longTrades) + " / " + str.tostring(shortTrades), color.new(color.silver, 0))
+    if debugMode
+        r := f_row(r, "Last rejection", CTX.reject == "" ? "-" : CTX.reject, color.orange)
+        r := f_row(r, "Last invalidation", CTX.invalid == "" ? "-" : CTX.invalid, color.orange)
+    if htfMisconfig
+        r := f_row(r, "CONFIG WARNING", "HTF < chart TF", color.red)
+
+// ============================================================================================
+//  SECTION 17 - DEBUG PLOTS (Data Window only - zero chart clutter)
+// ============================================================================================
+plot(debugMode ? S.state : na, "dbg: setup state", display = display.data_window)
+plot(debugMode ? S.dir : na, "dbg: setup dir", display = display.data_window)
+plot(debugMode ? htfBias : na, "dbg: htf bias", display = display.data_window)
+plot(debugMode ? htf2Bias : na, "dbg: htf2 bias", display = display.data_window)
+plot(debugMode ? atr : na, "dbg: atr", display = display.data_window)
+plot(debugMode ? bodyRatio : na, "dbg: body ratio", display = display.data_window)
+plot(debugMode ? array.size(bslPool) : na, "dbg: BSL pool size", display = display.data_window)
+plot(debugMode ? array.size(sslPool) : na, "dbg: SSL pool size", display = display.data_window)
+plot(debugMode ? array.size(fvgPool) : na, "dbg: FVG pool size", display = display.data_window)
+plot(debugMode ? S.entryPx : na, "dbg: planned entry", display = display.data_window)
+plot(debugMode ? S.slPx : na, "dbg: planned SL", display = display.data_window)
+plot(debugMode ? S.tpPx : na, "dbg: planned TP", display = display.data_window)
+plot(debugMode ? dayPnLPct : na, "dbg: day P&L %", display = display.data_window)
+
+// ============================================================================================
+//  SECTION 18 - ALERTS
+// ============================================================================================
+// TWO mechanisms, because Pine restricts them differently:
+//   * alertcondition() - chart alerts. Its message must be a CONST string, so it can only carry
+//     TradingView placeholders ({{ticker}}, {{close}}, ...). Nine conditions are exposed.
+//   * alert()          - fires from strategy logic with a fully dynamic, structured payload
+//     (human readable or JSON). Create the alert on the strategy with "Any alert() function call".
+//   * Order-fill alerts additionally carry alert_message on every entry/exit order; use
+//     {{strategy.order.alert_message}} in the alert body for webhook routing.
+
+alertcondition(evSweepBSL, "1 · Liquidity sweep (BSL)", "ICT-LSR v1 | {{ticker}} {{interval}} | Buy-side liquidity swept")
+alertcondition(evSweepSSL, "2 · Liquidity sweep (SSL)", "ICT-LSR v1 | {{ticker}} {{interval}} | Sell-side liquidity swept")
+alertcondition(evMSS and S.dir == 1, "3 · MSS confirmed (bullish)", "ICT-LSR v1 | {{ticker}} {{interval}} | Bullish MSS confirmed")
+alertcondition(evMSS and S.dir == -1, "4 · MSS confirmed (bearish)", "ICT-LSR v1 | {{ticker}} {{interval}} | Bearish MSS confirmed")
+alertcondition(newFvgBull or newFvgBear, "5 · FVG created", "ICT-LSR v1 | {{ticker}} {{interval}} | New fair value gap")
+alertcondition(evReady and S.dir == 1, "6 · Long setup ready", "ICT-LSR v1 | {{ticker}} {{interval}} | LONG setup armed, waiting for FVG retracement")
+alertcondition(evReady and S.dir == -1, "7 · Short setup ready", "ICT-LSR v1 | {{ticker}} {{interval}} | SHORT setup armed, waiting for FVG retracement")
+alertcondition(evEntry and strategy.position_size > 0, "8 · Long entry filled", "ICT-LSR v1 | {{ticker}} {{interval}} | LONG entry filled")
+alertcondition(evEntry and strategy.position_size < 0, "9 · Short entry filled", "ICT-LSR v1 | {{ticker}} {{interval}} | SHORT entry filled")
+alertcondition(justClosed, "10 · Trade closed (SL or TP)", "ICT-LSR v1 | {{ticker}} {{interval}} | Position closed")
+
+if evSweepBSL
+    alert(f_msg("SWEEP_BSL", -1, na, na, na, na), alert.freq_once_per_bar_close)
+if evSweepSSL
+    alert(f_msg("SWEEP_SSL", 1, na, na, na, na), alert.freq_once_per_bar_close)
+if evMSS
+    alert(f_msg("MSS_CONFIRMED", S.dir, na, na, na, na), alert.freq_once_per_bar_close)
+if evFVG
+    alert(f_msg("FVG_SELECTED", S.dir, na, na, na, na), alert.freq_once_per_bar_close)
+if evReady
+    alert(f_msg("SETUP_READY", S.dir, S.entryPx, S.slPx, S.tpPx, S.qty), alert.freq_once_per_bar_close)
+if evEntry
+    alert(f_msg("ENTRY_FILLED", S.dir, S.entryPx, S.slPx, S.tpPx, S.qty), alert.freq_once_per_bar_close)
+if justClosed
+    alert(f_msg("TRADE_CLOSED", 0, na, na, na, na), alert.freq_once_per_bar_close)

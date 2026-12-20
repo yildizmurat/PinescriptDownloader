@@ -1,0 +1,348 @@
+//@version=6
+// ╔══════════════════════════════════════════════════════════════╗
+// ║  Fat-Tail State Machine System v3 — 回测驱动重构版         ║
+// ║                                                            ║
+// ║  核心差异 vs v2：                                          ║
+// ║  1) 入场提前：压缩阶段(SQUEEZE)先进60%，肥尾确认再加40%   ║
+// ║  2) 止损放宽：1.5xATR → 2.5xATR（给肥尾空间发展）          ║
+// ║  3) 退出改变：去除MACD衰减，改为trailing stop+结构失效     ║
+// ║                                                            ║
+// ║  状态机：                                                   ║
+// ║  0(IDLE) → 1(REGIME) → 2(SQUEEZE→ENTRY60%) → 3(STRUCTURE) ║
+// ║  → 4(MOMENTUM→TRAIL) → 5(FAT_TAIL→ADD40%) → 0(EXIT)       ║
+// ╚══════════════════════════════════════════════════════════════╝
+strategy(
+  title               = "Fat-Tail System v3",
+  overlay             = true,
+  process_orders_on_close = true,
+  pyramiding          = 2,              // 支持金字塔加仓
+  default_qty_type    = strategy.fixed,
+  default_qty_value   = 0.01,
+  initial_capital     = 10000,
+  commission_type     = strategy.commission.percent,
+  commission_value    = 0.05
+)
+
+// ╔══════════════════════════════════════════════════════════════╗
+// ║                    PARAMETERS                                ║
+// ╚══════════════════════════════════════════════════════════════╝
+
+// ── Engine 1: Regime ─────────────────────────────────────────────
+var string G1 = "1. Regime Engine (环境识别)"
+regime_atr_len = input.int(50, "ATR 均值周期", group=G1)
+regime_bb_len  = input.int(20, "BB 周期", group=G1)
+
+// ── Engine 2: Squeeze ────────────────────────────────────────────
+var string G2 = "2. Squeeze Engine (压缩检测)"
+sq_bb_len       = input.int(20,   "BB 周期",        group=G2)
+sq_bb_mult      = input.float(2.0,"BB 倍数",        group=G2)
+sq_bbz_lookback = input.int(200, "BBZ 回望窗口",  group=G2)
+sq_bbz_threshold = input.float(-1.0, "压缩阈值 (bbz < ?)", group=G2, tooltip="越负越严格")
+
+// ── Engine 3: Structure ──────────────────────────────────────────
+var string G3 = "3. Structure Engine (结构突破)"
+st_lookback    = input.int(20, "阻力回看K线",  group=G3)
+st_min_bars    = input.int(3,  "趋势确认最少K线", group=G3)
+
+// ── Engine 4: Momentum ───────────────────────────────────────────
+var string G4 = "4. Momentum Engine (动量加速)"
+mo_lr_len         = input.int(20,   "线性回归周期",    group=G4)
+mo_slope_lookback = input.int(100, "斜率归一化窗口",  group=G4)
+mo_slope_thresh   = input.float(1.0, "动量阈值 (norm_slope > ?)", group=G4)
+
+// ── Engine 5: Fat Tail ───────────────────────────────────────────
+var string G5 = "5. Fat Tail Engine (肥尾确认)"
+ft_atr_mult   = input.float(1.5, "ATR 扩张倍数", group=G5, tooltip="ATR > 均值 * 倍数")
+ft_vol_mult   = input.float(1.5, "成交量放大倍数", group=G5)
+ft_trend_bars = input.int(3,    "连续趋势K线数",  group=G5)
+ft_min_confirm = input.int(3,   "最少确认条件数", group=G5, tooltip="≥3 才确认肥尾，用于加仓")
+
+// ── Engine 6: Risk ───────────────────────────────────────────────
+var string G6 = "6. Risk Engine (风控)"
+rk_atr_len      = input.int(14,   "ATR 周期",          group=G6)
+rk_initial_sl   = input.float(2.5,"初始止损 ATR 倍数", group=G6, tooltip="宽止损给肥尾空间")
+rk_trail_sl     = input.float(1.0,"移动止损 ATR 倍数", group=G6, tooltip="动量确认后启用，从最高价回撤")
+rk_risk_pct     = input.float(1.0,"每笔风险% (0=固定)", group=G6, tooltip="0=使用下方固定仓位")
+rk_fixed_qty    = input.float(0.01,"固定仓位(BTC)",     group=G6)
+rk_pyramid_pct  = input.float(60,  "首仓比例%",         group=G6, tooltip="60%在压缩阶段进，40%肥尾确认后加")
+rk_max_consec_loss = input.int(3, "连续亏损暂停阈值",  group=G6)
+rk_pause_bars   = input.int(24,   "暂停K线数",         group=G6)
+
+// ── Engine 7: Exit (v3 简化版) ────────────────────────────────
+var string G7 = "7. Exit Engine (退出)"
+ex_use_trail = input.bool(true, "启用移动止损", group=G7, tooltip="动量确认后价格走多远止损跟多远")
+// MACD 不再用于退出（回测发现 MACD 衰减过早切断趋势）
+// 改为：移动止损 + 结构失效
+
+// ╔══════════════════════════════════════════════════════════════╗
+// ║               ENGINE 1: REGIME (环境识别)                    ║
+// ╚══════════════════════════════════════════════════════════════╝
+
+atr_base    = ta.atr(14)
+atr_mean    = ta.sma(atr_base, regime_atr_len)
+atr_ratio   = atr_base / math.max(atr_mean, 1e-8)
+is_crisis   = atr_ratio > 3.0
+is_dead     = atr_ratio < 0.3
+
+basis_r = ta.sma(close, regime_bb_len)
+dev_r   = ta.stdev(close, regime_bb_len)
+bbw_r   = (basis_r + 2*dev_r - (basis_r - 2*dev_r)) / basis_r
+bbw_mean = ta.sma(bbw_r, 200)
+market_alive = bbw_r > bbw_mean * 0.5
+
+regime_ok = not is_crisis and not is_dead and market_alive
+
+// ╔══════════════════════════════════════════════════════════════╗
+// ║            ENGINE 2: SQUEEZE (压缩检测)                      ║
+// ╚══════════════════════════════════════════════════════════════╝
+
+sq_basis   = ta.sma(close, sq_bb_len)
+sq_dev     = ta.stdev(close, sq_bb_len)
+sq_upper   = sq_basis + sq_bb_mult * sq_dev
+sq_lower   = sq_basis - sq_bb_mult * sq_dev
+sq_bbw     = (sq_upper - sq_lower) / math.max(sq_basis, 1e-8)
+
+sq_bbw_sma = ta.sma(sq_bbw, sq_bbz_lookback)
+sq_bbw_std = ta.stdev(sq_bbw, sq_bbz_lookback)
+bbz        = (sq_bbw - sq_bbw_sma) / math.max(sq_bbw_std, 1e-8)
+
+is_squeezed = bbz < sq_bbz_threshold
+
+// ╔══════════════════════════════════════════════════════════════╗
+// ║          ENGINE 3: STRUCTURE (结构突破)                      ║
+// ╚══════════════════════════════════════════════════════════════╝
+
+resistance  = ta.highest(high, st_lookback)[1]
+breakout_up = close > resistance
+
+// HH/HL 序列确认
+hh_sequence = true
+hl_sequence = true
+for i = 1 to st_min_bars - 1
+    if high[i] <= high[i+1]
+        hh_sequence := false
+    if low[i] <= low[i+1]
+        hl_sequence := false
+
+structure_valid = breakout_up and hh_sequence and hl_sequence
+
+// ╔══════════════════════════════════════════════════════════════╗
+// ║          ENGINE 4: MOMENTUM (动量加速)                       ║
+// ╚══════════════════════════════════════════════════════════════╝
+
+mo_linreg0  = ta.linreg(close, mo_lr_len, 0)
+mo_linreg1  = ta.linreg(close, mo_lr_len, 1)
+mo_slope    = mo_linreg0 - mo_linreg1
+
+mo_slope_sma = ta.sma(mo_slope, mo_slope_lookback)
+mo_slope_std = ta.stdev(mo_slope, mo_slope_lookback)
+norm_slope   = (mo_slope - mo_slope_sma) / math.max(mo_slope_std, 1e-8)
+
+is_trending     = norm_slope > mo_slope_thresh
+acceleration    = norm_slope - norm_slope[1]
+is_accelerating = acceleration > 0
+
+// ╔══════════════════════════════════════════════════════════════╗
+// ║          ENGINE 5: FAT TAIL (肥尾确认，仅用于加仓)           ║
+// ║  回测发现：压缩阶段直接入场比等肥尾确认更好                 ║
+// ║  肥尾条件现在只用来决定是否加仓                             ║
+// ╚══════════════════════════════════════════════════════════════╝
+
+// 条件1: ATR 突然扩大
+ft_atr_expanding = atr_base > atr_mean * ft_atr_mult
+
+// 条件2: BB 宽度从压缩中释放
+ft_bbw_expanding = bbz > bbz[1] and bbz > 0
+
+// 条件3: 成交量突增
+ft_vol = volume > ta.sma(volume, 20) * ft_vol_mult
+
+// 条件4: 连续趋势实体K线
+ft_consec_trend = true
+for i = 0 to ft_trend_bars - 2
+    if close[i] <= close[i+1]
+        ft_consec_trend := false
+
+// 综合评分
+ft_score = 0
+if ft_atr_expanding    ft_score += 1
+if ft_bbw_expanding    ft_score += 1
+if ft_vol              ft_score += 1
+if ft_consec_trend     ft_score += 1
+
+// v3改变：肥尾只用于加仓确认，不再是入场必要条件
+fat_tail_ready = ft_score >= ft_min_confirm
+
+// One-shot 触发
+add_signal = fat_tail_ready and not fat_tail_ready[1]
+
+// ╔══════════════════════════════════════════════════════════════╗
+// ║              ENGINE 6: RISK (风控)                           ║
+// ╚══════════════════════════════════════════════════════════════╝
+
+rk_atr_val = ta.atr(rk_atr_len)
+
+// 连续亏损暂停
+var int consec_losses  = 0
+var bool paused        = false
+var int  pause_bar     = 0
+
+if strategy.position_size[1] != 0 and strategy.position_size == 0
+    if strategy.netprofit < strategy.netprofit[1]
+        consec_losses += 1
+    else
+        consec_losses := 0
+    if consec_losses >= rk_max_consec_loss
+        paused   := true
+        pause_bar := bar_index
+        consec_losses := 0
+
+if paused and (bar_index - pause_bar >= rk_pause_bars)
+    paused := false
+
+risk_ok = not paused
+
+// ╔══════════════════════════════════════════════════════════════╗
+// ║              ENGINE 7: EXIT (v3 — 移动止损 + 结构失败)       ║
+// ║  不再使用 MACD 衰减退出（回测证伪）                         ║
+// ║  退出只有三个条件：                                         ║
+// ║  1) 移动止损被触发（价格从高点回撤 trail_sl * ATR）        ║
+// ║  2) 结构失效（价格跌回原突破位）                            ║
+// ║  3) 初始硬止损                                              ║
+// ╚══════════════════════════════════════════════════════════════╝
+
+// 价格回到原阻力位下方 = 结构失效
+exit_structure = close < resistance
+
+// 用于移动止损跟踪的最高价
+var float highest_since_entry = na
+
+// ╔══════════════════════════════════════════════════════════════╗
+// ║                  STATE MACHINE v3                            ║
+// ║                                                             ║
+// ║  0  IDLE       空仓/初始                                    ║
+// ║  1  REGIME     环境允许 (regime_ok)                         ║
+// ║  2  SQUEEZE    压缩检测 → 首仓入场                          ║
+// ║  3  STRUCTURE  结构突破 (structure_valid)                   ║
+// ║  4  MOMENTUM   动量加速 → 启用移动止损                      ║
+// ║  5  FAT_TAIL   肥尾确认 → 加仓                              ║
+// ║                                                             ║
+// ║  ENTRY 分两步：                                             ║
+// ║  - 60% 仓位在 state 2 (SQUEEZE) 进场                         ║
+// ║  - 40% 仓位在 state 5 (FAT_TAIL) 进场                       ║
+// ║                                                             ║
+// ║  EXIT 分两级：                                              ║
+// ║  - 初始硬止损：entry_price - 2.5 * ATR                      ║
+// ║  - 移动止损：state >= 4 后启用，highest_close - 1.0 * ATR  ║
+// ║  - 结构失效：close < resistance                              ║
+// ╚══════════════════════════════════════════════════════════════╝
+
+var int   state            = 0
+var float entry_price_1    = na   // 首仓入场价
+var float entry_price_2    = na   // 加仓价
+var float initial_stop     = na   // 初始硬止损
+var float avg_entry        = na   // 平均入场价（用于移动止损计算）
+var bool  trail_active     = false
+var float trade_high_close = na   // 入场后最高收盘价
+
+// ── 状态转换 ─────────────────────────────────────────────────────
+
+// 0 → 1: 环境允许
+if state == 0 and regime_ok
+    state := 1
+
+// 1 → 2: 波动压缩 → 首仓入场 (60%)
+if state == 1 and is_squeezed
+    state             := 2
+    entry_price_1     := close
+    initial_stop      := close - rk_atr_val * rk_initial_sl
+    trail_active      := false
+    trade_high_close  := close
+
+    // 计算首仓大小
+    float base_qty = rk_fixed_qty
+    if rk_risk_pct > 0
+        base_qty := (strategy.equity * rk_risk_pct / 100) / math.max(close - initial_stop, 1e-8)
+
+    float qty_1 = base_qty * (rk_pyramid_pct / 100)   // 60%
+    strategy.entry("Long", strategy.long, qty=qty_1)
+
+    // 初始硬止损
+    strategy.exit("Hard Stop", from_entry="Long", stop=initial_stop)
+
+// 2 → 3: 结构突破
+if state == 2 and structure_valid
+    state := 3
+
+// 退化：压缩释放但未突破
+if state == 2 and bbz > 0 and not structure_valid
+    state := 0
+    strategy.cancel("Long")
+
+// 3 → 4: 动量加速确认
+if state == 3 and is_trending and is_accelerating
+    state          := 4
+    trail_active   := true
+
+// 退化：动量反转
+if state == 3 and norm_slope < 0 and not is_trending
+    state := 0
+    strategy.close("Long", comment="Momentum Failed")
+
+// 4 → 5: 肥尾确认 → 加仓 (40%)
+if state == 4 and add_signal
+    state             := 5
+    entry_price_2     := close
+
+    // 计算加仓大小
+    float base_qty = rk_fixed_qty
+    if rk_risk_pct > 0
+        base_qty := (strategy.equity * rk_risk_pct / 100) / math.max(close - initial_stop, 1e-8)
+
+    float qty_2 = base_qty * (1 - rk_pyramid_pct / 100)  // 40%
+    strategy.entry("Add Long", strategy.long, qty=qty_2)
+
+    // 更新平均入场价
+    avg_entry := (entry_price_1 * qty_2 + entry_price_2 * qty_2) / (qty_2 + qty_2)
+    // 加仓后重置最高跟踪价
+    trade_high_close := math.max(trade_high_close, close)
+
+// ── 移动止损逻辑（state >= 4 时持续运行）─
+if trail_active and strategy.position_size > 0
+    // 更新入场后最高收盘价
+    trade_high_close := math.max(trade_high_close, close)
+
+    // 移动止损价 = 最高收盘价 - trail_sl * ATR
+    float trail_stop_price = trade_high_close - rk_trail_sl * rk_atr_val
+
+    // 价格跌破移动止损 → 平仓
+    if close < trail_stop_price
+        state := 0
+        trail_active := false
+        strategy.close("Long", comment="Trail Stop")
+        strategy.cancel("Add Long")
+
+// ── 结构失效退出 ──
+if state >= 2 and strategy.position_size > 0 and exit_structure
+    state := 0
+    trail_active := false
+    strategy.close("Long", comment="Structure Failed")
+    strategy.cancel("Add Long")
+
+// 安全同步：持仓为0时重置状态
+if strategy.position_size == 0 and state != 0
+    state := 0
+    trail_active := false
+    trade_high_close := na
+
+// ╔══════════════════════════════════════════════════════════════╗
+// ║           OPTIONAL: 可视化调试 (默认关闭)                    ║
+// ╚══════════════════════════════════════════════════════════════╝
+
+// bgcolor(state == 2 ? color.new(color.blue,  90) : na, title="Squeeze Entry")
+// bgcolor(state == 5 ? color.new(color.green, 90) : na, title="Fat Tail Add")
+// plotshape(strategy.position_size > 0 and strategy.position_size[1] == 0, "Entry", shape.triangleup, location.belowbar, color.blue)
+// plot(trail_active ? trade_high_close - rk_trail_sl * rk_atr_val : na, "Trail Stop", color.red, style=plot.style_linebr)
+// plot(bbz, "BBZ", color.purple)
+// plot(norm_slope, "NormSlope", color.blue)
+// hline(sq_bbz_threshold, "Squeeze", color.yellow)

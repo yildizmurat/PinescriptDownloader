@@ -1,0 +1,680 @@
+//@version=6
+
+// Algorithm Test: unified NQ/ES intraday strategy
+//
+// three cores share one position slot: ORB breakout in the morning window,
+// Donchian trend follow all session, VWAP mean reversion in a range regime
+//
+// integrity guards; treat a regression in any of these as a blocker:
+//   half day / early close: the input date list shifts cutoffs so entries stop
+//     at 12:30 ET and the non immediate flatten at 12:50 fills at the next bar
+//     open before the halt; session.islastbar_regular stays as the backstop for
+//     truncations nobody listed
+//   session anchor: inSession edge, or timeframe.change("1D") for RTH only charts
+//   confirmed bar decisions only, calc_on_every_tick = false, no lookahead
+//   entries are flat gated, so stop ratchets can never reset mid trade
+//   out of session backstop flatten, since early close days never print a 15:5x bar
+//
+// whichever core opens a position manages it to completion through activeCore;
+// a regime flip mid trade never touches its exits
+//
+// the time windows (no entry 15:45, flatten 15:55 ET; half days 12:30 / 12:50)
+// assume bars of 5 minutes or less
+
+strategy("Algorithm Test",
+     shorttitle         = "ALGO 06.12", // 10 chars is the TradingView limit; version changes ONLY on user instruction
+                                        // the panel header carries the full "Algorithm Test vYYYY.MM.DD"
+     overlay            = true,
+     initial_capital    = 10000,
+     default_qty_type   = strategy.fixed,
+     default_qty_value  = 1,
+     commission_type    = strategy.commission.cash_per_contract,
+     commission_value   = 1.35,
+     slippage           = 2,
+     calc_on_every_tick = false,
+     pyramiding         = 0,
+     margin_long        = 0,   // v6 defaults these to 100 (percent of notional), so a $10k sim account
+     margin_short       = 0)   // could never "afford" one ~$42k MNQ contract, and you get silent zero trades
+
+if barstate.isfirst and (not timeframe.isintraday or timeframe.in_seconds() > 3600)
+    runtime.error("Intraday engine: use a 1-5 minute or 60-minute chart.")
+
+// timeframe detection: the 60 minute chart loads the walk forward validated
+// hourly trend config (729d OOS PF 1.33, June 2026), while anything sub hourly
+// keeps the original intraday preset
+bool isHourly = timeframe.in_seconds() >= 3600
+
+// constants
+
+string timezone            = "America/New_York"
+int    adxLength           = 14
+int    atrLength           = 14
+int    extremeLookback     = 5            // anchors the mean reversion stop
+int    noEntryMinute       = 15 * 60 + 45 // no new entries from 15:45 ET, one bar before the flatten on 5m
+int    flattenMinute       = 15 * 60 + 55 // flatten at 15:55 ET
+int    halfNoEntryMinute   = 12 * 60 + 30 // half days: no new entries from 12:30 ET
+int    halfFlattenMinute   = 12 * 60 + 50 // half days: flatten from 12:50 ET, non immediate so it fills pre halt
+int    orbCutoffMinute     = 12 * 60      // last ORB fill 12:00 ET
+int    meanRevCutoffMinute = 15 * 60      // last mean reversion fill 15:00 ET
+int    meanRevSkipMinutes  = 30           // mean reversion sits out the first 30 min of open chaos
+
+// inputs
+
+string groupEngine  = "Engine"
+string groupRisk    = "Risk"
+string groupSession = "Session"
+string groupManual  = "Manual overrides (Use auto presets = OFF)"
+
+mode   = input.string("Signal", "Mode", options = ["Signal", "Backtest"], group = groupEngine, tooltip = "Signal: emits alert() payloads. Backtest: silent (no alerts). The dashboard and level lines are ALWAYS visible in both modes; the Strategy Tester works in both.")
+router = input.string("Auto (regime)", "Router", options = ["Auto (regime)", "Breakouts (ORB+Trend)", "ORB only", "Trend only", "MeanRev only"], group = groupEngine, tooltip = "Auto routes by regime: TREND -> ORB (morning) + Donchian, RANGE -> VWAP meanrev. Breakouts runs ORB+Donchian together with NO meanrev and NO regime gate (benched after May-Jun 2026 isolation showed MR bleeding at PF 0.45). Single-core modes for standalone testing.")
+
+useAuto        = input.bool(true, "Use auto presets", group = groupEngine, tooltip = "ON: NQ/MNQ or ES/MES presets via syminfo.root (unknown roots fall back to NQ with a dashboard warning). OFF: manual overrides below.")
+showLevelLines = input.bool(true, "Show signal level lines", group = groupEngine, tooltip = "Draw the suggested ENTRY / STOP / TARGET lines at their exact prices while a signal is armed or a position is open. Flat with no signal = nothing is drawn. Turn OFF to hide the lines entirely.")
+showHudLabel   = input.bool(false, "Show HUD label (backup panel)", group = groupEngine, tooltip = "Compact label pinned right of the live price with the signal vitals. Off by default now that the table renders at load; flip ON if the table ever misbehaves on your setup.")
+
+riskUSD         = input.float(100.0, "Risk per trade ($)", minval = 10, step = 10, group = groupRisk, tooltip = "Drives the SUGGESTED contract count on the dashboard. Orders always trade the fixed 1-contract default qty. Note: 1 contract cannot split for the 50% partial — the breakeven ratchet provides the 1R protection; set Properties qty to 2+ for true partials.")
+guardUSD        = input.float(0.0, "Daily loss guard ($, 0 = off)", minval = 0, step = 50, group = groupRisk, tooltip = "Stops NEW entries for the rest of the day once today's P&L (realized + open) reaches -this amount. Open positions keep their stops and targets. For prop-firm evals set this to ~20-25% of the account's max loss limit (e.g. 400-500 on a Lucid 50K with its $2,000 EOD-trailing MLL) so one bad day can never threaten the limit.")
+useTP1          = input.bool(false, "Bank 50% at 1R (partials)", group = groupRisk, tooltip = "Take half the position off at 1x risk. OFF by default — May-Jun 2026 testing on the trend core measured it at PF 1.13 -> 0.92: with a ~38% win rate most trades never reach 1R, so the 1R half is a losing coin flip and the system's whole edge lives in the runners. Re-test only on high-win-rate cores or after recalibration.")
+orbTriesPerSide = input.int(1, "ORB attempts per side / day", minval = 0, maxval = 3, group = groupRisk)
+
+sessionRTH = input.session("0930-1600", "RTH session (New York)", group = groupSession)
+halfDayCSV = input.string("2024-07-03,2024-11-29,2024-12-24,2025-07-03,2025-11-28,2025-12-24,2026-07-03,2026-11-27,2026-12-24", "Early-close dates (YYYY-MM-DD)", group = groupSession, tooltip = "Comma-separated CME equity-index half days (~13:00 ET halt): July 3rd-type, Friday after Thanksgiving, Christmas Eve. Pine cannot see an early close in advance from session strings, so listed dates get shifted cutoffs: no entries after 12:30 ET, flatten 12:50 ET. Maintain per the CME holiday calendar; unlisted truncations still flatten via the session.islastbar_regular backstop (entries on the final bar only).")
+
+manualADX            = input.float(23.0, "ADX threshold", minval = 5, maxval = 50, step = 0.5, group = groupManual)
+manualEMASep         = input.float(0.50, "EMA20/50 separation (ATR units)", minval = 0.0, maxval = 3.0, step = 0.05, group = groupManual)
+manualBandK          = input.float(2.0, "VWAP band stdev k", minval = 0.5, maxval = 5.0, step = 0.1, group = groupManual)
+manualRangeMinutes   = input.int(15, "Opening range minutes", minval = 5, maxval = 120, group = groupManual)
+manualStopMult       = input.float(2.0, "Trend stop (ATR mult)", minval = 0.5, maxval = 10, step = 0.1, group = groupManual)
+manualTrailMult      = input.float(3.0, "Trend trail (ATR mult)", minval = 0.5, maxval = 10, step = 0.1, group = groupManual)
+manualEMAFast        = input.int(30, "Trend fast EMA length", minval = 2, maxval = 200, group = groupManual)
+manualEMASlow        = input.int(100, "Trend slow EMA length", minval = 5, maxval = 400, group = groupManual)
+manualDonchianLength = input.int(10, "Donchian breakout length", minval = 5, maxval = 100, group = groupManual, tooltip = "Manual-override defaults are the walk-forward-validated 60m config (EMA 30/100, Donchian 10).")
+manualRunnerR        = input.float(2.0, "Runner target (R multiple)", minval = 0.5, maxval = 10, step = 0.25, group = groupManual)
+manualMeanRevStop    = input.float(1.5, "MeanRev stop (ATR mult)", minval = 0.25, maxval = 10, step = 0.25, group = groupManual)
+
+// symbol presets
+//
+// ES runs slower and tighter than NQ, so it gets a lower ADX bar, narrower
+// bands, tighter ATR multiples, a longer opening range and a smaller runner
+// target; unknown roots fall back to the NQ preset plus a dashboard warning row
+
+bool   isNQ        = syminfo.root == "NQ" or syminfo.root == "MNQ"
+bool   isES        = syminfo.root == "ES" or syminfo.root == "MES"
+bool   unknownRoot = not isNQ and not isES
+string presetName  = not useAuto ? "MANUAL" : isES ? "ES" : "NQ"
+
+float adxThreshold        = useAuto ? (isES ? 20.0 : 23.0) : manualADX
+float emaSepThreshold     = useAuto ? (isES ? 0.40 : 0.50) : manualEMASep
+float bandStdev           = useAuto ? (isES ? 1.8  : 2.0)  : manualBandK
+int   openingRangeMinutes = useAuto ? (isES ? 30   : 15)   : manualRangeMinutes
+float stopATRMult         = not useAuto ? manualStopMult  : isHourly ? 1.5 : isES ? 1.6 : 2.0
+float trailATRMult        = not useAuto ? manualTrailMult : isHourly ? 2.0 : isES ? 2.5 : 3.0
+
+// trend core lengths: the validated 60m config on hourly charts, the original
+// 5m preset below; ES hourly is still pending its own validation, so the NQ
+// numbers carry over as the best available prior
+int emaFastLength  = not useAuto ? manualEMAFast        : isHourly ? 30  : 20
+int emaSlowLength  = not useAuto ? manualEMASlow        : isHourly ? 100 : 50
+int donchianLength = not useAuto ? manualDonchianLength : isHourly ? 10  : 20
+
+float runnerRMultiple    = useAuto ? (isES ? 1.5 : 2.0) : manualRunnerR
+float meanRevStopATRMult = useAuto ? (isES ? 1.2 : 1.5) : manualMeanRevStop
+
+bool isSignalMode = mode == "Signal"
+
+// helpers
+
+//@function formats a price to the symbol's tick precision, or an em dash if it is na
+//@param price the value to render
+//@returns display string
+formatPrice(float price) =>
+    na(price) ? "—" : str.tostring(price, format.mintick)
+
+//@function converts a stop distance into the contract count that risks riskUSD
+//@param stopPoints entry to stop distance, in points
+//@returns suggested contracts, floored at 1
+contractsForRisk(float stopPoints) =>
+    float riskPerContract = stopPoints * syminfo.pointvalue
+    riskPerContract > 0 ? math.max(1, math.floor(riskUSD / riskPerContract)) : 1
+
+//@function builds the webhook JSON body
+//@param event entry or exit
+//@param side LONG or SHORT
+//@param price fill or signal price
+//@param stop protective stop level
+//@param target the level being worked
+//@param qty suggested contract count
+//@returns JSON string
+//
+// the literal braces are concatenated around a str.format body to dodge
+// MessageFormat brace quoting; the numeric subpatterns (#.####) suppress the
+// thousands grouping that would otherwise corrupt the JSON
+alertPayload(string event, string side, float price, float stop, float target, int qty) =>
+    "{" + str.format('"engine":"algorithmTest","event":"{0}","side":"{1}","symbol":"{2}","price":{3,number,#.####},"stop":{4,number,#.####},"target":{5,number,#.####},"suggestedQty":{6,number,#},"time":"{7}"', event, side, syminfo.ticker, price, stop, target, qty, str.format_time(time_close, "yyyy-MM-dd'T'HH:mm:ssZ", timezone)) + "}"
+
+//@function win rate over the last n closed trades
+//@param lookback how many trades back to count
+//@returns percentage, or na when nothing has closed yet
+recentWinRate(int lookback) =>
+    int counted = math.min(lookback, strategy.closedtrades)
+    int wins    = 0
+    if counted > 0
+        for i = strategy.closedtrades - counted to strategy.closedtrades - 1
+            wins += strategy.closedtrades.profit(i) > 0 ? 1 : 0
+    counted > 0 ? 100.0 * wins / counted : na
+
+// session and timing
+
+bool inSession = not na(time(timeframe.period, sessionRTH, timezone))
+
+// session open anchor: the inSession edge, or a calendar day change; the day
+// change fallback keeps the anchor (and VWAP) re anchoring on RTH only charts
+// where inSession[1] never goes false
+bool newSession = inSession and (not inSession[1] or timeframe.change("1D"))
+var int sessionOpenTime = na
+if newSession
+    sessionOpenTime := time
+float minutesSinceOpen = inSession and not na(sessionOpenTime) ? (time - sessionOpenTime) / 60000.0 : na
+
+// fill time clock: an order placed on a closed bar fills at the NEXT bar's
+// open, which is this bar's close time, so there is no lookahead
+int closeMinute = hour(time_close, timezone) * 60 + minute(time_close, timezone)
+
+// half day guard: true on the day's final regular hours bar whatever the actual
+// halt time, which matters for 13:00 ET early closes where no 15:5x bar exists
+bool isLastRegularBar = session.islastbar_regular
+
+// early close calendar: listed dates shift the cutoffs to 12:30 / 12:50 ET,
+// which restores the entry buffer (isLastRegularBar on its own cannot stop a
+// 12:50 armed market order filling at the final bar's open) and turns the
+// flatten into a NON immediate close_all that fills at a real pre halt next bar
+// open instead of the 13:00 halt print, which live would rest until the reopen
+var array<string> halfDayDates = str.split(str.replace_all(halfDayCSV, " ", ""), ",")
+bool halfDayToday = array.includes(halfDayDates, str.format_time(time, "yyyy-MM-dd", timezone))
+
+bool inNoEntryWindow = closeMinute >= (halfDayToday ? halfNoEntryMinute : noEntryMinute)
+bool flattenNow      = inSession and (closeMinute >= (halfDayToday ? halfFlattenMinute : flattenMinute) or isLastRegularBar)
+bool timeOK          = inSession and not isLastRegularBar and not inNoEntryWindow and not flattenNow
+
+bool newDay = timeframe.change("1D")
+
+// indicators
+
+float emaFast  = ta.ema(close, emaFastLength)
+float emaSlow  = ta.ema(close, emaSlowLength)
+float atrValue = ta.atr(atrLength)
+[diPlus, diMinus, adxValue] = ta.dmi(adxLength, adxLength)
+
+// prior bar Donchian channel: today's close has to beat YESTERDAY'S range
+float donchianUpper = ta.highest(high, donchianLength)[1]
+float donchianLower = ta.lowest(low, donchianLength)[1]
+
+// session anchored VWAP plus k stdev bands, using the v6 tuple overload
+[vwapValue, upperBand, lowerBand] = ta.vwap(hlc3, newSession, bandStdev)
+
+float recentHigh = ta.highest(high, extremeLookback)
+float recentLow  = ta.lowest(low, extremeLookback)
+
+// regime router
+
+float emaSepATR   = atrValue > 0 ? math.abs(emaFast - emaSlow) / atrValue : 0.0
+bool  trendRegime = adxValue > adxThreshold and emaSepATR >= emaSepThreshold
+
+bool orbEligible     = router == "ORB only"     or router == "Breakouts (ORB+Trend)" or (router == "Auto (regime)" and trendRegime)
+bool trendEligible   = router == "Trend only"   or router == "Breakouts (ORB+Trend)" or (router == "Auto (regime)" and trendRegime)
+bool meanRevEligible = router == "MeanRev only" or (router == "Auto (regime)" and not trendRegime)
+
+// ORB range build
+
+var float openRangeHigh  = na
+var float openRangeLow   = na
+var int   orbLongTries   = 0
+var int   orbShortTries  = 0
+var int   tradesToday    = 0
+var float dayStartEquity = na
+
+if newDay
+    openRangeHigh  := na
+    openRangeLow   := na
+    orbLongTries   := 0
+    orbShortTries  := 0
+    tradesToday    := 0
+    dayStartEquity := strategy.equity
+
+// daily loss guard: once today's P&L (realized plus open) reaches -guardUSD no
+// NEW entries go out until tomorrow, though open positions keep their stops and
+// targets; this exists for prop eval survival, where one bad day must never
+// threaten a trailing MLL
+bool guardTripped = guardUSD > 0 and not na(dayStartEquity) and strategy.equity - dayStartEquity <= -guardUSD
+
+bool inRangeWindow = inSession and not na(minutesSinceOpen) and minutesSinceOpen < openingRangeMinutes
+if inRangeWindow
+    openRangeHigh := na(openRangeHigh) ? high : math.max(openRangeHigh, high)
+    openRangeLow  := na(openRangeLow)  ? low  : math.min(openRangeLow, low)
+bool rangeLocked = inSession and not na(minutesSinceOpen) and minutesSinceOpen >= openingRangeMinutes and not na(openRangeHigh) and not na(openRangeLow)
+
+// trade state
+
+var string activeCore   = "—"   // the core that owns the open position; a regime flip never resets it
+var float  stopLevel    = na
+var float  tp1Level     = na    // 1R partial level for the breakout cores
+var float  runnerLevel  = na    // runner R multiple target (ORB); na means trail (TREND) or VWAP (MEANREV)
+var float  tradeRisk    = na    // points, entry to initial stop
+var bool   breakevenSet = false
+var bool   tp1Filled    = false
+
+// exit event (fully flat) detected through the closedtrades delta, so a same
+// bar fill and stop round trip is not missed; this runs BEFORE state is cleared
+bool justExited = strategy.position_size == 0 and strategy.closedtrades > nz(strategy.closedtrades[1])
+if justExited and isSignalMode and barstate.isconfirmed
+    string exitSide   = strategy.closedtrades.size(strategy.closedtrades - 1) > 0 ? "LONG" : "SHORT"
+    float  exitPrice  = strategy.closedtrades.exit_price(strategy.closedtrades - 1)
+    float  exitTarget = activeCore == "MEANREV" ? vwapValue : nz(runnerLevel)
+    alert(alertPayload("exit", exitSide, exitPrice, nz(stopLevel), exitTarget, contractsForRisk(math.max(nz(tradeRisk), syminfo.mintick))), alert.freq_once_per_bar_close)
+
+// flat: clear the leftovers so the signal blocks start from a clean slate
+if strategy.position_size == 0
+    activeCore   := "—"
+    stopLevel    := na
+    tp1Level     := na
+    runnerLevel  := na
+    tradeRisk    := na
+    breakevenSet := false
+    tp1Filled    := false
+
+// entry signals
+//
+// all three cores share one position slot: an entry requires flat, and the else
+// if cascade guarantees at most one entry order per bar, priority ORB then
+// Trend then MeanRev; signals use confirmed closes only and fills land at the
+// next bar open
+
+bool isFlat = strategy.position_size == 0
+
+bool orbWindowOK    = rangeLocked and closeMinute <= orbCutoffMinute
+bool orbLongSignal  = orbEligible and orbWindowOK and close > openRangeHigh and orbLongTries < orbTriesPerSide
+bool orbShortSignal = orbEligible and orbWindowOK and close < openRangeLow and orbShortTries < orbTriesPerSide
+
+bool trendLongSignal  = trendEligible and emaFast > emaSlow and close > donchianUpper
+bool trendShortSignal = trendEligible and emaFast < emaSlow and close < donchianLower
+
+// the not na(atrValue) guard matters because the mean reversion stop is ATR
+// buffered: during indicator warmup (the first hour or so of chart history,
+// where an na ADX also defeats the regime gate) a band re entry could otherwise
+// arm with an na stop, which is a naked VWAP limit exit
+bool bandsReady         = not na(upperBand) and not na(upperBand[1]) and not na(lowerBand) and not na(lowerBand[1])
+bool meanRevTimeOK      = not na(minutesSinceOpen) and minutesSinceOpen >= meanRevSkipMinutes and closeMinute < meanRevCutoffMinute
+bool backInside         = bandsReady and close < upperBand and close > lowerBand
+bool meanRevLongSignal  = meanRevEligible and meanRevTimeOK and bandsReady and not na(atrValue) and close[1] < lowerBand[1] and backInside
+bool meanRevShortSignal = meanRevEligible and meanRevTimeOK and bandsReady and not na(atrValue) and close[1] > upperBand[1] and backInside
+
+string pendingSide = na
+string pendingCore = na
+
+if timeOK and isFlat and not guardTripped
+    if orbLongSignal
+        pendingCore := "ORB"
+        pendingSide := "LONG"
+        stopLevel   := openRangeLow                 // classic ORB: the opposite side of the range
+        tradeRisk   := math.max(close - stopLevel, syminfo.mintick)
+        tp1Level    := close + tradeRisk
+        runnerLevel := close + runnerRMultiple * tradeRisk
+        orbLongTries += 1
+    else if orbShortSignal
+        pendingCore := "ORB"
+        pendingSide := "SHORT"
+        stopLevel   := openRangeHigh
+        tradeRisk   := math.max(stopLevel - close, syminfo.mintick)
+        tp1Level    := close - tradeRisk
+        runnerLevel := close - runnerRMultiple * tradeRisk
+        orbShortTries += 1
+    else if trendLongSignal
+        pendingCore := "TREND"
+        pendingSide := "LONG"
+        stopLevel   := close - atrValue * stopATRMult
+        tradeRisk   := math.max(close - stopLevel, syminfo.mintick)
+        tp1Level    := close + tradeRisk
+        runnerLevel := na                           // the runner is managed by the chandelier trail
+    else if trendShortSignal
+        pendingCore := "TREND"
+        pendingSide := "SHORT"
+        stopLevel   := close + atrValue * stopATRMult
+        tradeRisk   := math.max(stopLevel - close, syminfo.mintick)
+        tp1Level    := close - tradeRisk
+        runnerLevel := na
+    else if meanRevLongSignal
+        pendingCore := "MEANREV"
+        pendingSide := "LONG"
+        stopLevel   := recentLow - atrValue * meanRevStopATRMult
+        tradeRisk   := math.max(close - stopLevel, syminfo.mintick)
+        tp1Level    := na                           // the target is the moving VWAP
+        runnerLevel := na
+    else if meanRevShortSignal
+        pendingCore := "MEANREV"
+        pendingSide := "SHORT"
+        stopLevel   := recentHigh + atrValue * meanRevStopATRMult
+        tradeRisk   := math.max(stopLevel - close, syminfo.mintick)
+        tp1Level    := na
+        runnerLevel := na
+
+bool armed      = not na(pendingSide)
+bool armedLong  = armed and pendingSide == "LONG"
+bool armedShort = armed and pendingSide == "SHORT"
+
+// the entry order and its protective exit go out in the SAME block, so the
+// position is never naked
+if armed
+    activeCore   := pendingCore
+    breakevenSet := false
+    tp1Filled    := false
+    string entryID = armedLong ? "Long" : "Short"
+    strategy.entry(entryID, armedLong ? strategy.long : strategy.short, comment = pendingCore + " " + pendingSide)
+    if pendingCore == "MEANREV"
+        strategy.exit("MR", from_entry = entryID, limit = vwapValue, stop = stopLevel, comment_profit = "VWAP target", comment_loss = "MR stop")
+    else
+        strategy.exit("RUN", from_entry = entryID, qty_percent = 100, limit = runnerLevel, stop = stopLevel, comment_profit = "Runner target", comment_loss = "Stop")
+    if isSignalMode and barstate.isconfirmed
+        float armedTarget = pendingCore == "MEANREV" ? vwapValue : pendingCore == "TREND" ? tp1Level : runnerLevel
+        alert(alertPayload("entry", pendingSide, close, stopLevel, armedTarget, contractsForRisk(math.abs(close - stopLevel))), alert.freq_once_per_bar_close)
+
+// fill bar: re anchor the levels to the real fill price
+bool justFilled = strategy.position_size != 0 and strategy.position_size[1] == 0
+if justFilled
+    tradesToday += 1
+    float fillPrice = strategy.position_avg_price
+    int   fillDir   = strategy.position_size > 0 ? 1 : -1
+    if activeCore == "TREND"
+        stopLevel := fillPrice - fillDir * atrValue * stopATRMult
+    tradeRisk := math.max(math.abs(fillPrice - stopLevel), syminfo.mintick)
+    if activeCore != "MEANREV"
+        tp1Level := fillPrice + fillDir * tradeRisk
+        if activeCore == "ORB"
+            runnerLevel := fillPrice + fillDir * runnerRMultiple * tradeRisk
+
+// a same bar fill and exit round trip still counts as a trade
+if strategy.position_size == 0 and strategy.position_size[1] == 0 and strategy.closedtrades > nz(strategy.closedtrades[1])
+    tradesToday += 1
+
+// in trade management
+//
+// keyed on activeCore alone, so a regime or router flip mid trade cannot orphan
+// or reset these exits; entries are flat gated, so nothing resets the ratchets
+
+int positionDir = strategy.position_size > 0 ? 1 : strategy.position_size < 0 ? -1 : 0
+if positionDir != 0
+    float avgPrice = strategy.position_avg_price
+    string entryID = positionDir > 0 ? "Long" : "Short"
+    if activeCore == "MEANREV"
+        // the limit follows the moving VWAP magnet while the stop stays frozen at entry
+        strategy.exit("MR", from_entry = entryID, limit = vwapValue, stop = stopLevel, comment_profit = "VWAP target", comment_loss = "MR stop")
+    else
+        // breakeven ratchet at 1R on a confirmed bar extreme touch; it does NOT
+        // set tp1Filled, because on the fill bar no TP1 limit is working yet
+        // (this block first runs at that bar's close) so a 1R touch there fills
+        // nothing, and only the partial fill detector below retires TP1;
+        // re issuing after a touch is safe, since the limit either fills at 1R
+        // or better on the next open, or rests at 1R
+        if not breakevenSet and (positionDir > 0 ? high >= avgPrice + tradeRisk : low <= avgPrice - tradeRisk)
+            breakevenSet := true
+            stopLevel    := positionDir > 0 ? math.max(stopLevel, avgPrice) : math.min(stopLevel, avgPrice)
+        // chandelier trail for the TREND runner: a one way ratchet that never loosens
+        if activeCore == "TREND"
+            stopLevel := positionDir > 0 ? math.max(stopLevel, high - atrValue * trailATRMult) : math.min(stopLevel, low + atrValue * trailATRMult)
+        // partial fill detection for multi contract positions; this is the SOLE setter of tp1Filled
+        if strategy.position_size[1] != 0 and math.abs(strategy.position_size) < math.abs(strategy.position_size[1])
+            tp1Filled := true
+        // 50 percent off at 1R, only placed when the position can actually split
+        // (2 contracts or more) to avoid whole position rounding on the 1 lot
+        // default, where the breakeven ratchet already provides the 1R protection
+        //
+        // while TP1 is working it owns 50 percent of the position, so RUN has to
+        // shrink to the other 50; with RUN claiming 100 the exit quantity
+        // allocator (first come, capped at position size) starves TP1 to ZERO
+        // contracts and the partial silently never exists, confirmed empirically
+        // when qty 2 backtests produced trade counts identical to qty 1 until
+        // this was fixed
+        bool tp1Active = useTP1 and not tp1Filled and math.abs(strategy.position_size) >= 2
+        // RUN is re issued FIRST: shrinking its reservation from 100 to 50
+        // releases contracts before TP1 claims them, so the split takes effect
+        // the same bar no matter when the emulator recomputes reservations
+        strategy.exit("RUN", from_entry = entryID, qty_percent = tp1Active ? 50 : 100, limit = runnerLevel, stop = stopLevel, comment_profit = "Runner target", comment_loss = breakevenSet ? "BE/trail stop" : "Stop")
+        if tp1Active
+            strategy.exit("TP1", from_entry = entryID, qty_percent = 50, limit = tp1Level, stop = stopLevel, comment_profit = "TP1 (1R)", comment_loss = "Stop")
+
+// EOD flatten and backstops
+//
+// 15:55 ET on normal days, 12:50 ET on listed early close dates where
+// isLastRegularBar is still false, so close_all is NON immediate and fills at
+// the next bar's open the way it would live; the isLastRegularBar "immediately"
+// path is only the last resort backstop for UNLISTED truncations, and out of
+// session catches whatever is left
+
+if flattenNow
+    strategy.cancel_all()
+if strategy.position_size != 0 and (flattenNow or not inSession)
+    strategy.cancel_all()
+    strategy.close_all(comment = "EOD/backstop flat", immediately = isLastRegularBar or not inSession)
+
+// dashboard
+
+color colorBackground = #0d1117
+color colorFrame      = #30363d
+color colorText       = #c9d1d9
+color colorDim        = #8b949e
+color colorPositive   = #00E5FF   // user palette: aqua/cyan for positive, long, on target
+color colorNegative   = #55555A   // user palette: dark grey for negative, short, stop; capped above
+                                  // true almost black, since the panel bg is #0d1117 and darker text vanishes
+color colorAmber      = #d29922
+
+//@function writes one label/value row into the dashboard table
+//@param tbl the table to write into
+//@param row row index
+//@param labelText left column text
+//@param valueText right column text
+//@param valueColor right column foreground
+//@param bgColor right column background
+//@param textSize numeric pt size; 11 for context rows, 12 for risk, 13 for signal and levels
+drawCell(table tbl, int row, string labelText, string valueText, color valueColor, color bgColor, int textSize = 13) =>
+    table.cell(tbl, 0, row, labelText, text_color = colorDim, text_halign = text.align_left, text_size = size.small, bgcolor = colorBackground)
+    table.cell(tbl, 1, row, valueText, text_color = valueColor, text_halign = text.align_right, text_size = textSize, bgcolor = bgColor)
+
+//@function thin spacer row separating dashboard sections
+//@param tbl the table to write into
+//@param row row index
+//@param textSize numeric pt height; 7 reads as a section gap, smaller is thinner, top padding uses 3
+drawSpacer(table tbl, int row, int textSize = 7) =>
+    table.cell(tbl, 0, row, " ", text_size = textSize, bgcolor = colorBackground)
+    table.cell(tbl, 1, row, " ", text_size = textSize, bgcolor = colorBackground)
+
+// the position is a HARDCODED const, identical to the PanelTest pattern that
+// was proven to render; the input driven position (removed in v10) is the prime
+// suspect in the panel never showing, since the table worked before that input
+// existed and was never seen again after, across four unrelated refactors
+//
+// the dashboard renders UNCONDITIONALLY: no mode, input or state can hide it,
+// and mode only controls alert emission
+//
+// rows: 0 spacer (top padding), 1 header, 2 spacer, 3 to 5 context, 6 spacer,
+// 7 SIGNAL hero, 8 spacer, 9 to 13 levels and risk, 14 spacer, 15 to 17 session
+// and stats, 18 warning, 19 bottom padding
+//
+// border_width 0 means no inner grid lines, so spacer rows read as clean gaps
+// instead of empty bordered cells
+var table dashboard = table.new(position.middle_left, 2, 20, bgcolor = colorBackground, frame_color = colorFrame, frame_width = 1, border_color = colorFrame, border_width = 0)
+
+// islastconfirmedhistory is the load time render trigger: STRATEGIES, unlike
+// indicators, do not execute the islast block at chart load, only at the next
+// realtime bar CLOSE, which on an hourly chart can be 59 minutes away; this was
+// the entire "panel never shows" saga, where the table existed but its cells
+// were never written until an hourly close happened to land while watching
+if barstate.islast or barstate.islastconfirmedhistory
+    bool inPosition = strategy.position_size != 0
+    // signal cell
+    string signalText = "FLAT — scanning"
+    color  signalBG   = color.new(color.gray, 60)
+    color  signalFG   = colorText
+    if strategy.position_size > 0
+        signalText := "IN LONG since " + str.format_time(strategy.opentrades.entry_time(0), "HH:mm", timezone)
+        signalBG   := color.new(colorPositive, 55)
+    else if strategy.position_size < 0
+        signalText := "IN SHORT since " + str.format_time(strategy.opentrades.entry_time(0), "HH:mm", timezone)
+        signalBG   := color.new(colorNegative, 55)
+    else if armedLong
+        signalText := "LONG @ " + formatPrice(close)
+        signalBG   := color.new(colorPositive, 30)
+    else if armedShort
+        signalText := "SHORT @ " + formatPrice(close)
+        signalBG   := color.new(colorNegative, 30)
+    // risk row; the scanning fallback estimates with the trend ATR stop
+    float  shownRisk = inPosition ? tradeRisk : armed ? math.abs(close - stopLevel) : atrValue * stopATRMult
+    int    shownQty  = contractsForRisk(shownRisk)
+    string riskText  = str.format("{0,number,#.##} pts · ${1,number,#}/ct · {2,number,#} ct", shownRisk, shownRisk * syminfo.pointvalue, shownQty)
+    // session, levels, stats
+    string sessionText = not inSession ? "CLOSED" : guardTripped ? "GUARD HIT — done for today" : flattenNow ? (halfDayToday ? "FLATTEN (half-day 12:50)" : "FLATTEN (15:55 / last bar)") : (inNoEntryWindow or isLastRegularBar) ? "RTH — no-entry window" : "RTH — entries allowed"
+    // core row: the owning core when armed or in a trade, otherwise a live eligibility readout
+    string coreText = activeCore == "ORB" ? "ORB breakout" : activeCore == "TREND" ? "Donchian trend" : activeCore == "MEANREV" ? "VWAP mean-rev" : ""
+    coreText := inPosition ? coreText + " (managing)" : armed ? coreText + " (armed)" : ""
+    if coreText == ""
+        string eligible = orbEligible and orbWindowOK and timeOK ? "ORB" : ""
+        eligible := trendEligible and timeOK ? (eligible == "" ? "Donchian" : eligible + "+Donchian") : eligible
+        eligible := meanRevEligible and meanRevTimeOK and timeOK ? (eligible == "" ? "MeanRev" : eligible + "+MeanRev") : eligible
+        coreText := eligible == "" ? "— none eligible" : eligible + " (eligible)"
+    bool   showLevels  = inPosition or armed
+    string target1Text = showLevels ? formatPrice(activeCore == "MEANREV" ? vwapValue : tp1Level) : "—"
+    string target2Text = showLevels ? (na(runnerLevel) ? (activeCore == "TREND" ? "trail" : "—") : formatPrice(runnerLevel)) : "—"
+    float  winRate     = recentWinRate(20)
+    string winRateText = na(winRate) ? "n/a (0 closed)" : str.format("{0,number,#.#}% of last {1,number,#}", winRate, math.min(20, strategy.closedtrades))
+    color  winRateColor = na(winRate) ? colorDim : winRate >= 65 ? colorPositive : colorText
+    // table visibility is controlled natively through the strategy gear, Style, "Tables"
+    var bool dashboardBuilt = false
+    if not dashboardBuilt
+        dashboardBuilt := true
+        drawSpacer(dashboard, 0, 2)
+        table.cell(dashboard, 0, 1, "Algorithm Test v2026.06.12", text_color = colorPositive, text_halign = text.align_left, text_size = 11, bgcolor = colorBackground)
+        table.cell(dashboard, 1, 1, mode + " mode", text_color = colorDim, text_halign = text.align_right, text_size = 11, bgcolor = colorBackground)
+        drawSpacer(dashboard, 2)
+        drawSpacer(dashboard, 6)
+        drawSpacer(dashboard, 8)
+        drawSpacer(dashboard, 14)
+        drawSpacer(dashboard, 19, 2)
+    drawCell(dashboard, 3, "SYMBOL", syminfo.ticker + " · " + presetName + " preset", colorText, colorBackground, 11)
+    drawCell(dashboard, 4, "REGIME", (trendRegime ? "TREND" : "RANGE") + " · " + router, trendRegime ? colorPositive : colorAmber, colorBackground, 11)
+    drawCell(dashboard, 5, "ACTIVE CORE", coreText, colorText, colorBackground, 11)
+    // signal hero row, with a colour coded background
+    table.cell(dashboard, 0, 7, "SIGNAL", text_color = colorDim, text_halign = text.align_left, text_size = size.small, bgcolor = colorBackground)
+    table.cell(dashboard, 1, 7, signalText, text_color = signalFG, text_halign = text.align_right, text_size = 12, bgcolor = signalBG)
+    // level rows; the value colours match the chart level lines
+    drawCell(dashboard, 9, "ENTRY", inPosition ? formatPrice(strategy.position_avg_price) : armed ? formatPrice(close) + " (next open)" : "—", #E0B0FF, colorBackground)
+    drawCell(dashboard, 10, "STOP", showLevels ? formatPrice(stopLevel) : "—", colorNegative, colorBackground)
+    drawCell(dashboard, 11, "TARGET 1", target1Text, color.aqua, colorBackground)
+    drawCell(dashboard, 12, "TARGET 2", target2Text, color.aqua, colorBackground)
+    drawCell(dashboard, 13, "RISK", riskText, colorText, colorBackground, 11)
+    drawCell(dashboard, 15, "SESSION", sessionText, inSession ? colorText : colorDim, colorBackground, 11)
+    drawCell(dashboard, 16, "TRADES TODAY", str.tostring(tradesToday), colorText, colorBackground, 11)
+    drawCell(dashboard, 17, "WIN RATE (20)", winRateText + " · target 65%", winRateColor, colorBackground, 11)
+    if unknownRoot
+        drawCell(dashboard, 18, "WARNING", "Root '" + syminfo.root + "' unknown — NQ preset fallback", colorAmber, colorBackground)
+    // HUD label: a second body for the panel on the CHART layer (labels), which
+    // renders reliably even when TradingView's table layer glitches client side,
+    // where the table draws once then is lost on refresh or appears "under" the
+    // canvas; it mirrors the vital rows, so toggle it off once the table proves stable
+    if showHudLabel
+        string hudText = "Algorithm Test v2026.06.12 — " + signalText
+          + "\nENTRY " + (inPosition ? formatPrice(strategy.position_avg_price) : armed ? formatPrice(close) : "—")
+          + "  STOP " + (showLevels ? formatPrice(stopLevel) : "—")
+          + "\nT1 " + target1Text + "  T2 " + target2Text
+          + "\n" + riskText
+          + "\n" + sessionText + " · trades " + str.tostring(tradesToday) + " · WR " + winRateText
+        var label hudLabel = na
+        label.delete(hudLabel)
+        hudLabel := label.new(bar_index + 3, close, hudText, xloc = xloc.bar_index, yloc = yloc.price, color = color.new(colorBackground, 12), style = label.style_label_left, textcolor = colorText, size = size.normal, textalign = text.align_left)
+
+// plots
+
+bool showOpenRange = rangeLocked and inSession
+
+// the context plots stay in the pane but off the price scale and status line,
+// so only the live signal levels below may stamp the axis
+plot(emaFast, "Fast EMA", color = color.new(color.orange, 50), display = display.pane + display.data_window)
+plot(emaSlow, "Slow EMA", color = color.new(color.blue, 50), display = display.pane + display.data_window)
+plot(vwapValue, "Session VWAP", color = color.new(color.yellow, 10), linewidth = 2, display = display.pane + display.data_window)
+plotUpperBand = plot(upperBand, "VWAP upper band", color = color.new(color.red, 60), display = display.pane + display.data_window)
+plotLowerBand = plot(lowerBand, "VWAP lower band", color = color.new(color.teal, 60), display = display.pane + display.data_window)
+fill(plotUpperBand, plotLowerBand, color = color.new(color.gray, 96), title = "MR fade zone")
+plot(showOpenRange ? openRangeHigh : na, "OR high", color = color.new(color.teal, 0), style = plot.style_linebr, display = display.pane + display.data_window)
+plot(showOpenRange ? openRangeLow : na, "OR low", color = color.new(color.orange, 0), style = plot.style_linebr, display = display.pane + display.data_window)
+
+// live TREND core trigger lines: a bar CLOSE beyond these arms the next entry,
+// and they stay visible while scanning so "where would it buy or sell next" is
+// always on the chart; pane only, so they never stamp the price axis
+plot(inSession ? donchianUpper : na, "Trend buy trigger (Donchian high)", color = color.new(#E0B0FF, 65), style = plot.style_linebr, display = display.pane + display.data_window)
+plot(inSession ? donchianLower : na, "Trend sell trigger (Donchian low)", color = color.new(#E0B0FF, 65), style = plot.style_linebr, display = display.pane + display.data_window)
+
+// signal levels use NO plot(): plot based price scale labels proved impossible
+// to suppress reliably across client setups, where stale labels survived both
+// na values AND transparent colours, so the levels are drawn EXCLUSIVELY as
+// line objects (the rays below), created when a signal arms or a position opens
+// and deleted the moment neither is true; an object either exists or it does
+// not, so there is nothing left to linger
+bool  levelsOn    = showLevelLines and (positionDir != 0 or armed)
+float lineEntry   = not levelsOn ? na : positionDir != 0 ? strategy.position_avg_price : close
+float lineStop    = levelsOn ? stopLevel : na
+float lineTarget1 = not levelsOn ? na : activeCore == "MEANREV" ? vwapValue : tp1Level
+float lineTarget2 = levelsOn ? runnerLevel : na
+
+// live level rays
+//
+// horizontal rays extended to the price scale while a signal is armed or a
+// position is open, the live overlay sitting on top of the plot() historical
+// record; anchored at the arming bar with coordinates refreshed only on
+// barstate.islast, and flat with no signal (or showLevelLines off) deletes
+// every ray so there are zero leftovers
+
+var int rayAnchor = na
+if armed
+    rayAnchor := bar_index
+else if positionDir == 0
+    rayAnchor := na
+
+//@function creates, moves or deletes one level ray
+//@param existing the ray from the previous bar, may be na
+//@param anchorX bar index the ray starts from
+//@param price the level, or na to delete
+//@param lineColor ray colour
+//@param lineStyle ray style
+//@returns the live ray, or an na line when deleted
+updateRay(line existing, int anchorX, float price, color lineColor, string lineStyle) =>
+    line ray = existing
+    int  endX = math.max(bar_index, anchorX + 1)
+    if na(price)
+        line.delete(ray)
+        ray := line(na)
+    else
+        if na(ray)
+            ray := line.new(anchorX, price, endX, price, xloc = xloc.bar_index, extend = extend.right, color = lineColor, style = lineStyle, width = 2)
+        line.set_xy1(ray, anchorX, price)
+        line.set_xy2(ray, endX, price)
+    ray
+
+var line rayEntry   = na
+var line rayStop    = na
+var line rayTarget1 = na
+var line rayTarget2 = na
+if not levelsOn
+    line.delete(rayEntry)
+    line.delete(rayStop)
+    line.delete(rayTarget1)
+    line.delete(rayTarget2)
+    rayEntry   := line(na)
+    rayStop    := line(na)
+    rayTarget1 := line(na)
+    rayTarget2 := line(na)
+else if barstate.islast or barstate.islastconfirmedhistory
+    int anchorX = nz(rayAnchor, bar_index)
+    rayEntry   := updateRay(rayEntry,   anchorX, lineEntry,   color.new(#E0B0FF, 0), line.style_solid)
+    rayStop    := updateRay(rayStop,    anchorX, lineStop,    color.new(#1C1C1E, 0), line.style_solid)
+    rayTarget1 := updateRay(rayTarget1, anchorX, lineTarget1, color.new(color.aqua, 0), line.style_solid)
+    rayTarget2 := updateRay(rayTarget2, anchorX, lineTarget2, color.new(color.aqua, 40), line.style_dashed)
+
+// visibility controlled natively through the strategy gear, Style, "Outside RTH"
+bgcolor(not inSession ? color.new(color.gray, 88) : na, title = "Outside RTH")

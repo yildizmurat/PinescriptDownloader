@@ -1,0 +1,1516 @@
+// <<<DEV-ONLY>>>
+//@version=6
+indicator("SAR core · dev harness", overlay = false, max_bars_back = 500)
+// <<<END-DEV-ONLY>>>
+
+// =============================================================================
+//  SAR SWING TRADING SYSTEM  ·  src/core.pine
+//
+//  SINGLE SOURCE OF TRUTH for every piece of setup math. The dashboard, the
+//  strategy and the screener are thin hosts: they fetch data, call into here,
+//  and render. No scoring logic may be duplicated outside this file.
+//
+//  This file is a FRAGMENT, not a standalone script. `python build.py` strips
+//  the <<<DEV-ONLY>>> blocks and splices what is left into each host template
+//  at its `// <<<CORE>>>` marker. The DEV-ONLY blocks exist only so this file
+//  can be pasted straight into the TradingView editor for a syntax check.
+//
+//  ---------------------------------------------------------------------------
+//  TWO INVARIANTS THAT EVERYTHING ELSE RELIES ON
+//  ---------------------------------------------------------------------------
+//  1. THE BASE IS MEASURED FROM BAR 1 BACK. Bar 0 (the live/most recent bar) is
+//     used ONLY for the trigger (distToPivot / breakout). Every base-quality
+//     component -- pivot location, structure, contraction, volume dry-up,
+//     tightness -- reads offsets 1..N. Consequences, both wanted:
+//       * the score does not flicker while the current bar is still forming;
+//       * a breakout bar's own wide range/huge volume cannot destroy the very
+//         base-quality score that made it tradeable.
+//
+//  2. CORE NEVER CALLS request.*(). Call-count budgeting belongs to the hosts,
+//     which each live under a different platform cap (40 for a chart indicator,
+//     5 for the Pine Screener). Anything needing another symbol's data is a
+//     FUNCTION PARAMETER here. This is also why the benchmark comparison and
+//     the final score are computed by sarFinalize()/sarConviction() in the
+//     CHART context rather than inside sarAnalyze(): variables referenced
+//     inside a request.security() expression are re-evaluated in the requested
+//     symbol's context, so a benchmark value passed in there would be wrong.
+//  ---------------------------------------------------------------------------
+//
+//  500-BAR BUDGET (Pine Screener calculates only the last 500 bars):
+//      deepest history touched = max(200 SMA + slope 5, RS 6M = 126,
+//                                    base 25 + thrust 40 + pivot 2 = 67) = 205
+//  Input maxvals are chosen so the worst case stays under 500. Scans are
+//  additionally hard-clamped to SAR_SCAN_CAP.
+// =============================================================================
+
+
+// =============================================================================
+//  SECTION 0 · HARD CAPS AND INTERNAL CONSTANTS
+// =============================================================================
+
+// Deepest bar offset any base/thrust scan may reach. Loop bounds are clamped to
+// this, and the history buffers are warmed at exactly this offset.
+int SAR_SCAN_CAP = 150
+// Deepest bar offset the relative-strength lookback may reach.
+int SAR_RS_CAP   = 200
+
+// Intra-component sub-weights. Deliberately NOT inputs: they shape a factor's
+// internals rather than gate a decision, and exposing them would push the
+// settings panel past usability. Edit here; log the change in CHANGELOG.md.
+float SAR_MA_ORD_10_20   = 0.50   // credit for 10 SMA > 20 SMA
+float SAR_MA_ORD_20_50   = 0.25   // credit for 20 SMA > 50 SMA
+float SAR_MA_ORD_50_200  = 0.25   // credit for 50 SMA > 200 SMA
+float SAR_MA_INC_10      = 0.40   // incline credit share, 10 SMA
+float SAR_MA_INC_20      = 0.30   // incline credit share, 20 SMA
+float SAR_MA_INC_50      = 0.20   // incline credit share, 50 SMA
+float SAR_MA_INC_200     = 0.10   // incline credit share, 200 SMA
+float SAR_STRUCT_HIGH_W  = 0.50   // swing structure: lower-highs half
+
+
+// =============================================================================
+//  SECTION 1 · INPUTS  (every threshold in the system lives here)
+// =============================================================================
+
+string G_BM  = "Benchmark & Regime"
+string G_ELG = "Eligibility Gates"
+string G_SET = "Setup Gate (hard AND)"
+string G_GEO = "Base & Thrust Geometry"
+string G_THR = "Factor · Thrust"
+string G_MAS = "Factor · MA Stack"
+string G_PBK = "Factor · Pullback Location"
+string G_CTR = "Factor · Contraction"
+string G_STR = "Factor · Swing Structure"
+string G_VOL = "Factor · Volume Dry-Up"
+string G_TGT = "Factor · Tightness"
+string G_RS  = "Factor · Relative Strength"
+string G_WGT = "Conviction Weights & Toggles"
+
+// --- Benchmark & regime ------------------------------------------------------
+// input.string, NOT input.symbol: the Pine Screener silently ignores
+// input.symbol() / input.timeframe() / input.time().
+sarBenchSym    = input.string("NASDAQ:IXIC", "Benchmark ticker", group = G_BM, tooltip = "Plain string, not input.symbol() -- the Pine Screener ignores input.symbol().")
+sarRegimeFast  = input.int(10, "Regime fast SMA", minval = 2, maxval = 100, group = G_BM)
+sarRegimeSlow  = input.int(20, "Regime slow SMA", minval = 3, maxval = 200, group = G_BM)
+sarUseRegime   = input.bool(true, "Regime gate ON", group = G_BM, tooltip = "OFF = regime never damps the score. Lets you measure whether the gate helps or just shrinks the sample.")
+sarRegimeOffF  = input.float(0.50, "Score x factor when regime OFF", minval = 0.0, maxval = 1.0, step = 0.05, group = G_BM)
+
+// --- Eligibility gates -------------------------------------------------------
+sarMinPrice    = input.float(1.0, "Min price ($)", minval = 0.0, step = 0.25, group = G_ELG)
+sarMinAdrPct   = input.float(5.0, "Min ADR%", minval = 0.0, step = 0.1, group = G_ELG)
+sarAdrLen      = input.int(20, "ADR length (bars)", minval = 2, maxval = 100, group = G_ELG)
+sarMinDolVolM  = input.float(3.5, "Min 20d avg $ volume (millions)", minval = 0.0, step = 0.1, group = G_ELG)
+sarDolVolLen   = input.int(20, "$ volume length (bars)", minval = 2, maxval = 100, group = G_ELG)
+
+// --- Setup gate --------------------------------------------------------------
+// The five setup rules as a HARD CONJUNCTION, separate from the conviction
+// score. This exists because scoring alone does not filter: `baseValid` only
+// asserts that the 25-bar high did not occur in the last few bars, which is true
+// of ~88% of bars in any series, and the five rules were previously expressed
+// ONLY as continuous factor scores blended into one number. A weak pullback
+// could be paid for by strong relative strength and the setup still "existed".
+//
+// Each condition is separately switchable and separately thresholded so its
+// contribution can be measured rather than assumed -- the hosts render a
+// per-condition funnel from sarSetupConditions().
+sarUseSetupGate    = input.bool(true, "Setup gate ON (AND the five rules)", group = G_SET, tooltip = "OFF reverts to the old behaviour: a base 'exists' whenever a pivot has enough bars after it, and only the conviction score separates good from bad.")
+sarGateOnThrust    = input.bool(true, "Require · thrust reaches the minimum", group = G_SET, tooltip = "Spec rule 1.")
+sarGateOnMaInc     = input.bool(true, "Require · fast AND mid SMA inclining", group = G_SET, inline = "gmi", tooltip = "Spec rule 2, tested directly rather than through the blended MA-stack score, which perfect stack ORDER alone could satisfy with flat MAs.")
+sarGateMinIncline  = input.float(0.0, "", minval = 0.0, maxval = 1.0, step = 0.05, group = G_SET, inline = "gmi")
+sarGateOnPullback  = input.bool(true, "Require · pullback score at least", group = G_SET, inline = "gpb", tooltip = "Spec rule 3, location half: how close the base low sits to the 10/20 band.")
+sarGateMinPullback = input.float(0.50, "", minval = 0.0, maxval = 1.0, step = 0.05, group = G_SET, inline = "gpb")
+sarGateOnContract  = input.bool(false, "Require · contraction score at least", group = G_SET, inline = "gct", tooltip = "OFF by default. Contraction was demoted from a hard gate to a weighted scorer: measured on 180 gate-reaching bars it rejected 92% of candidates on a signal indistinguishable from noise (median 0.90 against a null model that reads 1.00 with an IQR of 0.17). It still contributes to the conviction score at its weight. 0.72 with the current ramp reproduces the old cutoff of r <= 0.65 exactly, so switching this back on restores the previous behaviour.")
+sarGateMinContract = input.float(0.72, "", minval = 0.0, maxval = 1.0, step = 0.01, group = G_SET, inline = "gct")
+sarGateOnVolDry    = input.bool(false, "Require · volume dry-up at least", group = G_SET, inline = "gvd", tooltip = "OFF by default, demoted on the same evidence as contraction: measured against its own null model the dollar-volume ratio's median was 0.88 where it needed to clear 0.44 to be more than noise. It still contributes to the conviction score at its weight. Spec rule 4; 0.50 means base dollar volume is at most ~70% of the thrust leg's.")
+sarGateMinVolDry   = input.float(0.50, "", minval = 0.0, maxval = 1.0, step = 0.05, group = G_SET, inline = "gvd")
+sarGateOnStructure = input.bool(false, "Require · swing structure at least", group = G_SET, inline = "gst", tooltip = "Spec rule 3, shape half. OFF by default: a flat base already scores 0.85, so this is the least binding of the six and mostly rejects downtrends the other rules catch anyway.")
+sarGateMinStructure = input.float(0.50, "", minval = 0.0, maxval = 1.0, step = 0.05, group = G_SET, inline = "gst")
+
+// --- Base & thrust geometry --------------------------------------------------
+sarBaseMax     = input.int(25, "Base: max bars since pivot high", minval = 3, maxval = 60, group = G_GEO, tooltip = "How far back to hunt for the consolidation high. Bar 0 is excluded by design.")
+sarBaseMin     = input.int(3,  "Base: min bars of consolidation", minval = 2, maxval = 30, group = G_GEO)
+sarThrustWinMin = input.int(5,  "Thrust: min bars back from pivot", minval = 2, maxval = 40, group = G_GEO)
+sarThrustWinMax = input.int(40, "Thrust: max bars back from pivot", minval = 5, maxval = 80, group = G_GEO)
+sarThrustMinBars = input.int(3, "Thrust: min leg length (bars)", minval = 2, maxval = 40, group = G_GEO)
+// --- coiling (within-base trend), DIAGNOSTIC ONLY ---------------------------
+// A two-window RATIO compares levels. "Higher lows and lower highs" is a TREND
+// ACROSS the base bars -- a different shape, and one a ratio cannot see: a base
+// can coil hard while its average range still matches the thrust leg's.
+//
+// These two are the measured null IQRs at a 10-bar base, from 20 000 random
+// bases with CONSTANT true volatility. Slope noise scales as n^-1.5 (verified:
+// IQR 0.0379 / 0.0185 / 0.0094 at n = 10 / 16 / 25, against a predicted ratio of
+// 2.02 and 1.95), so each sample is divided by its own base length's null scale
+// and reported as a z-like number. That makes the signal bar a constant -2
+// regardless of how long the base is.
+sarCoilNullRange = input.float(0.0379, "Coil null IQR: range slope @10 bars", minval = 0.0001, step = 0.001, group = G_GEO, tooltip = "Measured, not chosen. Change only if the measurement is redone.")
+sarCoilNullEnv   = input.float(0.0410, "Coil null IQR: envelope @10 bars", minval = 0.0001, step = 0.001, group = G_GEO)
+sarFwdBars1    = input.int(10, "Pooled panel: forward window A (bars)", minval = 1, maxval = 60, group = G_GEO, inline = "fwd", tooltip = "Diagnostics only, never read by any gate, score or order. THREE windows because the holding period is not 20 bars by construction -- the strategy holds until a close below the 10 SMA, which is often longer. If the median move rises with the window, the horizon was the problem and not the setup. Window B is the one the slice table conditions on.")
+sarFwdBars2    = input.int(20, "B", minval = 1, maxval = 60, group = G_GEO, inline = "fwd")
+sarFwdBars3    = input.int(40, "C", minval = 1, maxval = 60, group = G_GEO, inline = "fwd")
+sarExitUseVolGate = input.bool(true, "Exit-rule sim: require the breakout volume gate", group = G_GEO, tooltip = "Which signal the exit-rule simulator enters on. ON = the volume-confirmed trigger (sarBreakVolMlt), the strategy's own Daily entry. OFF = the raw pivot break without volume confirmation.\n\nAn input rather than a swap so BOTH can be read against the same control -- the random-bar baseline does not depend on this, so it is identical in either run and the two trigger readings are directly comparable through it.\n\nThe gate failed its own null test and is a wash on quality (SPEC § 10b), while costing roughly half the completed trades: 370 raw triggers against 177 confirmed. Turning it off is the single cheapest way to enlarge the trade population, and § 9b's target assumes it is off.")
+sarExitBaseStride = input.int(9, "Exit-rule baseline: candidate entry every Nth bar", minval = 1, maxval = 60, group = G_GEO, tooltip = "The exit-rule control simulates a random-bar trade under the SAME stop and the SAME close-below-MA exit. It cannot open one on every bar -- a single position machine cannot hold a thousand overlapping trades -- so it takes a candidate entry every Nth bar and enters only if flat.\n\nThe cost is a known, stated bias: bars during a long hold can never become entries, so bars shortly after an exit are over-represented. The direction does not obviously favour either population. 9 matches the panel's baseline stride and is coprime with the 5-day week, so it cannot lock onto one weekday.")
+
+sarNakedBars = input.int(20, "Falsification arm: naked breakout lookback (bars)", minval = 2, maxval = 200, group = G_GEO, tooltip = "The falsification control for the one surviving finding. Entry = a close above the highest high of the prior N bars, with NO setup condition: no contraction, no MA incline, no thrust, no regime, no volume gate. Same stop, same close-below-MA exit, same universe.\n\nIt answers whose result the holding-time asymmetry is. If a naked N-bar-high break holds just as long, the asymmetry belongs to breakouts in general and the five setup rules are unnecessary as well as inert. If it holds materially less, the setup gate contributes something the forward-return tests could not see.\n\n20 is one trading month and is set BEFORE any reading, to match the scale of sarBaseMax (25) so the two triggers fire on comparable structures. Do not tune it after seeing a result -- that converts the control into a search.")
+
+sarThrustCoreFrac = input.float(0.20, "Thrust: core advance starts below this fraction of the leg", minval = 0.02, maxval = 0.50, step = 0.05, group = G_GEO, tooltip = "Diagnostics only -- nothing gates on it. Locates the shortest span ending at the pivot that still contains most of the advance, by walking back to the first bar trading in the bottom fraction of the leg. Everything beyond that point is pre-thrust base sitting inside the same window.")
+sarPivLen      = input.int(2, "Swing pivot left/right bars", minval = 1, maxval = 5, group = G_GEO)
+sarBreakVolMlt = input.float(1.5, "Breakout: min volume vs 20d avg", minval = 1.0, step = 0.1, group = G_GEO)
+
+// --- Factor: thrust ----------------------------------------------------------
+sarThrustMinPct  = input.float(30.0, "Thrust: gain % scoring 0", minval = 1.0, step = 1.0, group = G_THR)
+sarThrustFullPct = input.float(100.0, "Thrust: gain % scoring 1", minval = 5.0, step = 5.0, group = G_THR)
+sarWeakThrustF   = input.float(0.60, "Score x factor when thrust below min", minval = 0.0, maxval = 1.0, step = 0.05, group = G_THR)
+sarNoBaseF       = input.float(0.0,  "Score x factor when no valid base", minval = 0.0, maxval = 1.0, step = 0.05, group = G_THR, tooltip = "0 = a symbol with no consolidation cannot score at all.")
+
+// --- Factor: MA stack --------------------------------------------------------
+sarMaFast      = input.int(10,  "Fast SMA", minval = 2, maxval = 50, group = G_MAS)
+sarMaMid       = input.int(20,  "Mid SMA", minval = 3, maxval = 100, group = G_MAS)
+sarMaSlow      = input.int(50,  "Slow SMA", minval = 5, maxval = 150, group = G_MAS)
+sarMaLong      = input.int(200, "Long SMA", minval = 20, maxval = 250, group = G_MAS)
+sarMaSlopeLen  = input.int(5, "MA slope lookback (bars)", minval = 1, maxval = 30, group = G_MAS)
+sarMaSlopeFull = input.float(3.0, "MA % rise over lookback for full incline credit", minval = 0.1, step = 0.1, group = G_MAS)
+sarMaOrderW    = input.float(0.50, "Blend: order vs incline", minval = 0.0, maxval = 1.0, step = 0.05, group = G_MAS)
+
+// --- Factor: pullback location ----------------------------------------------
+// PRIMARY: where the base low sits relative to the 10/20 SMA band. The source
+// rule is "orderly pullback INTO the 10/20 SMA", so location is the real
+// variable; retracement depth is secondary.
+//
+// Distance is signed and measured in ADRs of price from the nearest edge of the
+// band, so it is comparable across a $9 name and a $400 name. It is deliberately
+// ASYMMETRIC: sitting below the band is structural damage, sitting above it is
+// just a tighter-than-textbook base -- which is exactly what a high tight flag
+// looks like after a 100% thrust leaves the 10 SMA far behind.
+sarPbAboveFull = input.float(3.0, "ADRs ABOVE the band still scoring 1", minval = 0.0, step = 0.25, group = G_PBK, tooltip = "High tight flags live here. Keep generous.")
+sarPbAboveZero = input.float(8.0, "ADRs ABOVE the band scoring 0", minval = 0.1, step = 0.5, group = G_PBK, tooltip = "Genuinely parabolic, nowhere near its moving averages.")
+sarPbBelowFull = input.float(0.5, "ADRs BELOW the band still scoring 1", minval = 0.0, step = 0.25, group = G_PBK, tooltip = "A shallow undercut of the 20 SMA is a normal shakeout.")
+sarPbBelowZero = input.float(3.0, "ADRs BELOW the band scoring 0", minval = 0.1, step = 0.25, group = G_PBK)
+sarPbMaLocW    = input.float(0.70, "Blend: MA location vs retrace depth", minval = 0.0, maxval = 1.0, step = 0.05, group = G_PBK)
+// SECONDARY: retracement depth. The shallow-side penalty is nearly gone -- a 0%
+// retrace still scores sarPbShallowFloor. The deep-side penalty is kept intact.
+sarPbShallowFloor = input.float(0.85, "Score at 0% retrace (shallow-side floor)", minval = 0.0, maxval = 1.0, step = 0.05, group = G_PBK)
+sarPbOkLo      = input.float(20.0, "Retrace %: full credit from", minval = 0.0, step = 1.0, group = G_PBK)
+sarPbOkHi      = input.float(60.0, "Retrace %: full credit to", minval = 0.0, step = 1.0, group = G_PBK)
+sarPbHardHi    = input.float(75.0, "Retrace %: score 0 at or above", minval = 0.0, step = 1.0, group = G_PBK)
+
+// --- Factor: contraction -----------------------------------------------------
+sarCtrMinBars  = input.int(3,  "Contraction: min recent bars measured", minval = 1, maxval = 20, group = G_CTR)
+sarCtrMaxBars  = input.int(10, "Contraction: max recent bars measured", minval = 2, maxval = 40, group = G_CTR)
+sarCtrFullR    = input.float(0.40, "Range ratio scoring 1 (recent / thrust)", minval = 0.01, step = 0.05, group = G_CTR, tooltip = "Was 0.30, against an observed floor of 0.36-0.55 across ten symbols -- so score 1.0 was unreachable and fContraction capped at 0.64. Set just below the lowest observed min so the top of the ramp is attainable.")
+sarCtrZeroR    = input.float(1.30, "Range ratio scoring 0", minval = 0.05, step = 0.05, group = G_CTR, tooltip = "Was 1.00, which flattened over 25% of candidates to an identical 0.000. Set just above the highest observed p75 (1.26) so every symbol's interquartile range keeps gradient and only outliers pin at zero.")
+
+// --- Factor: swing structure -------------------------------------------------
+// Both sides are scored on a HUMP, not a straight line, over the slope measured
+// in the "good" direction (highs falling, lows rising), in ADRs per bar:
+//
+//   0 |__                                   flat = sarStrFlatScore (0.85)
+//     |  \                        __         a flat top is the cleanest pivot
+//     |   \        ____________ /   \___     there is, not a neutral one
+//     |    \______/            |        |
+//     +----+------+-----+------+--------+--> slope in the good direction
+//      -riseZero  0  peakLo  peakHi  steepZero
+//
+// Past peakHi the reward DECLINES: steeply falling highs are a downtrend, not a
+// consolidation. The lows side reuses the same shape but its steep floor
+// defaults to 1.00, i.e. no penalty -- steeply rising lows are a tightening
+// wedge, which is good.
+sarStrRiseZero  = input.float(0.20, "Wrong-direction slope (ADR/bar) scoring 0", minval = 0.01, step = 0.01, group = G_STR)
+sarStrFlatScore = input.float(0.85, "Score for a perfectly flat base", minval = 0.0, maxval = 1.0, step = 0.05, group = G_STR)
+sarStrPeakLo    = input.float(0.05, "Slope where full credit STARTS", minval = 0.0, step = 0.01, group = G_STR)
+sarStrPeakHi    = input.float(0.25, "Slope where full credit ENDS", minval = 0.01, step = 0.01, group = G_STR)
+sarStrSteepZero = input.float(0.80, "Slope at the steepness floor", minval = 0.02, step = 0.05, group = G_STR, tooltip = "Beyond this the base is a trend, not a flag.")
+sarStrHighSteepFloor = input.float(0.20, "Highs: floor for steeply FALLING highs", minval = 0.0, maxval = 1.0, step = 0.05, group = G_STR)
+sarStrLowSteepFloor  = input.float(1.00, "Lows: floor for steeply RISING lows", minval = 0.0, maxval = 1.0, step = 0.05, group = G_STR, tooltip = "1.00 = no steepness penalty on the lows; a tightening wedge is a good thing.")
+sarStrMinPivots = input.int(2, "Min pivots per side before falling back to bar highs/lows", minval = 2, maxval = 6, group = G_STR)
+
+// --- Factor: volume dry-up ---------------------------------------------------
+sarVolFullR    = input.float(0.40, "Volume ratio scoring 1 (base / thrust)", minval = 0.01, step = 0.05, group = G_VOL)
+sarVolZeroR    = input.float(1.00, "Volume ratio scoring 0", minval = 0.05, step = 0.05, group = G_VOL)
+
+// --- Factor: tightness -------------------------------------------------------
+sarTgtLen      = input.int(3, "Tightness: bars measured", minval = 1, maxval = 20, group = G_TGT)
+sarTgtRangeFull = input.float(0.35, "Bar range / ADR scoring 1", minval = 0.01, step = 0.05, group = G_TGT)
+sarTgtRangeZero = input.float(0.95, "Bar range / ADR scoring 0", minval = 0.05, step = 0.05, group = G_TGT)
+sarTgtBodyFull  = input.float(0.15, "Bar body / ADR scoring 1", minval = 0.01, step = 0.05, group = G_TGT)
+sarTgtBodyZero  = input.float(0.55, "Bar body / ADR scoring 0", minval = 0.05, step = 0.05, group = G_TGT)
+sarTgtRangeW    = input.float(0.60, "Blend: range vs body", minval = 0.0, maxval = 1.0, step = 0.05, group = G_TGT)
+
+// --- Factor: relative strength ----------------------------------------------
+sarRsLen1      = input.int(21,  "RS 1M lookback (bars)", minval = 2, maxval = 200, group = G_RS)
+sarRsLen3      = input.int(63,  "RS 3M lookback (bars)", minval = 2, maxval = 200, group = G_RS)
+sarRsLen6      = input.int(126, "RS 6M lookback (bars)", minval = 2, maxval = 200, group = G_RS)
+sarRsW1        = input.float(0.40, "RS blend weight · 1M", minval = 0.0, maxval = 1.0, step = 0.05, group = G_RS)
+sarRsW3        = input.float(0.35, "RS blend weight · 3M", minval = 0.0, maxval = 1.0, step = 0.05, group = G_RS)
+sarRsW6        = input.float(0.25, "RS blend weight · 6M", minval = 0.0, maxval = 1.0, step = 0.05, group = G_RS)
+sarRsZeroPct   = input.float(0.0,  "Outperformance (pp) scoring 0", step = 1.0, group = G_RS)
+sarRsFullPct   = input.float(40.0, "Outperformance (pp) scoring 1", step = 1.0, group = G_RS)
+
+// --- Conviction weights & toggles -------------------------------------------
+// Weights need not sum to 1: sarConviction() normalises by the sum of the
+// weights that are actually enabled.
+sarOnThrust    = input.bool(true, "Enable · Thrust", group = G_WGT, inline = "w1")
+sarWThrust     = input.float(0.20, "", minval = 0.0, maxval = 1.0, step = 0.01, group = G_WGT, inline = "w1")
+sarOnMaStack   = input.bool(true, "Enable · MA Stack", group = G_WGT, inline = "w2")
+sarWMaStack    = input.float(0.15, "", minval = 0.0, maxval = 1.0, step = 0.01, group = G_WGT, inline = "w2")
+sarOnPullback  = input.bool(true, "Enable · Pullback Depth", group = G_WGT, inline = "w3")
+sarWPullback   = input.float(0.10, "", minval = 0.0, maxval = 1.0, step = 0.01, group = G_WGT, inline = "w3")
+sarOnContract  = input.bool(true, "Enable · Contraction", group = G_WGT, inline = "w4")
+sarWContract   = input.float(0.12, "", minval = 0.0, maxval = 1.0, step = 0.01, group = G_WGT, inline = "w4")
+sarOnStructure = input.bool(true, "Enable · Swing Structure", group = G_WGT, inline = "w5")
+sarWStructure  = input.float(0.13, "", minval = 0.0, maxval = 1.0, step = 0.01, group = G_WGT, inline = "w5")
+sarOnVolDry    = input.bool(true, "Enable · Volume Dry-Up", group = G_WGT, inline = "w6")
+sarWVolDry     = input.float(0.12, "", minval = 0.0, maxval = 1.0, step = 0.01, group = G_WGT, inline = "w6")
+sarOnTight     = input.bool(true, "Enable · Tightness", group = G_WGT, inline = "w7")
+sarWTight      = input.float(0.08, "", minval = 0.0, maxval = 1.0, step = 0.01, group = G_WGT, inline = "w7")
+sarOnRs        = input.bool(true, "Enable · Relative Strength", group = G_WGT, inline = "w8")
+sarWRs         = input.float(0.10, "", minval = 0.0, maxval = 1.0, step = 0.01, group = G_WGT, inline = "w8")
+
+
+// =============================================================================
+//  SECTION 2 · STATE TYPE
+// =============================================================================
+
+// One symbol's complete evaluation. sarAnalyze() fills everything except fRs
+// and score, which sarFinalize() adds once benchmark data is available.
+type SarState
+    // context / eligibility
+    bool  historyOk
+    bool  deepHistory        // enough bars for a meaningful 200 SMA and 6M RS
+    bool  eligible
+    float price
+    float adrPct
+    float dollarVolM
+    float ma10
+    // geometry
+    bool  baseValid
+    bool  thrustValid
+    bool  maInclineOk        // fast AND mid SMA both rising: spec rule 2, as a bool
+    float pivotLevel
+    float prevHigh
+    float distToPivot
+    int   baseBars
+    int   thrustBars
+    float thrustPct
+    float retracePct
+    float volExpansion
+    float ctrRatio           // raw recent/thrust range ratio, pre-ramp: diagnostics only
+    // The two windows the ratio came from, so a host can PRINT them. Exported
+    // because r near 1.0 is ambiguous between "no contraction happened" and
+    // "the windows are in the wrong place", and only the windows tell them apart.
+    int   ctrPivOff          // thrust window starts here (the pivot high bar)
+    int   ctrLowOff          // swing-low bar; window ends at ctrLowOff - 1
+    float ctrBaseRng         // mean (high-low)/close over the base window
+    float ctrThrRng          // mean (high-low)/close over the thrust window
+    int   ctrCoreOff         // where the advance actually begins (offset)
+    float ctrCoreRng         // mean (high-low)/close over the CORE advance only
+    float ccRatio            // close-to-close vol ratio, same windows: diagnostics
+    float volRatio           // dollar-volume dry-up ratio, raw: diagnostics
+    float coilRangeZ         // base range-slope, z vs its own null: diagnostics
+    float coilEnvZ           // base envelope convergence, z vs its own null
+    float inc10              // raw fast-SMA incline 0..1, the gate's own input
+    float inc20              // raw mid-SMA incline 0..1
+    // Populated only on the UNPACK side. sarAnalyze() leaves them na because the
+    // forward outcome needs setupOk, which sarSetupConditions() derives FROM the
+    // state being constructed -- so sarPack() computes them and packs the locals
+    // rather than s.fwdRetN/s.fwdMaeN. Read these off an unpacked state only.
+    float fwdRet1            // % move since a setup sarFwdBars1 ago, else na
+    float fwdMae1            // worst % drawdown over that same window, else na
+    float fwdRet2            // the same at sarFwdBars2 -- the slice table's window
+    float fwdMae2
+    float fwdRet3            // the same at sarFwdBars3
+    float fwdMae3
+    // The SAME measurement made from the BREAKOUT bar instead of the setup bar,
+    // which is the only way to ask what the ENTRY adds. Unpack-side only, same
+    // reason as fwdRet*.
+    float trgRet1            // % move since a trigger sarFwdBars1 ago, else na
+    float trgMae1
+    float trgRet2            // the slice table's window
+    float trgMae2
+    float trgRet3
+    float trgMae3
+    float trgRisk2           // stop distance as % of entry at the window-B anchor
+    float setupTrig2         // 1 / 0 / na -- see sarSetupTriggered()
+    // The SAME window-B trigger outcome with the volume gate OFF -- a raw close
+    // above the pivot. Paired with the confirmed one it prices what
+    // sarBreakVolMlt is costing in sample size, which matters when the confirmed
+    // population is too thin to act on.
+    float rawRet2
+    float rawMae2
+    float rawRisk2
+    // THE UNCONDITIONAL CONTROL. The same three windows measured from EVERY bar
+    // the scanner could have seen a setup on, with no setup condition applied --
+    // the denominator the setup distribution was never compared against. Without
+    // it "the 20-bar median is -1.4%" is an absolute statement about a universe
+    // half-chosen for having broken down, and only a relative one means anything.
+    // Unpack-side only, same reason as fwdRet*.
+    float uncRet1
+    float uncMae1
+    float uncRet2
+    float uncMae2
+    float uncRet3
+    float uncMae3
+    // Stop distance as % of entry at each window's anchor bar. trgRisk1/3 exist
+    // only so the trigger can be read in R at all three windows, and uncRisk* is
+    // the same number for a random bar -- the control for the entry hypothesis,
+    // which is stated entirely in R and therefore entirely in terms of this
+    // divisor. See sarPack().
+    float trgRisk1
+    float trgRisk3
+    float uncRisk1
+    float uncRisk2
+    float uncRisk3
+    // THE EXIT RULE AS SPECIFIED -- no fixed horizon. Realised R, bars held, and
+    // exit kind (1 stopped, 2 closed below the 10 SMA) for a completed trade, on
+    // the trigger and on a strided random bar under identical rules. Non-na only
+    // on the bar a position closes, so the population is trades, not bars.
+    // See sarExitOutcome().
+    float exTrgR
+    float exTrgN
+    float exTrgK
+    float exUncR
+    float exUncN
+    float exUncK
+    // THE FALSIFICATION ARM. A third population under the identical exit machine:
+    // a close above the highest high of the prior sarNakedBars bars, with NO
+    // setup condition of any kind -- no contraction, no MA incline, no thrust, no
+    // regime, no volume gate. See sarPack() for why this exists and what each
+    // possible answer means.
+    float exNkdR
+    float exNkdN
+    float exNkdK
+    bool  breakout
+    bool  breakoutConfirmed
+    // components, each 0..1
+    float fThrust
+    float fMaStack
+    float fPullback
+    float fContraction
+    float fStructure
+    float fVolDryUp
+    float fTightness
+    float fRs
+    // raw performance, kept so RS can be compared in chart context
+    float perf1
+    float perf3
+    float perf6
+    // result
+    float score
+
+
+// =============================================================================
+//  SECTION 3 · PURE NUMERIC HELPERS
+// =============================================================================
+
+// Clamp to [0, 1]; na in, na out.
+sarClamp01(float x) =>
+    na(x) ? na : math.max(0.0, math.min(1.0, x))
+
+// Linear map: x == zeroAt -> 0, x == fullAt -> 1, clamped. Works in either
+// direction, so ramp(x, 1.00, 0.30) scores "smaller is better".
+sarRamp(float x, float zeroAt, float fullAt) =>
+    float den = fullAt - zeroAt
+    float r = na(x) or den == 0.0 ? na : (x - zeroAt) / den
+    na(r) ? na : sarClamp01(r)
+
+// Where inside the thrust window did the advance actually happen?
+//
+// A 32-40 bar window's mean range% converges to the SYMBOL's baseline
+// volatility -- measured CV 6.1% across disjoint 32-bar windows, versus 17.4%
+// at 4 bars. Once it has converged, the denominator no longer describes the leg
+// and the ratio degenerates to "recent 10 bars / this symbol's typical bar".
+//
+// This walks back from the pivot to the first bar trading in the bottom `frac`
+// of the leg. Everything from there to the pivot is the advance; everything
+// beyond it is pre-thrust base sitting inside the same window. Diagnostics only.
+sarThrustCoreOff(int pivOff, float pivHi, int lowOff, float swLow, float frac) =>
+    float _warm = low[150]
+    int out = lowOff
+    if not na(pivOff) and not na(lowOff) and not na(pivHi) and not na(swLow) and lowOff > pivOff
+        float trig = swLow + frac * (pivHi - swLow)
+        for j = pivOff to lowOff
+            float l = low[j]
+            if not na(l) and l <= trig
+                out := j
+                break
+    out
+
+// Least-squares slope from pre-accumulated sums. Pure arithmetic, so it is
+// testable by hand: n=3, x={0,1,2}, y={0,2,4} -> 2.0
+sarLsSlope(float n, float sx, float sy, float sxy, float sxx) =>
+    float den = n * sxx - sx * sx
+    n < 2.0 or den == 0.0 ? na : (n * sxy - sx * sy) / den
+
+// Least-squares slope of per-bar range% across the base, divided by its mean.
+// Units: fractional change in range per bar. NEGATIVE = tightening.
+//
+// Normalised by the mean so it is scale-free, and measured over the WHOLE base
+// rather than the contraction ratio's 10-bar cap -- slope precision improves as
+// n^-1.5, so a longer base is worth a great deal here (null IQR 0.0379 at 10
+// bars, 0.0094 at 25).
+//
+// Defined below sarLsSlope() because Pine resolves a call only against
+// definitions ABOVE it.
+sarRangeSlope(int baseBars) =>
+    float _warm = high[150] + low[150] + close[150]
+    float n   = 0.0
+    float sx  = 0.0
+    float sy  = 0.0
+    float sxy = 0.0
+    float sxx = 0.0
+    int last = math.min(baseBars, SAR_SCAN_CAP)
+    if last >= 2
+        for k = 1 to last
+            float h = high[k]
+            float l = low[k]
+            float c = close[k]
+            if not na(h) and not na(l) and not na(c) and c > 0.0
+                float x = -1.0 * k          // negated so increasing x = later
+                float y = (h - l) / c
+                n   += 1.0
+                sx  += x
+                sy  += y
+                sxy += x * y
+                sxx += x * x
+    float sl = sarLsSlope(n, sx, sy, sxy, sxx)
+    float mn = n > 0.0 ? sy / n : na
+    na(sl) or na(mn) or mn <= 0.0 ? na : sl / mn
+
+// Null scale for a slope measured over n bars: the @10 IQR rescaled by n^-1.5.
+sarCoilNullAt(float iqr10, int n) =>
+    n < 2 ? na : iqr10 * math.pow(10.0 / n, 1.5)
+
+// Mean of src over bar offsets [fromOff .. toOff] inclusive, skipping na.
+// The `_warm` line sizes this call site's history buffer -- the loop indexes
+// history with a dynamic counter, which Pine cannot use for buffer inference.
+sarMeanRange(float src, int fromOff, int toOff) =>
+    float _warm = src[150]
+    float s = 0.0
+    int   n = 0
+    if not na(fromOff) and not na(toOff) and toOff >= fromOff and fromOff >= 0
+        for i = fromOff to toOff
+            float v = src[i]
+            if not na(v)
+                s += v
+                n += 1
+    n == 0 ? na : s / n
+
+// Percent change of the calling context's close over `len` bars.
+sarPerfPct(simple int len) =>
+    float prev = close[len]
+    na(prev) or prev <= 0.0 ? na : (close / prev - 1.0) * 100.0
+
+// Normalised incline of a moving average: % rise over `len` bars, mapped to
+// 0..1 against `fullPct`. Falling or flat -> 0. Uses history of the parameter,
+// which Pine tracks per call site.
+sarIncline(float ma, simple int len, float fullPct) =>
+    float _warm = ma[30]                    // == sarMaSlopeLen maxval, sizes the buffer
+    float prev = ma[len]
+    na(ma) or na(prev) or prev <= 0.0 ? 0.0 : nz(sarRamp((ma / prev - 1.0) * 100.0, 0.0, fullPct))
+
+
+// =============================================================================
+//  SECTION 4 · ELIGIBILITY AND CONTEXT  (spec: "Eligibility gates")
+// =============================================================================
+
+// Average daily range %, Qullamaggie definition: mean of high/low, minus 1.
+sarAdrPct(simple int len) =>
+    100.0 * (ta.sma(high / low, len) - 1.0)
+
+// 20d average dollar volume, in raw dollars.
+sarDollarVol(simple int len) =>
+    ta.sma(close * volume, len)
+
+// Spec: price > $1, ADR% > 5, 20d avg dollar volume > $3.5M.
+// na on any input fails the gate (na comparisons are false in Pine v6).
+sarEligible(float price, float adr, float dollarVolM) =>
+    price > sarMinPrice and adr > sarMinAdrPct and dollarVolM > sarMinDolVolM
+
+// Everything the benchmark contributes, as one tuple, for one request.*() call.
+// Evaluated in whatever context this is called from -- hosts call it INSIDE
+// their single benchmark request.security().
+//
+// Spec for the regime: benchmark daily 10 SMA > 20 SMA.
+//
+// FIELD ORDER IS THE CONTRACT -- append, never insert. Field 5, `regimeFast`,
+// is the fast SMA the regime verdict was derived from, and it is exported for
+// one reason: THE VERDICT ALONE CANNOT BE CHECKED FOR VALIDITY.
+//
+// Hosts request the benchmark with ignore_invalid_symbol = true, so an
+// unresolvable ticker returns na rather than killing the script. Then close is
+// na, both SMAs are na, and `na > na` is an na BOOL -- which is falsy in an
+// `if`, so the regime silently reads "down" and a host's regime gate blocks
+// every entry for a whole backtest with no error anywhere. The obvious guard,
+// na(verdict), does not compile: na() takes a numeric and REJECTS a series
+// bool. So resolvability has to be tested on a FLOAT that came from the same
+// close, and this is that float. The fast SMA rather than the slow one because
+// it warms up first, and rather than a perf field because sarPerfPct() also
+// returns na for legitimate reasons (short history, non-positive past close),
+// which would conflate "unresolvable" with "not enough bars yet".
+sarBenchPack() =>
+    float regimeFast = ta.sma(close, sarRegimeFast)
+    float regimeSlow = ta.sma(close, sarRegimeSlow)
+    [sarPerfPct(sarRsLen1), sarPerfPct(sarRsLen3), sarPerfPct(sarRsLen6), regimeFast > regimeSlow, regimeFast]
+
+// Spec: regimeOn(benchmark). Takes the already-fetched benchmark state so that
+// core stays free of request.*() calls.
+sarRegimeOn(bool benchUp) =>
+    not sarUseRegime or benchUp
+
+
+// =============================================================================
+//  SECTION 5 · GEOMETRY  (spec setup rules 1, 3 and 5)
+// =============================================================================
+
+// Locate the base pivot high and the swing low that precedes it.
+//
+// Rule 1: "find the swing low preceding the current consolidation; measure max
+// gain from it to the consolidation's pivot high. Require >=30% over >=3 bars,
+// within a 5-40 bar window."
+//
+// Reading used here: the swing low is searched in a window 5..40 bars before
+// the pivot (sarThrustWinMin/Max), and the resulting leg must span at least
+// sarThrustMinBars. With the defaults the min-bars check is redundant; it only
+// bites if you lower the window minimum.
+//
+// Ties: the pivot scan keeps the OLDEST equal high and the low scan keeps the
+// OLDEST equal low, which anchors the longest plausible base and thrust.
+//
+// Returns [pivOff, pivHi, baseBars, baseValid, baseLow, lowOff, swLow,
+//          thrustPct, thrustBars, retracePct]
+sarGeometry() =>
+    float _warm = high[150] + low[150]      // == SAR_SCAN_CAP, sizes the buffers
+
+    // --- pivot high of the consolidation. Bar 0 excluded (invariant 1).
+    int   pivOff = na
+    float pivHi  = na
+    int   pivScan = math.min(sarBaseMax, SAR_SCAN_CAP)
+    if pivScan >= 1
+        for i = 1 to pivScan
+            float h = high[i]
+            if not na(h) and (na(pivHi) or h >= pivHi)
+                pivHi  := h
+                pivOff := i
+
+    // Bars of consolidation between the pivot and now, bar 0 excluded.
+    int  baseBars  = na(pivOff) ? 0 : pivOff - 1
+    bool baseValid = not na(pivOff) and baseBars >= sarBaseMin
+
+    // --- lowest low of the base, for the retracement measure.
+    float baseLow = na
+    if baseValid
+        for i = 1 to baseBars
+            float l = low[i]
+            if not na(l) and (na(baseLow) or l < baseLow)
+                baseLow := l
+
+    // --- swing low preceding the base = the thrust origin.
+    int   lowOff = na
+    float swLow  = na
+    int   tFrom  = na(pivOff) ? 0 : pivOff + math.max(sarThrustWinMin, sarThrustMinBars)
+    int   tTo    = na(pivOff) ? -1 : math.min(pivOff + sarThrustWinMax, SAR_SCAN_CAP)
+    if baseValid and tTo >= tFrom
+        for j = tFrom to tTo
+            float l = low[j]
+            if not na(l) and (na(swLow) or l <= swLow)
+                swLow  := l
+                lowOff := j
+
+    float thrustPct = na
+    if not na(swLow) and swLow > 0.0 and not na(pivHi)
+        thrustPct := (pivHi - swLow) / swLow * 100.0
+
+    int thrustBars = na(lowOff) or na(pivOff) ? 0 : lowOff - pivOff
+
+    // Retracement of the thrust leg by the base low.
+    float retracePct = na
+    float legRange = na(pivHi) or na(swLow) ? na : pivHi - swLow
+    if not na(baseLow) and not na(legRange) and legRange > 0.0
+        retracePct := (pivHi - baseLow) / legRange * 100.0
+
+    [pivOff, pivHi, baseBars, baseValid, baseLow, lowOff, swLow, thrustPct, thrustBars, retracePct]
+
+// Least-squares slope of the confirmed swing pivots inside the base.
+// ta.pivothigh(L, R) reports at the bar R AFTER the pivot, so a non-na value at
+// offset i describes the bar at offset i + R. x is negated so that increasing x
+// means later in time: a falling series of highs therefore gives a NEGATIVE
+// slope. Returns [slopeHigh, slopeLow, countHigh, countLow].
+sarPivotSlopes(float phSrc, float plSrc, int baseBars, simple int pivLen) =>
+    float _warm = nz(phSrc[150]) + nz(plSrc[150])
+    float hn = 0.0
+    float hsx = 0.0
+    float hsy = 0.0
+    float hsxy = 0.0
+    float hsxx = 0.0
+    float ln = 0.0
+    float lsx = 0.0
+    float lsy = 0.0
+    float lsxy = 0.0
+    float lsxx = 0.0
+    int last = math.min(baseBars - pivLen, SAR_SCAN_CAP)
+    if last >= 0
+        for i = 0 to last
+            float x = -1.0 * (i + pivLen)
+            float yh = phSrc[i]
+            if not na(yh)
+                hn += 1.0
+                hsx += x
+                hsy += yh
+                hsxy += x * yh
+                hsxx += x * x
+            float yl = plSrc[i]
+            if not na(yl)
+                ln += 1.0
+                lsx += x
+                lsy += yl
+                lsxy += x * yl
+                lsxx += x * x
+    [sarLsSlope(hn, hsx, hsy, hsxy, hsxx), sarLsSlope(ln, lsx, lsy, lsxy, lsxx), hn, ln]
+
+// Fallback for short bases with too few confirmed pivots: regress the raw bar
+// highs and lows over offsets 1..baseBars. Same x convention as above.
+sarBarSlopes(float hiSrc, float loSrc, int baseBars) =>
+    float _warm = hiSrc[150] + loSrc[150]
+    float hn = 0.0
+    float hsx = 0.0
+    float hsy = 0.0
+    float hsxy = 0.0
+    float hsxx = 0.0
+    float ln = 0.0
+    float lsx = 0.0
+    float lsy = 0.0
+    float lsxy = 0.0
+    float lsxx = 0.0
+    int last = math.min(baseBars, SAR_SCAN_CAP)
+    if last >= 1
+        for k = 1 to last
+            float x = -1.0 * k
+            float yh = hiSrc[k]
+            if not na(yh)
+                hn += 1.0
+                hsx += x
+                hsy += yh
+                hsxy += x * yh
+                hsxx += x * x
+            float yl = loSrc[k]
+            if not na(yl)
+                ln += 1.0
+                lsx += x
+                lsy += yl
+                lsxy += x * yl
+                lsxx += x * x
+    [sarLsSlope(hn, hsx, hsy, hsxy, hsxx), sarLsSlope(ln, lsx, lsy, lsxy, lsxx)]
+
+// Spec: pivotLevel() -> consolidation high.
+sarPivotLevel(float pivHi) =>
+    pivHi
+
+// Spec: distToPivot() -> % from trigger. POSITIVE = still below the pivot and
+// must rally this much; NEGATIVE = already trading above it.
+sarDistToPivot(float pivHi, float px) =>
+    na(pivHi) or na(px) or px <= 0.0 ? na : (pivHi - px) / px * 100.0
+
+
+// =============================================================================
+//  SECTION 6 · FACTOR SCORERS  (each pure, each 0..1)
+// =============================================================================
+
+// Spec rule 1 -- thrust(): scaled 30% to 100%+.
+sarThrustScore(float thrustPct) =>
+    na(thrustPct) ? 0.0 : nz(sarRamp(thrustPct, sarThrustMinPct, sarThrustFullPct))
+
+// Spec rule 2 -- maStack(): "10 and 20 SMA inclining; bonus if 10>20>50>200 and
+// all inclining". Half the score is stack order, half is incline steepness.
+// A stock with only 10>20 and both inclining tops out near 0.6; the full stack
+// with all four inclining reaches 1.0.
+sarMaStackScore(float m10, float m20, float m50, float m200) =>
+    float ord = 0.0
+    if not na(m10) and not na(m20) and m10 > m20
+        ord += SAR_MA_ORD_10_20
+    if not na(m20) and not na(m50) and m20 > m50
+        ord += SAR_MA_ORD_20_50
+    if not na(m50) and not na(m200) and m50 > m200
+        ord += SAR_MA_ORD_50_200
+    float i10  = sarIncline(m10,  sarMaSlopeLen, sarMaSlopeFull)
+    float i20  = sarIncline(m20,  sarMaSlopeLen, sarMaSlopeFull)
+    float i50  = sarIncline(m50,  sarMaSlopeLen, sarMaSlopeFull)
+    float i200 = sarIncline(m200, sarMaSlopeLen, sarMaSlopeFull)
+    float inc = SAR_MA_INC_10 * i10 + SAR_MA_INC_20 * i20 + SAR_MA_INC_50 * i50 + SAR_MA_INC_200 * i200
+    sarClamp01(sarMaOrderW * ord + (1.0 - sarMaOrderW) * inc)
+
+// Spec rule 3, PRIMARY half -- where the base low sits against the 10/20 SMA
+// band, in ADRs from the nearest edge. Inside the band scores 1.
+// Returns na when it cannot be determined, so the blend can re-normalise.
+sarMaLocationScore(float baseLow, float m10, float m20, float adrPrice) =>
+    float out = na
+    if not na(baseLow) and not na(m10) and not na(m20) and not na(adrPrice) and adrPrice > 0.0
+        float zoneLo = math.min(m10, m20)
+        float zoneHi = math.max(m10, m20)
+        float d = 0.0
+        if baseLow > zoneHi
+            d := (baseLow - zoneHi) / adrPrice
+        else if baseLow < zoneLo
+            d := (baseLow - zoneLo) / adrPrice
+        // d == 0 means the base low sat inside the 10/20 band: textbook.
+        if d >= 0.0
+            out := sarRamp(d, sarPbAboveZero, sarPbAboveFull)
+        else
+            out := sarRamp(d, -sarPbBelowZero, -sarPbBelowFull)
+    out
+
+// Spec rule 3, SECONDARY half -- retracement depth. Shallow-side penalty is
+// nearly removed (a 0% retrace floors at sarPbShallowFloor) because that is
+// what a high tight flag looks like. The >60% penalty is kept in full.
+sarRetraceScore(float retracePct) =>
+    float out = na
+    if not na(retracePct)
+        if retracePct <= sarPbOkLo
+            out := sarPbShallowFloor + (1.0 - sarPbShallowFloor) * nz(sarRamp(retracePct, 0.0, sarPbOkLo))
+        else if retracePct <= sarPbOkHi
+            out := 1.0
+        else
+            out := nz(sarRamp(retracePct, sarPbHardHi, sarPbOkHi))
+    out
+
+// Spec rule 3 -- pullback quality: location first, depth second.
+// Either half dropping out re-normalises the blend rather than scoring 0.
+// Note the two halves correlate on the deep side: a 75% retrace almost always
+// leaves the base low well under the band, so both components fall together
+// and the deep-retrace penalty keeps its bite despite the lower weight.
+sarPullbackScore(float baseLow, float m10, float m20, float adrPrice, float retracePct) =>
+    float loc = sarMaLocationScore(baseLow, m10, m20, adrPrice)
+    float dep = sarRetraceScore(retracePct)
+    float num = 0.0
+    float den = 0.0
+    if not na(loc)
+        num += sarPbMaLocW * loc
+        den += sarPbMaLocW
+    if not na(dep)
+        num += (1.0 - sarPbMaLocW) * dep
+        den += (1.0 - sarPbMaLocW)
+    den <= 0.0 ? 0.0 : nz(sarClamp01(num / den))
+
+// Spec rule 3 -- contraction(): recent range% / thrust-period range%, smaller
+// better. Both inputs are mean (high - low)/close. NOT mean TR, and NOT mean
+// TR/close: each of those carries a confound (price level, trend gap) that makes
+// the rule read something other than 1.000 when the two windows have the same
+// percentage volatility. Full measurement in the sarAnalyze() note. Any absolute
+// or TR-based measure passed in here still computes, and silently reintroduces it.
+//
+// The RAW RATIO is split out from the score because the score SATURATES: it is
+// flat 0 for every r >= sarCtrZeroR and flat 1 for every r <= sarCtrFullR, so a
+// distribution of the score cannot show how far into either tail a population
+// actually sits. "Median score 0.00" could mean r = 1.01 or r = 3.0, and those
+// call for opposite decisions about the threshold. Diagnostics read the ratio.
+sarContractionRatio(float recentRngPct, float thrustRngPct) =>
+    na(recentRngPct) or na(thrustRngPct) or thrustRngPct <= 0.0 ? na : recentRngPct / thrustRngPct
+
+sarContractionScore(float recentRngPct, float thrustRngPct) =>
+    float r = sarContractionRatio(recentRngPct, thrustRngPct)
+    na(r) ? 0.0 : nz(sarRamp(r, sarCtrZeroR, sarCtrFullR))
+
+// Shared hump used by both halves of swingStructure(). `d` is the slope in the
+// GOOD direction (highs falling / lows rising), in ADRs per bar:
+//
+//   d <= -riseZero          -> 0            moving the wrong way, fast
+//   -riseZero < d < 0       -> ramp up to flatScore
+//   d == 0                  -> flatScore    flat is clean, not neutral
+//   0 < d < peakLo          -> ramp flatScore -> 1
+//   peakLo <= d <= peakHi   -> 1            the sweet spot
+//   peakHi < d < steepZero  -> decline to steepFloor
+//   d >= steepZero          -> steepFloor   this is a trend, not a base
+//
+// Pass steepFloor = 1.0 to disable the steepness penalty entirely.
+sarSlopeShape(float d, float riseZero, float flatScore, float peakLo, float peakHi, float steepZero, float steepFloor) =>
+    float out = na
+    if not na(d)
+        if d <= -riseZero
+            out := 0.0
+        else if d < 0.0
+            out := flatScore * nz(sarRamp(d, -riseZero, 0.0))
+        else if d < peakLo
+            out := flatScore + (1.0 - flatScore) * nz(sarRamp(d, 0.0, peakLo))
+        else if d <= peakHi
+            out := 1.0
+        else if d < steepZero
+            out := steepFloor + (1.0 - steepFloor) * nz(sarRamp(d, steepZero, peakHi))
+        else
+            out := steepFloor
+    out
+
+// Spec rule 3 -- swingStructure(): regression slope on pivot highs (want down)
+// and pivot lows (want up), normalised by one ADR of price per bar, each run
+// through the hump above. A flat rectangle base scores flatScore on both sides;
+// a steep staircase down lands near the highs floor.
+sarStructureScore(float slopeH, float slopeL, float adrPrice) =>
+    float out = na
+    if not na(adrPrice) and adrPrice > 0.0
+        float dh = na(slopeH) ? na : -slopeH / adrPrice
+        float dl = na(slopeL) ? na : slopeL / adrPrice
+        float scH = sarSlopeShape(dh, sarStrRiseZero, sarStrFlatScore, sarStrPeakLo, sarStrPeakHi, sarStrSteepZero, sarStrHighSteepFloor)
+        float scL = sarSlopeShape(dl, sarStrRiseZero, sarStrFlatScore, sarStrPeakLo, sarStrPeakHi, sarStrSteepZero, sarStrLowSteepFloor)
+        if not na(scH) and not na(scL)
+            out := SAR_STRUCT_HIGH_W * scH + (1.0 - SAR_STRUCT_HIGH_W) * scL
+        else if not na(scH)
+            out := scH
+        else if not na(scL)
+            out := scL
+    nz(out)
+
+// Spec rule 4 -- volDryUp(): consolidation avg volume / thrust avg volume.
+sarVolDryUpScore(float baseVol, float thrustVol) =>
+    float r = na(baseVol) or na(thrustVol) or thrustVol <= 0.0 ? na : baseVol / thrustVol
+    na(r) ? 0.0 : nz(sarRamp(r, sarVolZeroR, sarVolFullR))
+
+// Spec -- tightness(): recent bar range and body measured against ADR.
+sarTightnessScore(float rangeRatio, float bodyRatio) =>
+    float scR = na(rangeRatio) ? na : sarRamp(rangeRatio, sarTgtRangeZero, sarTgtRangeFull)
+    float scB = na(bodyRatio) ? na : sarRamp(bodyRatio, sarTgtBodyZero, sarTgtBodyFull)
+    float out = 0.0
+    if not na(scR) and not na(scB)
+        out := sarTgtRangeW * scR + (1.0 - sarTgtRangeW) * scB
+    else if not na(scR)
+        out := scR
+    else if not na(scB)
+        out := scB
+    out
+
+// Spec -- rsProxy(benchmark): blended 1M/3M/6M performance vs the benchmark.
+// Windows whose history is missing drop out and the blend re-normalises, so a
+// newer listing is scored on what it does have rather than being zeroed.
+sarRsProxy(float p1, float p3, float p6, float b1, float b3, float b6) =>
+    float wsum = 0.0
+    float rsum = 0.0
+    if not na(p1) and not na(b1)
+        rsum += sarRsW1 * (p1 - b1)
+        wsum += sarRsW1
+    if not na(p3) and not na(b3)
+        rsum += sarRsW3 * (p3 - b3)
+        wsum += sarRsW3
+    if not na(p6) and not na(b6)
+        rsum += sarRsW6 * (p6 - b6)
+        wsum += sarRsW6
+    float rel = wsum <= 0.0 ? na : rsum / wsum
+    na(rel) ? na : sarRamp(rel, sarRsZeroPct, sarRsFullPct)
+
+
+// =============================================================================
+//  SECTION 7 · CONVICTION SCORE
+// =============================================================================
+
+// Spec -- convictionScore(weights): weighted sum x regime factor, 0..100.
+// Normalised by the sum of ENABLED weights, so switching a factor off
+// redistributes rather than deflates. Three multiplicative damping factors:
+//   * no valid base       -> sarNoBaseF     (default 0.0, a hard gate)
+//   * thrust below 30%    -> sarWeakThrustF (default 0.60, soft)
+//   * regime off (if used)-> sarRegimeOffF  (default 0.50, soft)
+sarConviction(float fThr, float fMa, float fPb, float fCtr, float fStr, float fVol, float fTgt, float fRs, bool baseValid, bool thrustValid, bool benchUp) =>
+    float num = 0.0
+    float den = 0.0
+    if sarOnThrust
+        num += sarWThrust * nz(fThr)
+        den += sarWThrust
+    if sarOnMaStack
+        num += sarWMaStack * nz(fMa)
+        den += sarWMaStack
+    if sarOnPullback
+        num += sarWPullback * nz(fPb)
+        den += sarWPullback
+    if sarOnContract
+        num += sarWContract * nz(fCtr)
+        den += sarWContract
+    if sarOnStructure
+        num += sarWStructure * nz(fStr)
+        den += sarWStructure
+    if sarOnVolDry
+        num += sarWVolDry * nz(fVol)
+        den += sarWVolDry
+    if sarOnTight
+        num += sarWTight * nz(fTgt)
+        den += sarWTight
+    if sarOnRs
+        num += sarWRs * nz(fRs)
+        den += sarWRs
+    float raw = den <= 0.0 ? 0.0 : num / den
+    float f = 1.0
+    if not baseValid
+        f *= sarNoBaseF
+    if not thrustValid
+        f *= sarWeakThrustF
+    if sarUseRegime and not benchUp
+        f *= sarRegimeOffF
+    sarClamp01(raw) * f * 100.0
+
+
+// =============================================================================
+//  SECTION 7b · SETUP GATE  (the five spec rules as a hard conjunction)
+// =============================================================================
+
+// Returns each condition separately AND their conjunction, so a host can render
+// a per-condition funnel and see which rule is doing the filtering. Pure: it
+// reads only an already-built SarState.
+//
+// Why this exists: `baseValid` alone is not a setup test. It asserts only that
+// the highest high of the last sarBaseMax bars did not occur in the last
+// sarBaseMin bars -- true of ~88% of bars in any series. Before this function
+// the five setup rules existed ONLY as continuous scores blended into
+// sarConviction, so nothing structural required them all to hold at once.
+//
+// Returns [cThrust, cMaInc, cPullback, cContract, cVolDry, cStructure, setupOk]
+sarSetupConditions(SarState s) =>
+    bool cThrust  = not sarGateOnThrust or s.thrustValid
+    bool cMaInc   = not sarGateOnMaInc or s.maInclineOk
+    bool cPull    = not sarGateOnPullback or (not na(s.fPullback) and s.fPullback >= sarGateMinPullback)
+    bool cCtr     = not sarGateOnContract or (not na(s.fContraction) and s.fContraction >= sarGateMinContract)
+    bool cVol     = not sarGateOnVolDry or (not na(s.fVolDryUp) and s.fVolDryUp >= sarGateMinVolDry)
+    bool cStr     = not sarGateOnStructure or (not na(s.fStructure) and s.fStructure >= sarGateMinStructure)
+    bool setupOk  = s.baseValid
+    if sarUseSetupGate
+        setupOk := setupOk and cThrust and cMaInc and cPull and cCtr and cVol and cStr
+    [cThrust, cMaInc, cPull, cCtr, cVol, cStr, setupOk]
+
+
+// =============================================================================
+//  SECTION 8 · ORCHESTRATOR
+// =============================================================================
+
+// Evaluate the CALLING CONTEXT's symbol. Hosts either call this directly (the
+// screener, whose chart already is the symbol) or wrap it in one
+// request.security() per ticker (the dashboard, the intraday strategy).
+//
+// Every ta.* call sits unconditionally at the top: a ta.* inside an if/for
+// would only advance its internal series on some bars and silently corrupt.
+sarAnalyze() =>
+    float sma10  = ta.sma(close, sarMaFast)
+    float sma20  = ta.sma(close, sarMaMid)
+    float sma50  = ta.sma(close, sarMaSlow)
+    float sma200 = ta.sma(close, sarMaLong)
+    float adr    = sarAdrPct(sarAdrLen)
+    float dvol   = sarDollarVol(sarDolVolLen)
+    float avgVol = ta.sma(volume, sarDolVolLen)
+    float tr     = ta.tr(true)
+    float ph     = ta.pivothigh(high, sarPivLen, sarPivLen)
+    float pl     = ta.pivotlow(low, sarPivLen, sarPivLen)
+
+    // History buffer warm-up at CONSTANT offsets. The scans below index history
+    // with dynamic loop counters, which Pine cannot use to size buffers. Hosts
+    // also declare max_bars_back = 500; this is the belt to that's braces.
+    float _w1 = high[150] + low[150] + open[150] + close[150] + volume[150]
+    float _w2 = tr[150] + nz(ph[150]) + nz(pl[150])
+    float _w3 = close[200]
+
+    int  scanDepth = math.min(sarBaseMax + sarThrustWinMax + sarPivLen, SAR_SCAN_CAP)
+    bool histOk    = not na(high[scanDepth])
+    bool deepHist  = not na(sma200) and not na(close[math.min(sarRsLen6, SAR_RS_CAP)])
+
+    // --- geometry -----------------------------------------------------------
+    [pivOff, pivHi, baseBars, baseValid, baseLow, lowOff, swLow, thrustPct, thrustBars, retracePct] = sarGeometry()
+    bool thrustValid = not na(thrustPct) and thrustPct >= sarThrustMinPct and thrustBars >= sarThrustMinBars
+
+    // Spec rule 2 as a BOOLEAN, tested directly on the two MAs the rule names.
+    // Deliberately not derived from fMaStack: that blends order with incline
+    // 50/50, so a perfect 10>20>50>200 stack of flat MAs clears 0.5 without a
+    // single one of them rising.
+    float inc10 = sarIncline(sma10, sarMaSlopeLen, sarMaSlopeFull)
+    float inc20 = sarIncline(sma20, sarMaSlopeLen, sarMaSlopeFull)
+    bool  maIncOk = inc10 > sarGateMinIncline and inc20 > sarGateMinIncline
+
+    // --- contraction: recent base range% vs thrust-leg range% ---------------
+    //
+    // THE MEASURE IS (high - low) / close, PER BAR, AVERAGED PER WINDOW.
+    // Not TR, and not TR/close. Both of those were tried and both fail the
+    // control below. The requirement this has to meet is precise:
+    //
+    //   THE RULE MUST READ 1.000 WHEN THE TWO WINDOWS HAVE THE SAME PERCENTAGE
+    //   VOLATILITY, NO MATTER HOW MUCH PRICE MOVED BETWEEN THEM.
+    //
+    // The rule compares a base against a thrust leg that is a >=30% advance BY
+    // CONSTRUCTION, so the two windows differ in price level AND in drift, and
+    // those are two separate confounds pulling in OPPOSITE directions:
+    //
+    //   * price level -- absolute range grows with price, so the later, higher
+    //     window reads wider at equal percentage volatility. Biases r UP.
+    //   * trend gap -- TR takes the previous close into account, so a strongly
+    //     trending window has TR > (high - low) purely from the drift. That
+    //     inflates the DENOMINATOR. Biases r DOWN.
+    //
+    // Measured on 4000 random GBM series per row, base and thrust given the
+    // IDENTICAL sigma and only the drift changed (so 1.000 is the correct answer
+    // on every row):
+    //
+    //     drift/bar   total move   mean TR   mean TR/close   mean (h-l)/close
+    //        0.0%           0%      0.999        1.003            1.002
+    //        0.5%          13%      1.053        1.001            1.002
+    //        1.0%          27%      1.102        0.994            1.000
+    //        2.0%          63%      1.156        0.939            1.004
+    //        3.0%         109%      1.172        0.861            1.003
+    //        5.0%         239%      1.144        0.698            1.001
+    //
+    // Absolute TR fails high (it was cutting 180 candidates to 7 on U). TR/close
+    // removes the price level but leaves the trend gap uncancelled, so it fails
+    // LOW -- it overcorrects, and on U it moved every percentile the wrong way.
+    // (high - low)/close is flat at 1.000 across a 239% move because it carries
+    // neither confound: no previous close, and divided by its own price.
+    //
+    // Cost of the choice, stated: an overnight gap inside the base no longer
+    // counts toward its range. For "is the recent action quieter than the
+    // thrust" that is the right call, and it is the only variant that is
+    // drift-independent -- which is the property this rule's claim depends on.
+    //
+    // The ratio is dimensionless either way, so sarCtrZeroR / sarCtrFullR /
+    // sarGateMinContract keep their meaning and units exactly. Still untouched.
+    float rngPct        = close > 0.0 ? (high - low) / close : na
+    int   ctrN          = math.max(sarCtrMinBars, math.min(math.max(baseBars, 1), sarCtrMaxBars))
+    float recentRngPct  = sarMeanRange(rngPct, 1, ctrN)
+    int   thrFrom       = na(pivOff) ? 0 : pivOff
+    int   thrTo         = na(lowOff) ? -1 : lowOff - 1
+    float thrustRngPct  = sarMeanRange(rngPct, thrFrom, thrTo)
+    int   coreOff       = sarThrustCoreOff(pivOff, pivHi, lowOff, swLow, sarThrustCoreFrac)
+    float coreRngPct    = sarMeanRange(rngPct, thrFrom, na(coreOff) ? -1 : coreOff - 1)
+
+    // --- volume dry-up ------------------------------------------------------
+    //
+    // DOLLARS, not shares. The two windows sit at different price levels by
+    // construction, and at constant dollar participation shares = dollars/price,
+    // so the higher-priced base showed fewer shares for identical real activity.
+    // Measured bias on shares at constant dollar flow: 0.880 / 0.819 / 0.705 /
+    // 0.565 / 0.419 at 30/50/100/200/400% thrust, where the truth is 1.000 --
+    // it PASSED the <= 0.70 gate on bias alone at a 200% thrust. Opposite sign
+    // to the contraction bias: this one was too PERMISSIVE.
+    float dollarBar = close * volume
+    float baseVol   = sarMeanRange(dollarBar, 1, math.max(baseBars, 1))
+    float thrustVol = sarMeanRange(dollarBar, thrFrom, thrTo)
+    float volRatio  = na(baseVol) or na(thrustVol) or thrustVol <= 0.0 ? na : baseVol / thrustVol
+
+    // --- close-to-close volatility ratio, DIAGNOSTIC ONLY ---------------------
+    // The same comparison built from squared log returns instead of the bar's
+    // range. Predicted to be worse, and measured so: on the null model its IQR
+    // is 0.35 against range%'s 0.17, because high-low range is a more efficient
+    // volatility estimator than close-to-close at equal bar count. Exported so
+    // that is confirmed on real bars rather than asserted.
+    float lr2 = na(close[1]) or close[1] <= 0.0 or close <= 0.0 ? na : math.pow(math.log(close / close[1]), 2.0)
+    float ccBase = sarMeanRange(lr2, 1, ctrN)
+    float ccThr  = sarMeanRange(lr2, thrFrom, thrTo)
+    float ccRatio = na(ccBase) or na(ccThr) or ccThr <= 0.0 ? na : math.sqrt(ccBase) / math.sqrt(ccThr)
+
+    // --- swing structure ----------------------------------------------------
+    // Both slope sources are computed unconditionally so their per-call-site
+    // parameter history stays aligned bar to bar; the choice is made after.
+    [pSlopeH, pSlopeL, nPh, nPl] = sarPivotSlopes(ph, pl, baseBars, sarPivLen)
+    [bSlopeH, bSlopeL] = sarBarSlopes(high, low, baseBars)
+    float slopeH = nPh >= sarStrMinPivots ? pSlopeH : bSlopeH
+    float slopeL = nPl >= sarStrMinPivots ? pSlopeL : bSlopeL
+    float adrPrice = na(adr) ? na : close * adr / 100.0
+
+    // --- coiling, as z against each measure's own null -----------------------
+    // Divided by the null scale for THIS base length, so the signal bar is a
+    // constant -2 (range slope) / +2 (envelope) whatever the base length is.
+    float coilN     = sarCoilNullAt(sarCoilNullRange, baseBars)
+    float coilRaw   = sarRangeSlope(baseBars)
+    float coilRangeZ = na(coilRaw) or na(coilN) or coilN <= 0.0 ? na : coilRaw / coilN
+    // Envelope: lows rising minus highs falling, in base-ranges per bar.
+    // Positive = converging. bSlopeH/bSlopeL are the raw bar slopes, already
+    // computed above over the same window.
+    float baseRngPx = na(recentRngPct) ? na : recentRngPct * close
+    float envN      = sarCoilNullAt(sarCoilNullEnv, baseBars)
+    float envRaw    = na(bSlopeH) or na(bSlopeL) or na(baseRngPx) or baseRngPx <= 0.0 ? na : (bSlopeL - bSlopeH) / baseRngPx
+    float coilEnvZ  = na(envRaw) or na(envN) or envN <= 0.0 ? na : envRaw / envN
+
+    // --- tightness ----------------------------------------------------------
+    float rngSum  = 0.0
+    float bodySum = 0.0
+    int   tn      = 0
+    int   tgtN    = math.max(sarTgtLen, 1)
+    for i = 1 to tgtN
+        float h = high[i]
+        float l = low[i]
+        float c = close[i]
+        float o = open[i]
+        if not na(h) and not na(l) and not na(c) and not na(o) and c > 0.0
+            rngSum  += (h - l) / c * 100.0
+            bodySum += math.abs(c - o) / c * 100.0
+            tn += 1
+    float rngRatio  = tn == 0 or na(adr) or adr <= 0.0 ? na : (rngSum / tn) / adr
+    float bodyRatio = tn == 0 or na(adr) or adr <= 0.0 ? na : (bodySum / tn) / adr
+
+    // --- eligibility & trigger ---------------------------------------------
+    float dollarVolM = na(dvol) ? na : dvol / 1000000.0
+    float volExp     = na(avgVol) or avgVol <= 0.0 ? na : volume / avgVol
+    bool  breakout   = not na(pivHi) and close > pivHi
+    bool  breakConf  = breakout and not na(volExp) and volExp >= sarBreakVolMlt
+
+    SarState.new(historyOk = histOk, deepHistory = deepHist, eligible = sarEligible(close, adr, dollarVolM), price = close, adrPct = adr, dollarVolM = dollarVolM, ma10 = sma10, baseValid = baseValid, thrustValid = thrustValid, maInclineOk = maIncOk, pivotLevel = sarPivotLevel(pivHi), prevHigh = high[1], distToPivot = sarDistToPivot(pivHi, close), baseBars = baseBars, thrustBars = thrustBars, thrustPct = thrustPct, retracePct = retracePct, volExpansion = volExp, ctrRatio = sarContractionRatio(recentRngPct, thrustRngPct), ctrPivOff = nz(pivOff, 0), ctrLowOff = nz(lowOff, 0), ctrBaseRng = recentRngPct, ctrThrRng = thrustRngPct, ctrCoreOff = nz(coreOff, 0), ctrCoreRng = coreRngPct, ccRatio = ccRatio, volRatio = volRatio, coilRangeZ = coilRangeZ, coilEnvZ = coilEnvZ, inc10 = inc10, inc20 = inc20, fwdRet1 = na, fwdMae1 = na, fwdRet2 = na, fwdMae2 = na, fwdRet3 = na, fwdMae3 = na, trgRet1 = na, trgMae1 = na, trgRet2 = na, trgMae2 = na, trgRet3 = na, trgMae3 = na, trgRisk2 = na, setupTrig2 = na, rawRet2 = na, rawMae2 = na, rawRisk2 = na, uncRet1 = na, uncMae1 = na, uncRet2 = na, uncMae2 = na, uncRet3 = na, uncMae3 = na, trgRisk1 = na, trgRisk3 = na, uncRisk1 = na, uncRisk2 = na, uncRisk3 = na, exTrgR = na, exTrgN = na, exTrgK = na, exUncR = na, exUncN = na, exUncK = na, exNkdR = na, exNkdN = na, exNkdK = na, breakout = breakout, breakoutConfirmed = breakConf, fThrust = sarThrustScore(thrustPct), fMaStack = sarMaStackScore(sma10, sma20, sma50, sma200), fPullback = sarPullbackScore(baseLow, sma10, sma20, adrPrice, retracePct), fContraction = sarContractionScore(recentRngPct, thrustRngPct), fStructure = sarStructureScore(slopeH, slopeL, adrPrice), fVolDryUp = sarVolDryUpScore(baseVol, thrustVol), fTightness = sarTightnessScore(rngRatio, bodyRatio), fRs = 0.0, perf1 = sarPerfPct(sarRsLen1), perf3 = sarPerfPct(sarRsLen3), perf6 = sarPerfPct(sarRsLen6), score = 0.0)
+
+// Add the benchmark-relative pieces. MUST run in the CHART context, where the
+// benchmark values are valid (see invariant 2 at the top of this file).
+sarFinalize(SarState s, float b1, float b3, float b6, bool benchUp) =>
+    s.fRs := nz(sarRsProxy(s.perf1, s.perf3, s.perf6, b1, b3, b6))
+    s.score := sarConviction(s.fThrust, s.fMaStack, s.fPullback, s.fContraction, s.fStructure, s.fVolDryUp, s.fTightness, s.fRs, s.baseValid, s.thrustValid, benchUp)
+    s
+
+
+// =============================================================================
+//  SECTION 10 · POOLED-PANEL SUPPORT
+// =============================================================================
+//
+// Everything a host needs to pool the funnel across many tickers instead of
+// reading it one chart at a time. Nothing here is read by a gate, a score or an
+// order -- it exists to answer "is this U, or is it the rule?" for measures that
+// read as noise on a single symbol.
+//
+// There is deliberately NO separate sarFunnelPack(). A host that unpacks a
+// symbol already reconstructs every funnel condition through sarSetupConditions()
+// -- the dashboard does exactly that today -- so a second pack would duplicate
+// the conditions AND cost a second request.security() per symbol, halving how
+// many tickers fit under the 40-call ceiling. The only thing a host CANNOT
+// reconstruct is the forward outcome, because that needs the symbol's own price
+// history. So that alone is computed here and appended to sarPack().
+//
+// Per-bar values, never running totals: the host accumulates, which keeps every
+// counter in one context where it can be inspected. That is the pattern the
+// contraction diagnostic already proved correct on real data -- U reported 1146
+// base bars from the dashboard, matching its strategy funnel row exactly.
+
+// Realised outcome of a setup detected `n` bars ago. BACKWARD-LOOKING ONLY: at
+// bar t this reads bar t-n and the window that has already closed between them,
+// so it evaluates on every bar without lookahead.
+//
+// The reference price is the SETUP bar's close, not a fill. The strategy enters
+// on a later breakout trigger at a different price, so this measures WHAT
+// FOLLOWED A DETECTED SETUP, not what the strategy earned. Stated because the
+// two are easy to confuse and only one of them is a backtest.
+//
+// `setupNow` is just "anchor here": sarPack() also calls this with s.historyOk to
+// build the UNCONDITIONAL control, so the setup distribution and its baseline are
+// produced by the same arithmetic and cannot differ by a formula detail.
+sarForwardOutcome(bool setupNow, simple int n) =>
+    float _warm = close[60] + low[60]        // == sarFwdBars* maxval
+    bool  was   = setupNow[n]
+    float entry = close[n]
+    float lo    = ta.lowest(low, n)          // bars t-n+1 .. t: the window AFTER entry
+    bool  ok    = was and not na(entry) and entry > 0.0
+    float ret   = ok ? (close / entry - 1.0) * 100.0 : na
+    float mae   = ok and not na(lo) ? (lo / entry - 1.0) * 100.0 : na
+    [ret, mae]
+
+// Realised outcome of a TRIGGER `n` bars ago -- the same measurement as
+// sarForwardOutcome(), anchored on the breakout bar instead of the setup bar.
+// Backward-looking in exactly the same way, so no lookahead.
+//
+// This is the honest form of "what does the entry add". Splitting the SETUP
+// population by whether it later triggered would not be: the trigger is itself a
+// close above the pivot, i.e. a positive move since the setup bar, so that split
+// manufactures a gap out of nothing. Anchoring on the trigger bar conditions on
+// nothing that had not already happened at bar 0.
+//
+// trgRisk is the stop distance the spec would take on that bar -- entry to the
+// bar's own low, as a % of entry -- so a host can put the move and the drawdown
+// in R rather than in percent. Without it a -12% excursion is unreadable: it is
+// survivable behind a 20% stop and fatal behind a 3% one.
+sarTriggerOutcome(bool trigNow, simple int n) =>
+    float _warm = close[60] + low[60]        // == sarFwdBars* maxval
+    bool  was   = trigNow[n]
+    float entry = close[n]
+    float stop  = low[n]
+    float lo    = ta.lowest(low, n)
+    bool  ok    = was and not na(entry) and entry > 0.0
+    float ret   = ok ? (close / entry - 1.0) * 100.0 : na
+    float mae   = ok and not na(lo) ? (lo / entry - 1.0) * 100.0 : na
+    float risk  = ok and not na(stop) and entry > stop ? (entry - stop) / entry * 100.0 : na
+    [ret, mae, risk]
+
+// THE EXIT RULE AS SPECIFIED, simulated bar by bar. Enter at the signal bar's
+// close, stop at that bar's low, otherwise hold until a daily close below the
+// 10 SMA. No fixed horizon.
+//
+// Every other outcome function here holds a fixed window, and a fixed window is
+// not a conservative approximation of this rule -- it is a different rule. The
+// strategy's whole premise is a bounded loss against an open-ended ride, and a
+// 20-bar cap truncates exactly the half of that premise which is supposed to pay
+// for the other half.
+//
+// Causal, and visibly so: every branch reads only this bar and state carried from
+// earlier bars. Nothing is indexed forward, so there is no lookahead to argue
+// about. Emits na except on the bar a position closes, which makes the population
+// "completed trades" rather than "bars" -- the right denominator for an
+// expectancy.
+//
+// ORDER IS THE RULE. Exits are evaluated before entries, so a signal arriving
+// while already in a position is ignored rather than pyramiding, and the stop is
+// checked before the moving average, so a bar that both breaks the stop and
+// closes below the MA is recorded as the stop -- the worse of the two, and the one
+// that would have filled first intrabar.
+//
+// GAPS ARE NOT ASSUMED AWAY. If the bar opens below the stop the fill is the open,
+// not the stop, so the result is worse than -1 R. This deliberately breaks the
+// -1 R floor that the elementwise stop-apply in the host imposes, because the
+// floor is a modelling artifact and a gap through the stop is the way the "bounded
+// loss" premise actually fails. It also bites the two populations differently: a
+// 2.2%-wide random-bar stop is gapped through far more often than a 10.5%-wide
+// breakout stop, which is a real difference between them and not one to hide.
+//
+// TWO CALL SITES ARE REQUIRED, and the duplication is load-bearing. Pine gives
+// each call site its own `var` state, so the trigger machine and the baseline
+// machine are independent positions. One site called twice would be a single
+// machine serving both populations and would silently interleave them.
+//
+// Returns [realised R, bars held, exit kind] -- kind 1 = stopped, 2 = closed
+// below the MA.
+sarExitOutcome(bool entryNow, float ma) =>
+    var bool  inPos = false
+    var float ent   = na
+    var float stp   = na
+    var int   held  = 0
+    float outR = na
+    float outN = na
+    float outK = na
+    if inPos
+        held += 1
+        float risk = ent - stp
+        if low <= stp
+            float fill = open < stp ? open : stp
+            outR := (fill - ent) / risk
+            outN := held
+            outK := 1.0
+            inPos := false
+        else if not na(ma) and close < ma
+            outR := (close - ent) / risk
+            outN := held
+            outK := 2.0
+            inPos := false
+    // `close > low` is not a filter on quality, it is what makes R defined: a bar
+    // closing exactly on its low prices a zero-width stop and would divide by zero.
+    if not inPos and entryNow and close > low
+        inPos := true
+        ent   := close
+        stp   := low
+        held  := 0
+    [outR, outN, outK]
+
+// Did the setup `n` bars ago ever trigger inside its own window? 1 / 0, or na if
+// there was no setup there.
+//
+// The window is bars t-n .. t INCLUSIVE of the setup bar, because a setup bar can
+// also be its own trigger bar: base quality is measured from bar 1 back and bar 0
+// is trigger-only (invariant 1), so the two are not exclusive.
+//
+// Read as a diagnostic only. Both halves of the split it produces condition on
+// something that happened AFTER the bar being measured, so neither half is a
+// tradeable population -- see sarTriggerOutcome() for the form that is.
+sarSetupTriggered(bool setupNow, bool trigNow, simple int n) =>
+    float _warm = close[60]
+    bool  was   = setupNow[n]
+    float fired = math.sum(trigNow ? 1.0 : 0.0, n + 1)
+    was ? (fired > 0.0 ? 1.0 : 0.0) : na
+
+// =============================================================================
+//  SECTION 9 · TRANSPORT  (pure serialisation, no logic)
+// =============================================================================
+//
+//  request.security() carries tuples reliably, so hosts move a state across
+//  contexts as sarPack(sarAnalyze()) and rebuild it with sarUnpack(). Field
+//  order below is the contract -- change it in BOTH functions and the UDT, or
+//  every host silently reads the wrong column.
+//
+//   1 historyOk           8 dollarVolM      15 volExpansion    22 fTightness
+//   2 deepHistory         9 ma10            16 fThrust         23 perf1
+//   3 eligible           10 pivotLevel      17 fMaStack        24 perf3
+//   4 baseValid          11 prevHigh        18 fPullback       25 perf6
+//   5 thrustValid        12 distToPivot     19 fContraction    26 maInclineOk
+//   6 breakoutConfirmed  13 thrustPct       20 fStructure       27 ctrRatio
+//                                                              28 ctrPivOff
+//                                                              29 ctrLowOff
+//                                                              30 ctrBaseRng
+//                                                              31 ctrThrRng
+//                                                              32 ctrCoreOff
+//                                                              33 ctrCoreRng
+//                                                              34 ccRatio
+//                                                              35 volRatio
+//                                                              36 coilRangeZ
+//                                                              37 coilEnvZ
+//                                                              38 inc10
+//                                                              39 inc20
+//                                                              40 baseBars
+//                                                              41 fwdRet1
+//                                                              42 fwdMae1
+//                                                              43 fwdRet2
+//                                                              44 fwdMae2
+//                                                              45 fwdRet3
+//                                                              46 fwdMae3
+//                                                              47 trgRet1
+//                                                              48 trgMae1
+//                                                              49 trgRet2
+//                                                              50 trgMae2
+//                                                              51 trgRet3
+//                                                              52 trgMae3
+//                                                              53 trgRisk2
+//                                                              54 setupTrig2
+//                                                              55 breakout
+//                                                              56 rawRet2
+//                                                              57 rawMae2
+//                                                              58 rawRisk2
+//                                                              59 uncRet1
+//                                                              60 uncMae1
+//                                                              61 uncRet2
+//                                                              62 uncMae2
+//                                                              63 uncRet3
+//                                                              64 uncMae3
+//                                                              65 trgRisk1
+//                                                              66 trgRisk3
+//                                                              67 uncRisk1
+//                                                              68 uncRisk2
+//                                                              69 uncRisk3
+//                                                              70 exTrgR
+//                                                              71 exTrgN
+//                                                              72 exTrgK
+//                                                              73 exUncR
+//                                                              74 exUncN
+//                                                              75 exUncK
+//   7 adrPct             14 retracePct      21 fVolDryUp
+//
+//  maInclineOk is appended at the END rather than slotted next to thrustValid
+//  where it belongs logically: appending cannot silently shift any existing
+//  field, so a host that was not rebuilt fails loudly on arity instead of
+//  quietly reading the wrong column.
+//
+//  baseBars was in the dropped list until the MA-incline audit needed it: the
+//  gate's pass rate has to be readable AGAINST BASE LENGTH to tell "the trend is
+//  up" apart from "the base is short", and the two look identical without it.
+//
+//  breakout joined the tuple for the same reason baseBars did: the number of
+//  setups that break the pivot BEFORE the volume gate is what prices what
+//  sarBreakVolMlt costs in sample size, and no host can reconstruct it.
+//
+//  uncRet* / uncMae* joined for the same reason again, and are the most important
+//  of the three: they are the UNCONDITIONAL control for the setup distribution.
+//  A host can pool a setup's forward outcome but cannot compute the same window
+//  over every bar itself -- that needs the symbol's own price history, which only
+//  exists in this context. Six more floats on the tuple is the whole cost of
+//  turning "the setups return -1.4%" into a statement that has a denominator.
+//
+//  Dropped on purpose (chart-local or trivially recomputable): price,
+//  thrustBars, fRs, score. If a host ever hits a memory ceiling, drop
+//  thrustPct / retracePct / prevHigh from this tuple first.
+// =============================================================================
+
+sarPack(SarState s) =>
+    // The forward outcome is the one thing a host cannot reconstruct from the
+    // unpacked state: it needs the SYMBOL's price history, which only exists
+    // inside this context. Everything else the host derives for itself.
+    [_ct, _cm, _cp, _cc, _cv, _cs, setupOk] = sarSetupConditions(s)
+    bool setupNow = s.baseValid and not na(s.pivotLevel) and setupOk
+    // Three separate call sites on purpose: sarForwardOutcome() indexes the
+    // `setupNow` PARAMETER, and Pine tracks parameter history per call site, so
+    // one site called three times would share one buffer.
+    [fwdRet1, fwdMae1] = sarForwardOutcome(setupNow, sarFwdBars1)
+    [fwdRet2, fwdMae2] = sarForwardOutcome(setupNow, sarFwdBars2)
+    [fwdRet3, fwdMae3] = sarForwardOutcome(setupNow, sarFwdBars3)
+    // The strategy's Daily trigger, rule for rule: the setup holds AND this bar
+    // closes above the pivot on expanding volume. A superset of its actual
+    // entries -- the regime / eligibility / score gates and the flat-and-sized
+    // check are host-side and deliberately not applied, so this isolates what the
+    // BREAKOUT contributes rather than what the whole pipeline earns.
+    bool trigNow = setupNow and s.breakoutConfirmed
+    // The stop distance is kept at ALL THREE windows, not just B. It was
+    // discarded at A and C while window B was the only one read in R; the trigger
+    // baseline needs the same three windows on both sides to be a comparison.
+    [trgRet1, trgMae1, trgRisk1] = sarTriggerOutcome(trigNow, sarFwdBars1)
+    [trgRet2, trgMae2, trgRisk2] = sarTriggerOutcome(trigNow, sarFwdBars2)
+    [trgRet3, trgMae3, trgRisk3] = sarTriggerOutcome(trigNow, sarFwdBars3)
+    float setupTrig2 = sarSetupTriggered(setupNow, trigNow, sarFwdBars2)
+    // Separate call site again, and a separate trigger: the pivot break WITHOUT
+    // the volume confirmation. Its own history buffer, for the same reason.
+    bool rawTrig = setupNow and s.breakout
+    [rawRet2, rawMae2, rawRisk2] = sarTriggerOutcome(rawTrig, sarFwdBars2)
+    // THE UNCONDITIONAL CONTROL: the identical measurement with the setup
+    // condition removed. Three more call sites, for the same parameter-history
+    // reason as above.
+    //
+    // The anchor is s.historyOk, NOT a literal `true`. That is the load-bearing
+    // choice in this control. historyOk means the scanner had enough bars behind
+    // it to detect a setup at all, so anchoring here makes the control population
+    // exactly "every bar a setup could have been found on" -- a strict superset
+    // of the setup population over the SAME bars. A literal `true` would instead
+    // add each symbol's first ~scanDepth bars, which no setup can ever occupy;
+    // those bars are concentrated at the start of every symbol's history, so the
+    // control would silently carry a different period mix than the thing it is
+    // controlling for, which is the one way this measurement can lie.
+    [uncRet1, uncMae1] = sarForwardOutcome(s.historyOk, sarFwdBars1)
+    [uncRet2, uncMae2] = sarForwardOutcome(s.historyOk, sarFwdBars2)
+    [uncRet3, uncMae3] = sarForwardOutcome(s.historyOk, sarFwdBars3)
+    // ... and the same control for the TRIGGER measurement, which needs one thing
+    // the above cannot give: the stop distance. The entry hypothesis lives
+    // entirely in R against the anchor bar's own low, and a bar's low-of-day stop
+    // is not a constant -- a wide breakout bar prices a wider stop than a quiet
+    // one, so R normalises the two populations by DIFFERENT divisors. Without a
+    // random-bar control carrying its own stop distance, "+0.18 R at 53%" cannot
+    // be told apart from "a low-of-day stop is structurally favourable on any
+    // bar", which would be a fact about the stop and not about the breakout.
+    //
+    // Three more call sites, same parameter-history reason. ret/mae come back
+    // identical to uncRet*/uncMae* by construction (sarTriggerOutcome computes
+    // them with the same two lines) and are discarded here: each comparison is
+    // then produced end to end by ONE function -- the setup-vs-baseline pair by
+    // sarForwardOutcome, the trigger-vs-baseline pair by sarTriggerOutcome -- so
+    // neither can drift from its own control by a formula detail. Calling
+    // sarForwardOutcome from inside sarTriggerOutcome would remove the
+    // duplication and reintroduce the shared-history-buffer bug instead.
+    [_ur1, _um1, uncRisk1] = sarTriggerOutcome(s.historyOk, sarFwdBars1)
+    [_ur2, _um2, uncRisk2] = sarTriggerOutcome(s.historyOk, sarFwdBars2)
+    [_ur3, _um3, uncRisk3] = sarTriggerOutcome(s.historyOk, sarFwdBars3)
+    // THE EXIT RULE AS SPECIFIED, on both populations. Two call sites, and the
+    // duplication is required rather than tolerated: Pine gives each call site its
+    // own `var` state, so these are two independent position machines. One site
+    // called twice would be a single machine interleaving both populations.
+    //
+    // The control is a STRIDED random bar, not every bar: one machine cannot hold
+    // a thousand overlapping trades. Its anchor is s.historyOk, the same anchor
+    // every other control here uses, intersected with a fixed stride. Known bias,
+    // stated in sarExitBaseStride's tooltip: bars inside a long hold can never
+    // become entries, so bars shortly after an exit are over-represented.
+    // The signal is gated by sarExitUseVolGate, not hardcoded: the volume gate
+    // failed its own null test and roughly halves the completed-trade count, so
+    // both readings are wanted. Note the CONTROL below does not depend on it and
+    // is therefore identical in either run -- which is what makes a gate-on and a
+    // gate-off run comparable to each other through their shared baseline.
+    [exTrgR, exTrgN, exTrgK] = sarExitOutcome(sarExitUseVolGate ? trigNow : rawTrig, s.ma10)
+    [exUncR, exUncN, exUncK] = sarExitOutcome(s.historyOk and bar_index % sarExitBaseStride == 0, s.ma10)
+    // THE FALSIFICATION ARM -- open question 7. A third independent position
+    // machine (third call site, same `var`-per-call-site reason as above), fed a
+    // NAKED breakout: a close above the prior N-bar high, and nothing else.
+    //
+    // What it is for. The holding-time asymmetry is the one finding that survived
+    // every control, but the setup gate was separately shown to add nothing over a
+    // random bar at its own bar. Those two facts together mean the asymmetry may
+    // belong to the BREAKOUT rather than to the SAR setup -- a description that
+    // needs none of the five rules to be true. Nothing measured so far can tell
+    // the two apart, because every trigger population so far has the setup
+    // conjunction upstream of it.
+    //
+    // Read, pre-stated (SPEC §10b, open question 7):
+    //   naked holds ~as long  -> the setup definition is unnecessary as well as
+    //                            inert; the finding is about breakouts generally.
+    //   naked holds much less -> the setup gate contributes something the
+    //                            forward-return tests could not see. First
+    //                            positive evidence for any component of this
+    //                            system.
+    //
+    // Deliberately anchored on s.historyOk alone, exactly like the strided control
+    // -- NOT on eligibility and NOT on any setup field. That makes the three arms a
+    // clean ladder over one universe: setup+break, break only, neither. Adding a
+    // gate here to "make it fairer" would destroy the only comparison it can make.
+    float nakedHi = ta.highest(high, sarNakedBars)[1]
+    bool  nakedBrk = s.historyOk and not na(nakedHi) and close > nakedHi
+    [exNkdR, exNkdN, exNkdK] = sarExitOutcome(nakedBrk, s.ma10)
+    [s.historyOk, s.deepHistory, s.eligible, s.baseValid, s.thrustValid, s.breakoutConfirmed, s.adrPct, s.dollarVolM, s.ma10, s.pivotLevel, s.prevHigh, s.distToPivot, s.thrustPct, s.retracePct, s.volExpansion, s.fThrust, s.fMaStack, s.fPullback, s.fContraction, s.fStructure, s.fVolDryUp, s.fTightness, s.perf1, s.perf3, s.perf6, s.maInclineOk, s.ctrRatio, s.ctrPivOff, s.ctrLowOff, s.ctrBaseRng, s.ctrThrRng, s.ctrCoreOff, s.ctrCoreRng, s.ccRatio, s.volRatio, s.coilRangeZ, s.coilEnvZ, s.inc10, s.inc20, s.baseBars, fwdRet1, fwdMae1, fwdRet2, fwdMae2, fwdRet3, fwdMae3, trgRet1, trgMae1, trgRet2, trgMae2, trgRet3, trgMae3, trgRisk2, setupTrig2, s.breakout, rawRet2, rawMae2, rawRisk2, uncRet1, uncMae1, uncRet2, uncMae2, uncRet3, uncMae3, trgRisk1, trgRisk3, uncRisk1, uncRisk2, uncRisk3, exTrgR, exTrgN, exTrgK, exUncR, exUncN, exUncK, exNkdR, exNkdN, exNkdK]
+
+sarUnpack(bool historyOk, bool deepHistory, bool eligible, bool baseValid, bool thrustValid, bool breakoutConfirmed, float adrPct, float dollarVolM, float ma10, float pivotLevel, float prevHigh, float distToPivot, float thrustPct, float retracePct, float volExpansion, float fThrust, float fMaStack, float fPullback, float fContraction, float fStructure, float fVolDryUp, float fTightness, float perf1, float perf3, float perf6, bool maInclineOk, float ctrRatio, int ctrPivOff, int ctrLowOff, float ctrBaseRng, float ctrThrRng, int ctrCoreOff, float ctrCoreRng, float ccRatio, float volRatio, float coilRangeZ, float coilEnvZ, float inc10, float inc20, int baseBars, float fwdRet1, float fwdMae1, float fwdRet2, float fwdMae2, float fwdRet3, float fwdMae3, float trgRet1, float trgMae1, float trgRet2, float trgMae2, float trgRet3, float trgMae3, float trgRisk2, float setupTrig2, bool breakout, float rawRet2, float rawMae2, float rawRisk2, float uncRet1, float uncMae1, float uncRet2, float uncMae2, float uncRet3, float uncMae3, float trgRisk1, float trgRisk3, float uncRisk1, float uncRisk2, float uncRisk3, float exTrgR, float exTrgN, float exTrgK, float exUncR, float exUncN, float exUncK, float exNkdR, float exNkdN, float exNkdK) =>
+    SarState.new(historyOk = historyOk, deepHistory = deepHistory, eligible = eligible, price = na, adrPct = adrPct, dollarVolM = dollarVolM, ma10 = ma10, baseValid = baseValid, thrustValid = thrustValid, maInclineOk = maInclineOk, pivotLevel = pivotLevel, prevHigh = prevHigh, distToPivot = distToPivot, baseBars = baseBars, thrustBars = 0, thrustPct = thrustPct, retracePct = retracePct, volExpansion = volExpansion, ctrRatio = ctrRatio, ctrPivOff = ctrPivOff, ctrLowOff = ctrLowOff, ctrBaseRng = ctrBaseRng, ctrThrRng = ctrThrRng, ctrCoreOff = ctrCoreOff, ctrCoreRng = ctrCoreRng, ccRatio = ccRatio, volRatio = volRatio, coilRangeZ = coilRangeZ, coilEnvZ = coilEnvZ, inc10 = inc10, inc20 = inc20, fwdRet1 = fwdRet1, fwdMae1 = fwdMae1, fwdRet2 = fwdRet2, fwdMae2 = fwdMae2, fwdRet3 = fwdRet3, fwdMae3 = fwdMae3, trgRet1 = trgRet1, trgMae1 = trgMae1, trgRet2 = trgRet2, trgMae2 = trgMae2, trgRet3 = trgRet3, trgMae3 = trgMae3, trgRisk2 = trgRisk2, setupTrig2 = setupTrig2, rawRet2 = rawRet2, rawMae2 = rawMae2, rawRisk2 = rawRisk2, uncRet1 = uncRet1, uncMae1 = uncMae1, uncRet2 = uncRet2, uncMae2 = uncMae2, uncRet3 = uncRet3, uncMae3 = uncMae3, trgRisk1 = trgRisk1, trgRisk3 = trgRisk3, uncRisk1 = uncRisk1, uncRisk2 = uncRisk2, uncRisk3 = uncRisk3, exTrgR = exTrgR, exTrgN = exTrgN, exTrgK = exTrgK, exUncR = exUncR, exUncN = exUncN, exUncK = exUncK, exNkdR = exNkdR, exNkdN = exNkdN, exNkdK = exNkdK, breakout = breakout, breakoutConfirmed = breakoutConfirmed, fThrust = fThrust, fMaStack = fMaStack, fPullback = fPullback, fContraction = fContraction, fStructure = fStructure, fVolDryUp = fVolDryUp, fTightness = fTightness, fRs = 0.0, perf1 = perf1, perf3 = perf3, perf6 = perf6, score = 0.0)
+
+// <<<DEV-ONLY>>>
+// Smoke test: proves the whole graph compiles and produces a number.
+// A request.security() tuple must be destructured on the spot -- Pine has no
+// anonymous tuple value you can assign to a single variable.
+[devB1, devB3, devB6, devBUp, devBRef] = request.security(sarBenchSym, "D", sarBenchPack(), lookahead = barmerge.lookahead_off)
+plot(devBRef, "bench fast SMA", display = display.none)   // field 5, kept referenced
+plot(sarFinalize(sarAnalyze(), devB1, devB3, devB6, devBUp).score, "SAR score", color.new(color.teal, 0))
+// <<<END-DEV-ONLY>>>

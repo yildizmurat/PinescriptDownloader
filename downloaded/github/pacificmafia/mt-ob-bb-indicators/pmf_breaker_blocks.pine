@@ -1,0 +1,421 @@
+//@version=6
+indicator("Breaker Blocks — draft 0.6", overlay = true, max_boxes_count = 500, dynamic_requests = true)
+
+// BB01-4: close-through of an unbroken OB, with at least one intervening candle.
+// OB confirmation candle -> intervening source candle -> ignore candle.
+// Untouched OB -> BB; mitigated OB -> PBB; partially retested PBB -> PMBB.
+// PBB/PMBB display only the remaining area; later FVG covers are separate context.
+// Visual research tool only. No orders, alerts, or performance claims.
+string timeframeList = input.text_area("15m, 1H, 2H, 4H, 8H, 12H, 1D, 2D, 3D, 1W, 2W, 3W, 4W, 1M, 2M, 3M, 6M, 12M", "Timeframes (comma-separated)", group = "Timeframes", tooltip = "Up to 40 unique timeframes. Use m for minutes, H for hours, D for days, W for weeks, M for months. Example: 15m, 8H, 1D, 7W, 4M. Remove an item to hide it. Duplicates are ignored. Bare numbers are minutes.")
+
+float minimumZoneBps = input.float(0.0, "Minimum zone size (bps)", minval = 0.0, maxval = 10000.0, step = 1.0, group = "Zone size", tooltip = "Top-to-bottom width: (top - bottom) / top x 10,000. A 60,000 to 59,940 zone is 10 bps. 0 disables the filter; equality passes. PBB/PMBB use the remaining area. Hidden zones keep tracking and still count toward the history limit.")
+
+color bullColor = input.color(color.rgb(46, 160, 67), "Bullish", group = "Appearance")
+color bearColor = input.color(color.rgb(239, 68, 68), "Bearish", group = "Appearance")
+int transparency = input.int(90, "Fill transparency", minval = 0, maxval = 100, group = "Appearance", tooltip = "90 = faint. Lower values are denser. Separate overlapping boxes build up colour.")
+bool borders = input.bool(false, "Show borders", group = "Appearance")
+bool labels = input.bool(true, "Show timeframe labels", group = "Appearance")
+int labelOffset = input.int(15, "Label offset right (chart bars)", minval = 0, maxval = 100, group = "Appearance")
+bool showUntouched = input.bool(true, "Show untouched blocks", group = "Block grades")
+bool showMitigated = input.bool(true, "Show mitigated blocks", group = "Block grades", tooltip = "A later completed source candle touches the BB without reaching its far edge. Hiding this grade does not stop its tracking.")
+bool showBroken = input.bool(true, "Show broken blocks", group = "Block grades")
+bool showBB = input.bool(true, "Show BB", group = "Block types")
+bool showPBB = input.bool(true, "Show PBB", group = "Block types")
+bool showPMBB = input.bool(true, "Show PMBB", group = "Block types")
+bool showForming = input.bool(false, "Show forming BBs (chart timeframe)", group = "Confirmation", tooltip = "Shows a dashed, provisional BB while the current chart candle is open, including Bar Replay. It can disappear if price closes back inside the OB. Only applies to a selected source matching the chart timeframe. Confirmed grades, gap counts and CORE data still wait for closed candles. Also requires Show untouched blocks. Up to 20 previews; they never replace confirmed history.")
+int keepPerTimeframe = input.int(100, "Requested blocks per timeframe", minval = 1, maxval = 480, group = "History", tooltip = "Broken blocks leave history first, preserving older untouched and mitigated blocks. If every retained block is unbroken, the oldest must leave and a warning appears. A shared 480-box budget may reduce this equally across selected timeframes. Hidden grades still count and keep tracking.")
+bool stopBroken = input.bool(true, "Stop extending broken blocks", group = "History", tooltip = "Stops a broken box at its confirmed break time. This changes drawing extension only; classification and the Show broken blocks toggle still work when it is off.")
+
+int keepCandidates = input.int(300, "OB candidates per timeframe", minval = 1, maxval = 3000, group = "History", tooltip = "Search history for older unbroken OBs that could become BBs or PBBs. Ineligible parents leave first. Up to 6,000 candidates shared across sources; a warning reports eligible history removed at the limit.")
+
+const int UNTOUCHED = 0
+const int MITIGATED = 1
+const int BROKEN = 2
+const string RULE_ID = "BB01-4"
+const string GRADE_ID = "wick100-v1"
+
+type Zone
+    box drawing
+    bool bullish
+    int grade
+    string caption
+    int firstTouchConfirmedAt
+    int brokenConfirmedAt
+    int touchedSourceBars
+    float maxPenetration
+    bool fullyPenetrated
+    string zoneId
+    float low
+    float high
+    float eq
+    float width
+    int originAt
+    int confirmedAt
+    int availableAt
+    string parentObId
+    string firstGapId
+    int gapCount
+    string lastGapId
+    int originalObConfirmedAt
+    bool originalObBullish
+    string blockType
+    string initialBlockType
+    float remainingLow
+    float remainingHigh
+    float originalObLow
+    float originalObHigh
+
+// Parent grade and exact untouched remainder before the current source candle.
+type SourceOB
+    string id
+    bool bullish
+    float low
+    float high
+    int originAt
+    int confirmedAt
+    int grade
+    float remainingLow
+    float remainingHigh
+
+type CandleData
+    int sourceTime
+    int confirmedAt
+    int obOriginTime
+    float obLow
+    float obHigh
+    bool obBull
+    bool obBear
+    int gapOriginTime
+    float gapLow
+    float gapHigh
+    bool gapBull
+    bool gapBear
+    float sourceHigh
+    float sourceLow
+    float sourceClose
+
+type FrameState
+    string tf
+    array<Zone> zones
+    array<SourceOB> parents
+    int lastSeen
+    int unbrokenEvictions
+    int parentEvictions
+
+// Retention is independent of visibility, direction and extension settings.
+// Replace the oldest broken BB first; fall back to oldest only if all are active.
+retirementIndex(array<Zone> zones) =>
+    int candidate = array.size(zones) > 0 ? 0 : na
+    if array.size(zones) > 0
+        for i = 0 to array.size(zones) - 1
+            Zone z = array.get(zones, i)
+            if z.grade == BROKEN
+                candidate := i
+                break
+    candidate
+
+// Offset 1 for higher-timeframe requests; offset 0 for individual
+// lower/chart-timeframe candles, which the caller must confirm before processing.
+payload(simple int offset) =>
+    int priorTicks = int(math.round(math.abs(close[offset + 1] - open[offset + 1]) / syminfo.mintick))
+    int confirmingTicks = int(math.round(math.abs(close[offset] - open[offset]) / syminfo.mintick))
+    bool obBull = priorTicks >= 1 and close[offset + 1] < open[offset + 1] and close[offset] > open[offset] and confirmingTicks > priorTicks
+    bool obBear = priorTicks >= 1 and close[offset + 1] > open[offset + 1] and close[offset] < open[offset] and confirmingTicks > priorTicks
+    bool ready = not na(time[offset + 2])
+    bool gapBull = ready and low[offset] > high[offset + 2]
+    bool gapBear = ready and high[offset] < low[offset + 2]
+    float gapHigh = gapBull ? low[offset] : low[offset + 2]
+    float gapLow = gapBull ? high[offset + 2] : high[offset]
+    CandleData.new(time[offset], time_close[offset], time[offset + 1], math.min(open[offset + 1], close[offset + 1]), math.max(open[offset + 1], close[offset + 1]), obBull, obBear, time[offset + 2], gapLow, gapHigh, gapBull, gapBear, high[offset], low[offset], close[offset])
+
+// Completed source-candle grading after BB confirmation; wick equality breaks.
+gradeObservation(int previousGrade, bool bullish, float lower, float upper, float barHigh, float barLow, float barClose) =>
+    bool touched = barHigh >= lower and barLow <= upper
+    float penetration = bullish ? (upper - barLow) / (upper - lower) : (barHigh - lower) / (upper - lower)
+    bool fullPenetration = bullish ? barLow <= lower : barHigh >= upper
+    int nextGrade = previousGrade == BROKEN or fullPenetration ? BROKEN : previousGrade == MITIGATED or touched ? MITIGATED : UNTOUCHED
+    [nextGrade, touched, penetration, fullPenetration]
+
+bbLabel(string caption, int gapCount, string blockType) =>
+    caption + (gapCount <= 1 ? " " : " " + str.tostring(gapCount) + "x ") + blockType
+
+typeVisible(string blockType) =>
+    blockType == "BB" ? showBB : blockType == "PBB" ? showPBB : showPMBB
+
+// Shared zone-size-1 rule: top-to-bottom basis points, on the price tick grid.
+zoneSizePass(float lower, float upper, float minimumBps) =>
+    float lowerTicks = math.round(lower / syminfo.mintick)
+    float upperTicks = math.round(upper / syminfo.mintick)
+    float measured = (upperTicks - lowerTicks) * 10000.0
+    float required = minimumBps * upperTicks
+    float tolerance = 1e-12 * math.max(1.0, math.max(math.abs(measured), math.abs(required)))
+    minimumBps == 0 or measured >= required - tolerance
+
+styleZone(Zone z) =>
+    color base = z.bullish ? bullColor : bearColor
+    bool visible = zoneSizePass(z.initialBlockType == "PBB" ? z.remainingLow : z.low, z.initialBlockType == "PBB" ? z.remainingHigh : z.high, minimumZoneBps) and (typeVisible(z.blockType) and (z.grade == UNTOUCHED ? showUntouched : z.grade == MITIGATED ? showMitigated : showBroken))
+    int fillTransparency = z.grade == BROKEN ? math.max(transparency, 96) : z.grade == MITIGATED ? math.max(transparency, 94) : transparency
+    string stateText = z.grade == BROKEN ? " · broken" : z.grade == MITIGATED ? " · mitigated" : ""
+    box.set_bgcolor(z.drawing, color.new(base, visible ? fillTransparency : 100))
+    box.set_border_color(z.drawing, color.new(base, visible and borders ? (z.grade == UNTOUCHED ? 55 : 80) : 100))
+    box.set_text(z.drawing, visible and labels ? bbLabel(z.caption, z.gapCount, z.blockType) + stateText : "")
+    box.set_text_color(z.drawing, color.new(base, z.grade == BROKEN ? 50 : 0))
+    true
+
+normalizeTimeframe(string raw) =>
+    string token = str.trim(raw)
+    string normalized = ""
+    // Case matters: m is minutes, M is months. Reject decimals, signs, ranges,
+    // scientific notation and unknown units before any market-data request.
+    bool validShape = str.match(token, "^([0-9]+[mMhHdDwW]?|[HDWMhdw])$") == token and token != ""
+    if validShape
+        string suffix = str.substring(token, str.length(token) - 1)
+        bool hasUnit = str.contains("mMhHdDwW", suffix)
+        string digits = hasUnit ? str.substring(token, 0, str.length(token) - 1) : token
+        float number = digits == "" ? 1 : str.tonumber(digits)
+        int multiplier = int(number)
+        if not na(number) and multiplier >= 1
+            if not hasUnit or suffix == "m"
+                if multiplier <= 1440
+                    normalized := str.tostring(multiplier)
+            else if suffix == "H" or suffix == "h"
+                if multiplier <= 24
+                    normalized := str.tostring(multiplier * 60)
+            else if suffix == "D" or suffix == "d"
+                if multiplier <= 365
+                    normalized := str.tostring(multiplier) + "D"
+            else if suffix == "W" or suffix == "w"
+                if multiplier <= 52
+                    normalized := str.tostring(multiplier) + "W"
+            else if suffix == "M" and multiplier <= 12
+                normalized := str.tostring(multiplier) + "M"
+    normalized
+
+timeframeLabel(string tf) =>
+    string resolved = tf == "" ? timeframe.period : tf
+    float minutes = str.tonumber(resolved)
+    string result = resolved == "D" ? "1D" : resolved == "W" ? "1W" : resolved == "M" ? "1M" : resolved
+    if not na(minutes)
+        result := minutes >= 60 and minutes % 60 == 0 ? str.tostring(int(minutes / 60)) + "H" : str.tostring(int(minutes)) + "m"
+    result
+
+var array<string> frames = array.new<string>()
+var array<FrameState> states = array.new<FrameState>()
+var int effectiveKeep = 1
+var int effectiveCandidates = 1
+var table notice = table.new(position.middle_right, 1, 1)
+
+if barstate.isfirst
+    if str.trim(timeframeList) == ""
+        runtime.error("Enter at least one timeframe, such as 1D, 1W, 1M.")
+    if str.length(timeframeList) > 1000
+        runtime.error("Timeframe list is too long. Use up to 40 comma-separated timeframes.")
+    array<string> tokens = str.split(timeframeList, ",")
+    for token in tokens
+        string tf = normalizeTimeframe(token)
+        if tf == ""
+            runtime.error("Invalid timeframe: '" + token + "'. Use examples such as 15m, 8H, 1D, 7W, 4M. Do not leave empty items.")
+        if not array.includes(frames, tf)
+            if array.size(frames) >= 40
+                runtime.error("Maximum 40 unique timeframes per indicator. Shorten the list.")
+            array.push(frames, tf)
+            array.push(states, FrameState.new(tf, array.new<Zone>(), array.new<SourceOB>(), na, 0, 0))
+    effectiveKeep := math.min(keepPerTimeframe, int(math.floor(480.0 / array.size(frames))))
+    effectiveCandidates := math.min(keepCandidates, int(math.floor(6000.0 / array.size(frames))))
+
+fullyCovered(float lower, float upper, float gapLow, float gapHigh) =>
+    gapLow <= lower and gapHigh >= upper
+
+// Both the preview and confirmed creation use exactly the same eligibility.
+// obOriginTime is the previous source candle's open, even if no OB forms now.
+// It must begin at/after the original confirmation close: elapsed gaps alone
+// and chart candles from a different timeframe cannot satisfy the spacing.
+qualifiesForBB(SourceOB parent, CandleData data) =>
+    not na(data.obOriginTime) and parent.confirmedAt <= data.obOriginTime and parent.grade != BROKEN and (parent.bullish ? data.sourceClose < parent.low : data.sourceClose > parent.high)
+
+clearForming(array<box> drawings) =>
+    for drawing in drawings
+        box.delete(drawing)
+    array.clear(drawings)
+    true
+
+// Draw only: never processSource(), consume a parent, advance lastSeen, grade a
+// confirmed zone, or count a gap. Rollback removes open-bar drawings; explicit
+// cleanup also handles confirmation/step changes. 480 confirmed + 20 previews
+// stays within the 500-box platform budget, without evicting confirmed history.
+drawForming(array<SourceOB> parents, CandleData data, string caption, int rightAt, array<box> drawings) =>
+    int omitted = 0
+    int i = array.size(parents) - 1
+    while i >= 0
+        SourceOB parent = array.get(parents, i)
+        string kind = parent.grade == MITIGATED ? "PBB" : "BB"
+        if qualifiesForBB(parent, data) and typeVisible(kind) and zoneSizePass(parent.remainingLow, parent.remainingHigh, minimumZoneBps)
+            if array.size(drawings) < 20
+                color base = parent.bullish ? bearColor : bullColor
+                // Always identify provisional drawings even if normal labels or
+                // borders are disabled; "forming" is not a confirmed BB grade.
+                box drawing = box.new(left = parent.originAt, top = parent.remainingHigh, right = rightAt, bottom = parent.remainingLow, xloc = xloc.bar_time, extend = extend.right, border_color = color.new(base, 35), border_style = line.style_dashed, bgcolor = color.new(base, math.max(transparency, 94)), text = (labels ? caption + " " + kind + " · " : "") + "forming", text_size = size.small, text_color = base, text_halign = text.align_right, text_valign = text.align_center)
+                array.push(drawings, drawing)
+            else
+                omitted += 1
+        i -= 1
+    omitted
+
+// One request carries both detectors. The other indicators need not be on chart.
+processSource(FrameState state, string caption, CandleData data) =>
+    if not na(data.sourceTime) and (na(state.lastSeen) or data.sourceTime > state.lastSeen)
+        state.lastSeen := data.sourceTime
+        bool hasGap = data.gapBull or data.gapBear
+        string gapId = "GAP01-1|" + syminfo.tickerid + "|" + state.tf + "|" + str.tostring(data.gapOriginTime * 1000) + "|" + str.tostring(data.confirmedAt * 1000) + "|" + (data.gapBull ? "bullish" : "bearish")
+        // Lifecycle starts after the ignore candle closes. Only that creation
+        // candle is exempt from retest grading; FVG candles get no exemption.
+        for z in state.zones
+            [nextGrade, touched, penetration, fullPenetration] = gradeObservation(z.grade, z.bullish, z.low, z.high, data.sourceHigh, data.sourceLow, data.sourceClose)
+            if touched
+                z.touchedSourceBars += 1
+                if na(z.firstTouchConfirmedAt)
+                    z.firstTouchConfirmedAt := data.confirmedAt
+            z.maxPenetration := math.max(z.maxPenetration, penetration)
+            z.fullyPenetrated := z.fullyPenetrated or fullPenetration
+            z.grade := nextGrade
+            if z.blockType == "PBB" and nextGrade == MITIGATED
+                z.blockType := "PMBB"
+            if z.bullish
+                z.remainingHigh := math.min(z.remainingHigh, math.max(z.low, data.sourceLow))
+            else
+                z.remainingLow := math.max(z.remainingLow, math.min(z.high, data.sourceHigh))
+            if z.initialBlockType == "PBB" and z.remainingHigh > z.remainingLow
+                box.set_top(z.drawing, z.remainingHigh)
+                box.set_bottom(z.drawing, z.remainingLow)
+            if nextGrade == BROKEN and na(z.brokenConfirmedAt)
+                z.brokenConfirmedAt := data.confirmedAt
+                if stopBroken
+                    box.set_extend(z.drawing, extend.none)
+                    box.set_right(z.drawing, data.confirmedAt)
+            styleZone(z)
+        // Iterate backwards so consumed/ineligible OB candidates can leave safely.
+        int i = array.size(state.parents) - 1
+        while i >= 0
+            SourceOB parent = array.get(state.parents, i)
+            bool qualifies = qualifiesForBB(parent, data)
+            if qualifies
+                if array.size(state.zones) >= effectiveKeep
+                    Zone retired = array.remove(state.zones, retirementIndex(state.zones))
+                    if retired.grade != BROKEN
+                        state.unbrokenEvictions += 1
+                    box.delete(retired.drawing)
+                string kind = parent.grade == MITIGATED ? "PBB" : "BB"
+                bool bullish = not parent.bullish
+                float lower = parent.remainingLow
+                float upper = parent.remainingHigh
+                color base = bullish ? bullColor : bearColor
+                box drawing = box.new(left = parent.originAt, top = upper, right = data.confirmedAt, bottom = lower, xloc = xloc.bar_time, extend = extend.right, border_color = color.new(base, borders ? 55 : 100), bgcolor = color.new(base, transparency), text = labels ? bbLabel(caption, 0, kind) : "", text_size = size.small, text_color = base, text_halign = text.align_right, text_valign = text.align_center)
+                string ignoreBar = state.tf + "|" + str.tostring(data.sourceTime * 1000) + "|" + str.tostring(data.confirmedAt * 1000)
+                string zoneId = RULE_ID + "|" + (parent.grade == UNTOUCHED ? "untouched" : "mitigated") + "|" + parent.id + "|" + ignoreBar
+                int availableAt = barstate.isrealtime ? timenow : math.max(time, data.confirmedAt)
+                Zone created = Zone.new(drawing, bullish, UNTOUCHED, caption, na, na, 0, 0.0, false, zoneId, lower, upper, (lower + upper) / 2, upper - lower, parent.originAt, data.confirmedAt, availableAt, parent.id, na, 0, na, parent.confirmedAt, parent.bullish, kind, kind, lower, upper, parent.low, parent.high)
+                array.push(state.zones, created)
+                styleZone(created)
+                array.remove(state.parents, i)
+            else
+                [rawGrade, rawTouch, rawDepth, rawFull] = gradeObservation(parent.grade, parent.bullish, parent.low, parent.high, data.sourceHigh, data.sourceLow, data.sourceClose)
+                parent.grade := rawGrade
+                if parent.bullish
+                    parent.remainingHigh := math.min(parent.remainingHigh, math.max(parent.low, data.sourceLow))
+                else
+                    parent.remainingLow := math.max(parent.remainingLow, math.min(parent.high, data.sourceHigh))
+                // A wick-broken OB cannot qualify on a later closing candle.
+                if parent.grade == BROKEN
+                    array.remove(state.parents, i)
+            i -= 1
+        if (data.obBull or data.obBear) and not na(data.obOriginTime)
+            if array.size(state.parents) >= effectiveCandidates
+                array.shift(state.parents)
+                state.parentEvictions += 1
+            string parentId = "OB01-1|" + syminfo.tickerid + "|" + state.tf + "|" + str.tostring(data.obOriginTime * 1000) + "|" + str.tostring(data.confirmedAt * 1000) + "|" + (data.obBull ? "bullish" : "bearish")
+            array.push(state.parents, SourceOB.new(parentId, data.obBull, data.obLow, data.obHigh, data.obOriginTime, data.confirmedAt, UNTOUCHED, data.obLow, data.obHigh))
+        // Count only observed FVGs, including one confirming at the ignore close.
+        // They never determine creation, reset a grade or change the class.
+        for z in state.zones
+            if hasGap and data.confirmedAt >= z.confirmedAt and fullyCovered(z.low, z.high, data.gapLow, data.gapHigh) and (na(z.lastGapId) or z.lastGapId != gapId)
+                z.gapCount += 1
+                z.lastGapId := gapId
+                if na(z.firstGapId)
+                    z.firstGapId := gapId
+                styleZone(z)
+    true
+
+if not chart.is_standard
+    runtime.error("Use a standard time-based candle chart for Breaker Blocks.")
+
+// Changing any input causes TradingView to rebuild the script over its history.
+// Chart-timeframe payload is evaluated every bar, then gated by confirmation.
+CandleData chartData = payload(0)
+var array<box> formingDrawings = array.new<box>()
+clearForming(formingDrawings)
+int formingOmitted = 0
+int lowerCount = 0
+string waitingFrames = ""
+int waitingCount = 0
+for state in states
+    string tf = state.tf
+    string caption = timeframeLabel(tf)
+    if timeframe.in_seconds(tf) < timeframe.in_seconds()
+        lowerCount += 1
+        // All available intrabars in order; one object per candle, not eight
+        // separate arrays. History remains bounded to 10,000 source candles.
+        array<CandleData> intrabars = request.security_lower_tf(syminfo.tickerid, tf, payload(0), calc_bars_count = 10000)
+        for data in intrabars
+            int closedAt = data.confirmedAt
+            if not na(closedAt) and closedAt <= time_close and (not barstate.isrealtime or closedAt <= timenow)
+                processSource(state, caption, data)
+    else if caption == timeframeLabel(timeframe.period)
+        if barstate.isconfirmed
+            processSource(state, caption, chartData)
+        else if showForming and showUntouched and barstate.islast
+            int previewRight = time_close + int(timeframe.in_seconds() * 1000 * labelOffset)
+            formingOmitted += drawForming(state.parents, chartData, caption, previewRight, formingDrawings)
+    else
+        CandleData data = request.security(syminfo.tickerid, tf, payload(1), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+        if not na(data)
+            processSource(state, caption, data)
+    if na(state.lastSeen)
+        if waitingCount > 0 and waitingCount % 8 == 0
+            waitingFrames += "\n"
+        waitingFrames += caption + " "
+        waitingCount += 1
+
+// The finite right anchor keeps labels near the current market; extend.right
+// carries the fill farther. This is a time offset, not a price/signal calculation.
+if barstate.islast
+    int labelTime = time_close + int(timeframe.in_seconds() * 1000 * labelOffset)
+    int unbrokenEvictions = 0
+    int parentEvictions = 0
+    string cappedFrames = ""
+    for state in states
+        unbrokenEvictions += state.unbrokenEvictions
+        parentEvictions += state.parentEvictions
+        if state.unbrokenEvictions > 0
+            cappedFrames += timeframeLabel(state.tf) + " "
+        for z in state.zones
+            if z.grade != BROKEN or not stopBroken
+                box.set_right(z.drawing, labelTime)
+    string message = "BB · " + str.tostring(array.size(frames)) + " timeframes · up to " + str.tostring(effectiveKeep) + " blocks each"
+    if array.size(formingDrawings) > 0
+        message += "\n" + str.tostring(array.size(formingDrawings)) + " forming preview(s) · candle still open"
+    if formingOmitted > 0
+        message += "\nPreview limit: " + str.tostring(formingOmitted) + " additional candidates not drawn."
+    if effectiveKeep < keepPerTimeframe
+        message += "\nDrawing budget shared across timeframes."
+    if unbrokenEvictions > 0
+        message += "\nHistory capped: " + str.tostring(unbrokenEvictions) + " blocks removed while unbroken."
+        message += "\nAffected timeframes: " + cappedFrames
+        message += "\nIncrease requested history or select fewer timeframes."
+    if parentEvictions > 0
+        message += "\nOB search capped: " + str.tostring(parentEvictions) + " candidates removed."
+        message += "\nIncrease OB candidate history or select fewer timeframes."
+    if lowerCount > 0
+        message += "\n" + str.tostring(lowerCount) + " lower timeframes: up to 10,000 candles each"
+    if waitingFrames != ""
+        message += "\nNo closed source candles received yet: " + waitingFrames
+    table.cell(notice, 0, 0, message, text_color = unbrokenEvictions > 0 or parentEvictions > 0 or formingOmitted > 0 ? color.orange : chart.fg_color, text_size = size.small, bgcolor = color.new(chart.bg_color, 15))

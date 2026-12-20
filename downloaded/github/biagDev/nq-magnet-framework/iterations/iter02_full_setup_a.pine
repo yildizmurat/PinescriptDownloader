@@ -1,0 +1,227 @@
+//@version=6
+// =============================================================================
+// NQ Magnet Framework v2 — Iteration 2
+// Full Setup A: Confluence + Standard split, risk-based sizing, partial exits.
+// Adds:
+//   - VWAP confluence detection (Setup A-Confluence vs A-Standard)
+//   - Risk-based position sizing (1.0% Confluence, 0.5% Standard)
+//   - Three-tier partial exits: T1=magnet, T2=0.5×range past, T3=trail to time-stop
+//   - Drift requirement: price must be ≥ X% away from magnet at 10:00
+// =============================================================================
+strategy(
+     "NQ Magnet v2 — Iter 2",
+     overlay              = true,
+     initial_capital      = 100000,
+     default_qty_type     = strategy.fixed,
+     default_qty_value    = 1,
+     pyramiding           = 0,
+     commission_type      = strategy.commission.cash_per_contract,
+     commission_value     = 2.50,
+     slippage             = 4)
+
+// -----------------------------------------------------------------------------
+// Inputs
+// -----------------------------------------------------------------------------
+g_setup = "Setup A"
+enable_a_conf  = input.bool(true, "Setup A-Confluence enabled", group=g_setup)
+enable_a_std   = input.bool(true, "Setup A-Standard enabled",   group=g_setup)
+confluence_pct = input.float(0.10, "VWAP confluence tolerance (%)", group=g_setup, minval=0.01, step=0.01) / 100.0
+min_drift_pct  = input.float(0.05, "Min drift from magnet at arm (%)", group=g_setup, minval=0.0, step=0.01) / 100.0
+
+g_risk = "Sizing & risk"
+risk_pct_a_conf = input.float(1.0, "Risk % per trade (A-Confluence)", group=g_risk, minval=0.05, step=0.05)
+risk_pct_a_std  = input.float(0.5, "Risk % per trade (A-Standard)",   group=g_risk, minval=0.05, step=0.05)
+stop_buffer_t   = input.int(4,    "Stop buffer (ticks past extreme)", group=g_risk, minval=0)
+partial_t1_pct  = input.int(50,   "T1 partial % (at magnet)",         group=g_risk, minval=10, maxval=90, step=5)
+partial_t2_pct  = input.int(30,   "T2 partial % (extension)",         group=g_risk, minval=10, maxval=90, step=5)
+t2_extension    = input.float(0.5, "T2 = magnet ± (× OR range)",       group=g_risk, minval=0.0, step=0.1)
+
+g_viz = "Visuals"
+show_or_levels  = input.bool(true, "Plot OR levels",   group=g_viz)
+show_vwap       = input.bool(true, "Plot session VWAP", group=g_viz)
+show_arm_marker = input.bool(true, "Plot arm marker",   group=g_viz)
+
+// -----------------------------------------------------------------------------
+// Time helpers (ET, hard-coded 9:30 / 9:45 / 10:00 / 11:00 per framework v2)
+// -----------------------------------------------------------------------------
+ny_h = hour(time, "America/New_York")
+ny_m = minute(time, "America/New_York")
+ny_t = ny_h * 60 + ny_m
+
+is_new_session  = ny_t == 570 and ny_t[1] != 570    // 9:30 ET
+in_or_window    = ny_t >= 570 and ny_t < 585        // 9:30 .. 9:44
+is_arm_bar      = ny_t == 600 and ny_t[1] != 600    // 10:00 ET first bar
+in_trade_window = ny_t >= 600 and ny_t < 660        // 10:00 .. 10:59
+past_time_stop  = ny_t >= 660                        // 11:00 ET
+
+// -----------------------------------------------------------------------------
+// Opening range capture (15-min from 9:30)
+// -----------------------------------------------------------------------------
+var float or_h       = na
+var float or_l       = na
+var float or_o       = na
+var float or_c       = na
+var float or_m       = na
+var float or_range   = na
+var bool  or_green   = false
+var bool  or_wide    = false
+var bool  or_locked  = false
+
+if is_new_session
+    or_h := high
+    or_l := low
+    or_o := open
+    or_c := close
+    or_m := na
+    or_range := na
+    or_green := false
+    or_wide := false
+    or_locked := false
+
+if in_or_window and not is_new_session
+    or_h := math.max(or_h, high)
+    or_l := math.min(or_l, low)
+    or_c := close
+
+just_left_or = (not in_or_window) and in_or_window[1]
+if just_left_or and not na(or_h) and not na(or_l)
+    or_m := (or_h + or_l) / 2
+    or_range := or_h - or_l
+    or_green := or_c > or_o
+    or_wide := math.abs(or_c - or_o) > 0.6 * or_range
+    or_locked := true
+
+// -----------------------------------------------------------------------------
+// Session VWAP (manual reset at 9:30)
+// -----------------------------------------------------------------------------
+var float vwap_pv = 0.0
+var float vwap_v  = 0.0
+if is_new_session
+    vwap_pv := 0.0
+    vwap_v  := 0.0
+vwap_pv += hlc3 * volume
+vwap_v  += volume
+session_vwap = vwap_v > 0 ? vwap_pv / vwap_v : close
+
+// -----------------------------------------------------------------------------
+// Snapshot at arm time + setup classification
+// -----------------------------------------------------------------------------
+var float vwap_at_arm  = na
+var bool  conf_high    = false
+var bool  conf_low     = false
+var bool  is_conf      = false
+var int   trade_dir    = 0
+var float magnet_price = na
+var float stop_price   = na
+var bool  setup_armed  = false
+
+if is_new_session
+    vwap_at_arm := na
+    conf_high := false
+    conf_low := false
+    is_conf := false
+    trade_dir := 0
+    magnet_price := na
+    stop_price := na
+    setup_armed := false
+
+if is_arm_bar and or_locked
+    vwap_at_arm := session_vwap
+    conf_high := math.abs(or_h - vwap_at_arm) <= confluence_pct * vwap_at_arm
+    conf_low  := math.abs(or_l - vwap_at_arm) <= confluence_pct * vwap_at_arm
+
+    drift_h = or_h - close
+    drift_l = close - or_l
+    min_drift = min_drift_pct * close
+
+    // Priority 1: confluence + price drifted off the magnet
+    if conf_high and drift_h >= min_drift and enable_a_conf
+        trade_dir := 1
+        magnet_price := or_h
+        stop_price := or_l - stop_buffer_t * syminfo.mintick
+        is_conf := true
+        setup_armed := true
+    else if conf_low and drift_l >= min_drift and enable_a_conf
+        trade_dir := -1
+        magnet_price := or_l
+        stop_price := or_h + stop_buffer_t * syminfo.mintick
+        is_conf := true
+        setup_armed := true
+    // Priority 2: standard fade to farther extreme (must have drift)
+    else if enable_a_std and (drift_h >= min_drift or drift_l >= min_drift)
+        if drift_h > drift_l
+            trade_dir := 1
+            magnet_price := or_h
+            stop_price := or_l - stop_buffer_t * syminfo.mintick
+        else
+            trade_dir := -1
+            magnet_price := or_l
+            stop_price := or_h + stop_buffer_t * syminfo.mintick
+        is_conf := false
+        setup_armed := true
+
+// -----------------------------------------------------------------------------
+// Entry & three-tier exits
+// -----------------------------------------------------------------------------
+can_enter = setup_armed and in_trade_window and strategy.position_size == 0
+
+calc_qty(risk_pct, stop_dist_pts) =>
+    risk_dollars = strategy.equity * risk_pct / 100.0
+    risk_per_ct  = stop_dist_pts * syminfo.pointvalue
+    math.max(1, math.floor(risk_dollars / math.max(risk_per_ct, 1.0)))
+
+if can_enter and trade_dir == 1
+    risk_pct = is_conf ? risk_pct_a_conf : risk_pct_a_std
+    stop_dist = math.abs(close - stop_price)
+    qty = calc_qty(risk_pct, stop_dist)
+    t1 = magnet_price
+    t2 = magnet_price + t2_extension * or_range
+
+    if qty >= 3
+        qt1 = math.max(1, math.round(qty * partial_t1_pct / 100.0))
+        qt2 = math.max(1, math.round(qty * partial_t2_pct / 100.0))
+        qt3 = math.max(1, qty - qt1 - qt2)
+        total = qt1 + qt2 + qt3
+        strategy.entry("Long", strategy.long, qty=total, comment=is_conf ? "A-Conf L" : "A-Std L")
+        strategy.exit("L-T1", "Long", qty=qt1, limit=t1, stop=stop_price)
+        strategy.exit("L-T2", "Long", qty=qt2, limit=t2, stop=stop_price)
+        strategy.exit("L-T3", "Long", qty=qt3, stop=stop_price)
+    else
+        strategy.entry("Long", strategy.long, qty=qty, comment=is_conf ? "A-Conf L" : "A-Std L")
+        strategy.exit("L-Exit", "Long", limit=t1, stop=stop_price)
+    setup_armed := false
+
+if can_enter and trade_dir == -1
+    risk_pct = is_conf ? risk_pct_a_conf : risk_pct_a_std
+    stop_dist = math.abs(stop_price - close)
+    qty = calc_qty(risk_pct, stop_dist)
+    t1 = magnet_price
+    t2 = magnet_price - t2_extension * or_range
+
+    if qty >= 3
+        qt1 = math.max(1, math.round(qty * partial_t1_pct / 100.0))
+        qt2 = math.max(1, math.round(qty * partial_t2_pct / 100.0))
+        qt3 = math.max(1, qty - qt1 - qt2)
+        total = qt1 + qt2 + qt3
+        strategy.entry("Short", strategy.short, qty=total, comment=is_conf ? "A-Conf S" : "A-Std S")
+        strategy.exit("S-T1", "Short", qty=qt1, limit=t1, stop=stop_price)
+        strategy.exit("S-T2", "Short", qty=qt2, limit=t2, stop=stop_price)
+        strategy.exit("S-T3", "Short", qty=qt3, stop=stop_price)
+    else
+        strategy.entry("Short", strategy.short, qty=qty, comment=is_conf ? "A-Conf S" : "A-Std S")
+        strategy.exit("S-Exit", "Short", limit=t1, stop=stop_price)
+    setup_armed := false
+
+// Time stop
+if past_time_stop and strategy.position_size != 0
+    strategy.close_all(comment="Time stop")
+
+// -----------------------------------------------------------------------------
+// Plots
+// -----------------------------------------------------------------------------
+plot(show_or_levels and or_locked ? or_h : na, "OR_H", color=color.new(color.green, 20), style=plot.style_linebr, linewidth=2)
+plot(show_or_levels and or_locked ? or_l : na, "OR_L", color=color.new(color.red, 20),   style=plot.style_linebr, linewidth=2)
+plot(show_or_levels and or_locked ? or_m : na, "OR_M", color=color.new(color.gray, 50),  style=plot.style_linebr, linewidth=1)
+plot(show_vwap ? session_vwap : na, "Session VWAP", color=color.new(color.orange, 0), linewidth=2)
+plotshape(show_arm_marker and is_arm_bar and setup_armed and is_conf, "A-Conf armed", style=shape.triangleup, location=location.belowbar, color=color.fuchsia, size=size.small)
+plotshape(show_arm_marker and is_arm_bar and setup_armed and not is_conf, "A-Std armed", style=shape.triangleup, location=location.belowbar, color=color.aqua, size=size.tiny)

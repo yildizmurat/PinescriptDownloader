@@ -1,0 +1,230 @@
+//@version=6
+// =============================================================================
+// Regime Strategy (verification twin) — a strategy() wrapper around the
+// Regime Overlay engine for TradingView's Strategy Tester (CONTEXT.md:
+// "Strategy twin"). This is a VERIFICATION INSTRUMENT, not a trading system
+// to be tuned:
+//   (1) Parity check on AAPL 1D vs the repo's vectorbt reproduction results
+//       (see README.md, run_reproduction.py) — compare trade count and
+//       signal dates, not raw returns (see the parity caveats below). For a
+//       true parity run, also enable both "Disable Veto (parity run)" and
+//       "Disable Danger exit (parity run)" inputs: the Python engine has no
+//       Veto or Danger-regime exit at all, so leaving them active guarantees
+//       a structural mismatch that is not a bug in either engine.
+//   (2) Per-ticker pre-flight with realistic costs before deploying the
+//       Regime Overlay engine live on a given ticker.
+//   (3) NEVER run TradingView's Optimizer or Deep Backtesting against this
+//       script. Re-fitting weights/thresholds per ticker is exactly the
+//       Paper's core flaw this reproduction exposes: the Weight grid's
+//       15,625 in-sample combinations produced an AAPL-optimal weighting
+//       that transferred to only 1 of 6 other tickers, and only 0.72% of
+//       the grid beat buy-and-hold at all (CONTEXT.md: "Weight grid",
+//       "M7 extension"). Optimizing this script recreates that overfit.
+//
+// Calibrated on DAILY bars (Study period 2013-01-02..2023-04-28, CONTEXT.md).
+// Runs on any timeframe, but every validated number (thresholds, veto
+// levels, Danger regime) was tuned and verified on 1D bars only.
+//
+// Parity caveats (read before comparing to backtest.py's vectorbt run):
+//  - Fills: TradingView fills strategy.entry/strategy.close orders at the
+//    NEXT bar's open by default (this script's realistic behavior). The
+//    Python reproduction fills on the SAME bar's close for paper fidelity
+//    (CONTEXT.md: "Benchmark"). Expect small return differences from this
+//    one-bar fill lag even when signal dates and trade counts match exactly
+//    — that match, not identical equity curves, is the parity bar.
+//  - First-bar state vs. flip: vectorbt enters on the first bar where the
+//    driver signal STATE == +1, including a bar at the very start of
+//    history. This twin only enters on a FLIP into +1 (driverVote[1] != 1
+//    coming into a current +1) — a driver that is already bullish on bar 1
+//    of the chart produces no Pine entry at all there. Expect exactly this
+//    one divergence near the start of the data if the driver's initial
+//    state is bullish; it is not a bug in either engine.
+//
+// Repaint safety: no security()/lookahead calls anywhere in this script, so
+// historical bars never change after the fact. Order-triggering signal
+// transitions are additionally gated with barstate.isconfirmed — true on
+// every historical bar (a no-op there, so historical fills/trade count are
+// unaffected) and false only while the current realtime bar is still
+// forming, which stops an order from being placed/replaced on intrabar
+// wiggle before the bar closes.
+// =============================================================================
+strategy("Regime Strategy (verification twin)", overlay=true,
+     initial_capital=10000,
+     default_qty_type=strategy.percent_of_equity, default_qty_value=100,
+     commission_type=strategy.commission.percent, commission_value=0.05, slippage=2,
+     // margin_long=0 removes any margin-based position-size cap (v6
+     // reference: 0 = no margin sizing limit enforced), so a 100%-of-equity
+     // entry is never silently shrunk or skipped on a gap-up — trade-count
+     // parity checks must not lose entries to margin sizing.
+     margin_long=0)
+// Zero-cost parity check: commission_value and slippage above must be
+// const int/float per the v6 strategy() reference — they cannot be driven
+// by a script input or any runtime expression, only by a literal constant
+// resolved once at compile time. There is no v6-legal way to wire a
+// "Zero costs" checkbox to these two header arguments. The idiomatic way to
+// run a zero-cost parity pass against the Python reproduction (which used
+// zero fees/slippage) is TradingView's own runtime override: open the
+// Strategy Tester tab -> Settings (gear icon) -> Properties, and set
+// Commission and Slippage to 0 there — the v6 reference documents both
+// commission_value and slippage as overridable from Properties without
+// editing the script, which supersedes the header's compiled defaults for
+// that run.
+
+// ---------------------------------------------------------------------------
+// Shared signal engine — six equal, unweighted votes (CONTEXT.md: "Consensus
+// Meter"). Equal voting is deliberate: the Weight grid showed fitted weights
+// don't transfer across tickers (CONTEXT.md: "Top-decile analysis").
+// ---------------------------------------------------------------------------
+useMA   = input.bool(true,  "MA20/50 cross",  group="Indicators", tooltip="Signal: +1 when SMA20 > SMA50, -1 when SMA20 < SMA50, else 0.")
+useRSI  = input.bool(true,  "RSI(14)",        group="Indicators", tooltip="Signal: +1 when RSI < 30 (oversold), -1 when RSI > 70 (overbought), else 0. Veto (CONTEXT.md: \"Veto\") uses RSI overbought independently of this toggle.")
+useMACD = input.bool(true,  "MACD(12,26,9)",  group="Indicators", tooltip="Signal: +1 when MACD line > signal line, -1 when below, else 0.")
+useBB   = input.bool(true,  "Bollinger(20,2)", group="Indicators", tooltip="Signal: +1 mean-reversion buy below the lower band, -1 above the upper band, else 0. Veto (CONTEXT.md: \"Veto\") uses the upper Bollinger band independently of this toggle.")
+useOBV  = input.bool(false, "OBV",            group="Indicators", tooltip="Signal: +1 when OBV > SMA20(OBV), -1 when below, else 0. Off by default: the Top-decile analysis found OBV the most disposable indicator.")
+useIchi = input.bool(true,  "Ichimoku cloud", group="Indicators", tooltip="Signal: +1 when close is above the (lookahead-free) cloud, -1 when below, else 0.")
+
+// -- 1. MA20_MA50 -------------------------------------------------------------
+ma20 = ta.sma(close, 20)
+ma50 = ta.sma(close, 50)
+voteMA = ma20 > ma50 ? 1 : ma20 < ma50 ? -1 : 0
+
+// -- 2. RSI(14) — ta.rsi is RMA-based (Wilder smoothing), the same smoothing
+//      family as the Python reproduction's ewm(alpha=1/14, adjust=False)
+//      rule. The two seed differently (ta.rsi's RMA seeds with SMA(14);
+//      pandas' ewm(adjust=False) seeds with the first value), so early
+//      values differ slightly and only CONVERGE geometrically — load ample
+//      pre-study history so the warmup difference decays before the Study
+//      period begins.
+rsiVal = ta.rsi(close, 14)
+voteRSI = rsiVal < 30 ? 1 : rsiVal > 70 ? -1 : 0
+
+// -- 3. MACD(12,26,9) — ta.ema seeds from the first bar (same as pandas'
+//      ewm(span=n, adjust=False)), so this matches the Python
+//      reproduction's rule exactly.
+macdLine = ta.ema(close, 12) - ta.ema(close, 26)
+macdSig  = ta.ema(macdLine, 9)
+voteMACD = macdLine > macdSig ? 1 : macdLine < macdSig ? -1 : 0
+
+// -- 4. Bollinger(20, 2σ) — ta.stdev's default biased=true is population
+//      stdev (ddof=0), matching the Python reproduction. Mean-reversion
+//      rule, not breakout.
+bbMid = ta.sma(close, 20)
+bbSd  = ta.stdev(close, 20)
+bbUpper = bbMid + 2.0 * bbSd
+bbLower = bbMid - 2.0 * bbSd
+voteBB = close < bbLower ? 1 : close > bbUpper ? -1 : 0
+
+// -- 5. OBV -----------------------------------------------------------------
+obvVal = ta.obv
+obvSma = ta.sma(obvVal, 20)
+voteOBV = obvVal > obvSma ? 1 : obvVal < obvSma ? -1 : 0
+
+// -- 6. Ichimoku(9,26,52) — cloud shifted forward 26 bars, implemented
+//      WITHOUT lookahead: today's cloud reads the spans as they were
+//      computed 26 bars ago via the [26] historical offset, never a
+//      forward array reference. Warmup fallback: while spanB_calc[26] is
+//      still na (needs 52+26 bars) but spanA_calc[26] already exists, the
+//      Python reproduction's pd.concat(...).max/min(axis=1) skips the NaN
+//      and returns the lone defined span for both cloud edges; math.max/
+//      math.min would instead propagate na (vote stuck at 0), so this
+//      mirrors the Python skip-na behavior explicitly. Vote stays 0 only
+//      while BOTH spans are still na.
+ichiConv = (ta.highest(high, 9) + ta.lowest(low, 9)) / 2.0
+ichiBase = (ta.highest(high, 26) + ta.lowest(low, 26)) / 2.0
+spanA_calc = (ichiConv + ichiBase) / 2.0
+spanB_calc = (ta.highest(high, 52) + ta.lowest(low, 52)) / 2.0
+spanADefined = not na(spanA_calc[26])
+spanBDefined = not na(spanB_calc[26])
+cloudTop = spanADefined and spanBDefined ? math.max(spanA_calc[26], spanB_calc[26]) : spanADefined ? spanA_calc[26] : spanBDefined ? spanB_calc[26] : na
+cloudBot = spanADefined and spanBDefined ? math.min(spanA_calc[26], spanB_calc[26]) : spanADefined ? spanA_calc[26] : spanBDefined ? spanB_calc[26] : na
+voteIchi = close > cloudTop ? 1 : close < cloudBot ? -1 : 0
+
+// -- Derived: activeCount, netVote, Proportional threshold ------------------
+activeCount = (useMA ? 1 : 0) + (useRSI ? 1 : 0) + (useMACD ? 1 : 0) + (useBB ? 1 : 0) + (useOBV ? 1 : 0) + (useIchi ? 1 : 0)
+netVote = (useMA ? voteMA : 0) + (useRSI ? voteRSI : 0) + (useMACD ? voteMACD : 0) + (useBB ? voteBB : 0) + (useOBV ? voteOBV : 0) + (useIchi ? voteIchi : 0)
+
+// Proportional threshold (CONTEXT.md: "Proportional threshold") — expressed
+// as a fraction of the active (enabled) indicator count, rounded away from
+// zero, so toggling indicators on/off preserves the meaning of "consensus"
+// rather than requiring a fixed vote count.
+buyThr    = int(math.max(1, math.ceil(activeCount / 3.0)))
+dangerThr = int(math.max(1, math.ceil(activeCount / 2.0)))
+
+// -- Veto — RSI overbought or price above the upper Bollinger band. Encodes
+//    the Top-decile analysis's one stable cross-ticker moderator pattern:
+//    RSI and Bollinger are retained across tickers to gate entries, never to
+//    create them (CONTEXT.md: "Veto"). Blocks new entries only, never
+//    creates one. Uses RSI/upper-band directly, independent of the useRSI/
+//    useBB toggles above (Veto is its own concept per CONTEXT.md, not a
+//    seventh vote).
+sma50Danger = ta.sma(close, 50)
+veto = rsiVal > 70 or close > bbUpper
+
+// -- Danger regime — strongly negative consensus while price is below the
+//    long moving average. Encodes the finding that all observed
+//    outperformance came from avoiding large drawdowns (CONTEXT.md: "Danger
+//    regime").
+danger = netVote <= -dangerThr and close < sma50Danger
+// ---------------------------------------------------------------------------
+// end shared signal engine
+// ---------------------------------------------------------------------------
+
+// -- Trend driver (always Trader semantics: this twin verifies the Trader
+//    engine only) --------------------------------------------------------
+trendDriver = input.string("MACD cross", title="Trend driver", options=["MACD cross", "MA20/50 cross", "Ichimoku cloud"],
+     tooltip="The single signal that drives entries/exits (CONTEXT.md: \"Trend driver\"). The right driver is ticker-specific — choose consciously, never optimize.")
+
+// -- Parity-run switches — the Python reproduction's engine has no Veto and
+//    no Danger-regime exit at all, so a true trade-count/date parity check
+//    against backtest.py needs both disabled (CONTEXT.md: "Strategy twin").
+//    Off by default so the strategy runs its full, intended rule set.
+disableVetoParity   = input.bool(false, title="Disable Veto (parity run)", group="Parity", tooltip="Ignore the Veto so entries fire on every driver bull flip, matching the Python engine's plain driver-based long entries. Use only for the vectorbt parity check, not live trading.")
+disableDangerParity = input.bool(false, title="Disable Danger exit (parity run)", group="Parity", tooltip="Ignore the Danger regime exit and its entry gate so trades close only on driver bear flips, matching the Python engine (which has no Danger-regime rule at all). Use only for the vectorbt parity check, not live trading.")
+
+// -- Driver vote: the user-selected trend signal from the shared engine -----
+driverVote = trendDriver == "MACD cross" ? voteMACD : trendDriver == "MA20/50 cross" ? voteMA : voteIchi
+driverBullFlip = driverVote == 1 and driverVote[1] != 1
+driverBearFlip = driverVote == -1 and driverVote[1] != -1
+
+// Confirmed-bar gate: historical bars are always confirmed (no-op here, so
+// historical trade count/dates are unaffected); only the still-forming
+// realtime bar is held back until close, so no order is placed intrabar.
+bullFlipConfirmed = driverBullFlip and barstate.isconfirmed
+bearFlipConfirmed = driverBearFlip and barstate.isconfirmed
+dangerStart = danger and not danger[1] and barstate.isconfirmed
+
+// Effective Veto/Danger gates after the parity switches above.
+vetoActive       = veto and not disableVetoParity
+dangerGateActive = danger and not disableDangerParity
+dangerExitCond   = dangerStart and not disableDangerParity
+
+// Entries never open inside a Danger regime — the drawdown-avoidance
+// finding is the only source of observed outperformance (CONTEXT.md:
+// "Danger regime"), so letting a bull flip open a position that the
+// edge-triggered Danger exit (below) would never see start is a hole in
+// that protection. Skipped only when the Disable-Danger parity toggle is
+// on, so parity runs stay a pure driver-flip comparison.
+entryCond = bullFlipConfirmed and not vetoActive and not dangerGateActive
+exitCond  = bearFlipConfirmed
+
+// -- Orders -------------------------------------------------------------
+if entryCond
+    strategy.entry("L", strategy.long, comment="Trend driver flip")
+
+if exitCond
+    strategy.close("L", comment="Trend driver reversal")
+
+// Danger regime exit — the drawdown-avoidance finding is the only source of
+// observed outperformance (CONTEXT.md: "Danger regime"); this is the single
+// rule responsible for essentially all of the reproduction's edge. Skipped
+// when the Disable-Danger parity toggle is on (see entryCond above).
+if dangerExitCond
+    strategy.close("L", comment="Danger regime")
+
+// -- Chart markers (visual parity with regime_overlay.pine, informational) --
+plotshape(entryCond, title="Entry", style=shape.triangleup, location=location.belowbar, color=#0C8A73, size=size.small)
+plotshape(exitCond or dangerExitCond, title="Exit", style=shape.triangledown, location=location.abovebar, color=#C2410C, size=size.small)
+// Veto blocked this entry (CONTEXT.md: "Veto") — small circle marker
+// (shape.circle renders filled, not hollow, in v6), drawn only when a
+// would-be bullish flip was suppressed by the active moderator condition.
+plotshape(bullFlipConfirmed and vetoActive, title="Veto blocked entry", style=shape.circle, location=location.abovebar, color=color.new(color.gray, 0), size=size.tiny)
+bgcolor(danger ? color.new(color.red, 85) : na, title="Danger regime")
