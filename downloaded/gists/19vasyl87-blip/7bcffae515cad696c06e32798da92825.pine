@@ -1,0 +1,511 @@
+import ccxt
+import time
+import os
+import json
+import threading
+import pandas as pd
+import pandas_ta as ta
+import requests
+from datetime import datetime, UTC, timedelta
+
+# =========================================================
+# CONFIG
+# =========================================================
+API_KEY = 'jIjSkAxE24dKHBYeiq0Mwk8Tk6VD7cpAwrKy9EKKOf9FWc5TDXgz87VYDRatoGSd'
+SECRET_KEY = 'XDBAHtIIHArdJ8QBX3BZKpMkp5yjnjN5KL4qDQJ9xwmS9FHfrCnJg5MdOWJjYPrv'
+TELEGRAM_TOKEN = '8260082806:AAHrtZryJk3tJPIOaizPsdRbO-zOLOPClBU'
+TELEGRAM_CHAT_ID = '7731706008'
+
+BOT_ID = 'MEAN_REVERSION_BOT'
+BASE_CURRENCY = 'USDT'
+LEVERAGE = 10
+
+# --- ЖЕСТКИЕ ЛИМИТЫ РИСК-МЕНЕДЖМЕНТА ---
+SCALP_FIXED_LOSS_USD = 15.0       
+MAX_POSITION_USD = 6000           
+
+SCALP_STOP_BUFFER_ATR = 0.3       
+PARTIAL_TP_ATR = 1.0              
+TRAILING_STOP_ATR = 1.5           
+
+ENTRY_TF = '15m'  
+CONFIRM_TF = '5m'  # 🔥 Добавлен таймфрейм подтверждения
+HTF_TF = '4h'     
+DAILY_TF = '1d'   
+
+PULLBACK_DI_LEVEL = 25
+ADX_CROSS_LEVEL = 25
+MIN_VOLUME_24H = 10000000.0  
+
+# =========================================================
+# SYSTEM STATE & TRACKERS
+# =========================================================
+BOT_MANUAL_PAUSE = False
+POSITION_TRACKER_FILE = "mean_reversion_active_trades.json"
+STREAK_FILE = "mean_reversion_streak.json"
+
+pending_5m_list = {}  # 🔥 Заменили scalp_watch_list на очередь 5m
+EXECUTION_QUEUE = []  
+api_error_counter = 0
+
+exchange = ccxt.binance({
+    'apiKey': API_KEY,
+    'secret': SECRET_KEY,
+    'enableRateLimit': True,
+    'options': {
+        'defaultType': 'future',
+        'hedgeMode': True,            
+        'adjustForTimeDifference': True,
+        'recvWindow': 25000,
+    }
+})
+exchange.enable_demo_trading(True) 
+
+# =========================================================
+# TELEGRAM & HELPERS
+# =========================================================
+def send_tg(message):
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        requests.post(url, data={'chat_id': TELEGRAM_CHAT_ID, 'text': f"🛡️ [{BOT_ID}]:\n{message}"}, timeout=10)
+    except Exception: pass
+
+def telegram_command_listener():
+    global BOT_MANUAL_PAUSE
+    last_update_id = 0
+    url_get_updates = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
+    while True:
+        try:
+            params = {'offset': last_update_id + 1, 'timeout': 20, 'allowed_updates': ["message"]}
+            response = requests.get(url_get_updates, params=params, timeout=25).json()
+            if not response.get("ok") or not response.get("result"):
+                time.sleep(1); continue
+                
+            for update in response["result"]:
+                last_update_id = update["update_id"]
+                if "message" in update:
+                    text = update["message"].get("text", "").strip().lower()
+                    if text == "/pause":
+                        BOT_MANUAL_PAUSE = True
+                        send_tg("⏸️ Скан рынка ПОСТАВЛЕН НА ПАУЗУ.")
+                    elif text == "/resume":
+                        BOT_MANUAL_PAUSE = False
+                        send_tg("▶️ Скан рынка СНЯТ С ПАУЗЫ.")
+        except Exception: time.sleep(5)
+
+# =========================================================
+# TRADE MANAGEMENT & COOLDOWNS
+# =========================================================
+def log_trade_result(symbol, status):
+    try:
+        data = {}
+        if os.path.exists(STREAK_FILE):
+            with open(STREAK_FILE, "r") as f: data = json.load(f)
+        
+        if symbol not in data: 
+            data[symbol] = {"losses": 0, "cooldown_until": None}
+
+        if status == 'LOSS':
+            data[symbol]["losses"] += 1
+            if data[symbol]["losses"] >= 2:
+                data[symbol]["cooldown_until"] = (datetime.now(UTC) + timedelta(hours=24)).isoformat()
+                send_tg(f"⛔️ Паре {symbol} ЗАПРЕЩЕН ВХОД НА 24 ЧАСА (2 убытка подряд).")
+            else:
+                data[symbol]["cooldown_until"] = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+                send_tg(f"⚠️ Паре {symbol} дан кулдаун на 1 час (Убыток).")
+                
+        elif status == 'WIN':
+            data[symbol]["losses"] = 0 
+            data[symbol]["cooldown_until"] = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+            
+        with open(STREAK_FILE, "w") as f: json.dump(data, f)
+    except Exception: pass
+
+def is_pair_cooldown(symbol):
+    if not os.path.exists(STREAK_FILE): return False
+    try:
+        with open(STREAK_FILE, "r") as f: data = json.load(f)
+        if symbol in data and data[symbol]["cooldown_until"]:
+            if datetime.now(UTC) < datetime.fromisoformat(data[symbol]["cooldown_until"]): return True
+            else:
+                data[symbol]["cooldown_until"] = None
+                with open(STREAK_FILE, "w") as f: json.dump(data, f)
+    except Exception: pass
+    return False
+
+def load_tracked_trades():
+    if not os.path.exists(POSITION_TRACKER_FILE): return {}
+    try:
+        with open(POSITION_TRACKER_FILE, "r") as f: return json.load(f)
+    except Exception: return {}
+
+def update_bot_tracked_symbol(symbol, side, entry, atr, initial_qty, is_be=0, last_stop=None):
+    trades = load_tracked_trades()
+    trades[symbol] = {
+        "symbol": symbol, "side": side.upper(), "entry": float(entry), 
+        "atr": float(atr), "initial_qty": float(initial_qty), "is_be": int(is_be)
+    }
+    if last_stop is not None: trades[symbol]["last_stop"] = float(last_stop)
+    try:
+        with open(POSITION_TRACKER_FILE, "w") as f: json.dump(trades, f, indent=4)
+    except Exception: pass
+
+def remove_bot_tracked_symbol(symbol):
+    trades = load_tracked_trades()
+    if symbol in trades: del trades[symbol]
+    try:
+        with open(POSITION_TRACKER_FILE, "w") as f: json.dump(trades, f, indent=4)
+    except Exception: pass
+
+def manage_active_positions():
+    global api_error_counter
+    trades = load_tracked_trades()
+    if not trades: return
+    
+    for symbol, data in trades.items():
+        side = data["side"]
+        entry = data["entry"]
+        atr = data["atr"]
+        initial_qty = data["initial_qty"]
+        is_be = data["is_be"]
+        last_stop = data.get("last_stop", entry)
+        
+        try:
+            positions = exchange.fetch_positions([symbol])
+            active_pos = [p for p in positions if str(p.get('info', {}).get('positionSide', '')).upper() == side and float(p.get('contracts', 0)) != 0]
+            api_error_counter = 0  
+        except Exception:
+            api_error_counter += 1
+            if api_error_counter >= 5: time.sleep(30)
+            continue
+
+        if not active_pos:
+            try: exchange.cancel_all_orders(symbol, params={'positionSide': side})
+            except Exception: pass
+            
+            if is_be == 0: log_trade_result(symbol, 'LOSS')
+            else:
+                log_trade_result(symbol, 'WIN')
+                send_tg(f"🏁 Сделка по {symbol} закрыта в ПЛЮС.\nТаймаут на повторный вход: 1 час.")
+                
+            remove_bot_tracked_symbol(symbol)
+            continue
+
+        pos = active_pos[0]
+        actual_contracts = abs(float(pos['contracts']))
+        
+        ticker = exchange.fetch_ticker(symbol)
+        current_price = float(ticker.get('last') or ticker.get('markPrice'))
+        close_side = 'sell' if side == 'LONG' else 'buy'
+
+        if is_be == 0 and actual_contracts < (initial_qty * 0.9):
+            try:
+                exchange.cancel_all_orders(symbol, params={'positionSide': side})
+                be_price = entry * 1.001 if side == 'LONG' else entry * 0.999
+                exchange.create_order(symbol, 'STOP_MARKET', close_side, actual_contracts, None, {
+                    'stopPrice': exchange.price_to_precision(symbol, be_price), 'positionSide': side, 'workingType': 'CONTRACT_PRICE'
+                })
+                update_bot_tracked_symbol(symbol, side, entry, atr, initial_qty, is_be=1, last_stop=be_price)
+                send_tg(f"🎯 [{symbol}] ПЕРВЫЙ ТЕЙК ВЗЯТ (50%)!\nОстаток переведен в Безубыток: {be_price:.5f}")
+            except Exception: pass
+            continue
+
+        if is_be >= 1:
+            trail_dist = atr * TRAILING_STOP_ATR
+            
+            if side == 'LONG':
+                potential_stop = current_price - trail_dist
+                if potential_stop > (last_stop + (atr * 0.2)):
+                    try:
+                        exchange.cancel_all_orders(symbol, params={'positionSide': side})
+                        exchange.create_order(symbol, 'STOP_MARKET', close_side, actual_contracts, None, {
+                            'stopPrice': exchange.price_to_precision(symbol, potential_stop), 'positionSide': side, 'workingType': 'CONTRACT_PRICE'
+                        })
+                        update_bot_tracked_symbol(symbol, side, entry, atr, initial_qty, is_be=2, last_stop=potential_stop)
+                    except Exception: pass
+                    
+            elif side == 'SHORT':
+                potential_stop = current_price + trail_dist
+                if potential_stop < (last_stop - (atr * 0.2)):
+                    try:
+                        exchange.cancel_all_orders(symbol, params={'positionSide': side})
+                        exchange.create_order(symbol, 'STOP_MARKET', close_side, actual_contracts, None, {
+                            'stopPrice': exchange.price_to_precision(symbol, potential_stop), 'positionSide': side, 'workingType': 'CONTRACT_PRICE'
+                        })
+                        update_bot_tracked_symbol(symbol, side, entry, atr, initial_qty, is_be=2, last_stop=potential_stop)
+                    except Exception: pass
+
+# =========================================================
+# INDICATORS & FILTERS
+# =========================================================
+def get_top_100_symbols():
+    try:
+        markets = exchange.load_markets()
+        tickers = exchange.fetch_tickers()
+        futures_list = []
+        tradfi_bases = ['QQQ', 'SPY', 'IWM', 'DIA', 'AAPL', 'TSLA', 'NVDA', 'AMD', 'INTC', 'MRVL']
+
+        for symbol, ticker in tickers.items():
+            if f"/{BASE_CURRENCY}" in symbol and ':' in symbol:
+                if not symbol.endswith(f":{BASE_CURRENCY}"): continue
+                market_info = markets.get(symbol)
+                if not market_info: continue
+                if 'TRADFI' in str(market_info.get('info', {}).get('subType', '')).upper(): continue  
+                if str(market_info.get('base', '')).upper() in tradfi_bases: continue
+                
+                volume = float(ticker.get('quoteVolume', 0))
+                if volume >= MIN_VOLUME_24H: futures_list.append({'symbol': symbol, 'volume': volume})
+                    
+        futures_list.sort(key=lambda x: x['volume'], reverse=True)
+        return [item['symbol'] for item in futures_list[:100]]
+    except Exception: return []
+
+def get_ohlcv(symbol, timeframe, limit=300):
+    try: return pd.DataFrame(exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit), columns=['ts', 'open', 'high', 'low', 'close', 'volume'])
+    except Exception: return pd.DataFrame()
+
+def get_htf_bias(symbol):
+    df_htf = get_ohlcv(symbol, HTF_TF, 250)
+    if df_htf.empty or len(df_htf) < 200: return None
+    df_htf['ma50'], df_htf['ma100'], df_htf['ma200'] = ta.sma(df_htf['close'], length=50), ta.sma(df_htf['close'], length=100), ta.sma(df_htf['close'], length=200)
+    last_htf = df_htf.iloc[-1]
+    
+    if (last_htf['ma50'] > last_htf['ma100'] > last_htf['ma200']): return 'LONG'
+    if (last_htf['ma50'] < last_htf['ma100'] < last_htf['ma200']): return 'SHORT'
+    return None
+
+def get_entry_signal(symbol, bias):
+    df = get_ohlcv(symbol, ENTRY_TF, 250)
+    if df.empty or len(df) < 50: return None
+    
+    adx_df = ta.adx(df['high'], df['low'], df['close'], length=14)
+    if adx_df is None or adx_df.empty: return None
+    
+    df['adx'], df['plus_di'], df['minus_di'] = adx_df['ADX_14'], adx_df['DMP_14'], adx_df['DMN_14']
+    df['atr'] = ta.atr(df['high'], df['low'], df['close'], length=14)
+    df.dropna(inplace=True)
+    
+    # 🔥 ЗАЩИТА 1: Убеждаемся, что после расчетов есть хотя бы 3 свечи
+    if len(df) < 3: return None
+    
+    prev_candle = df.iloc[-3]  
+    sig_candle = df.iloc[-2]   
+    
+    if bias == 'LONG':
+        if sig_candle['adx'] > ADX_CROSS_LEVEL and (prev_candle['plus_di'] <= PULLBACK_DI_LEVEL and sig_candle['plus_di'] > PULLBACK_DI_LEVEL): return True
+    elif bias == 'SHORT':
+        if sig_candle['adx'] > ADX_CROSS_LEVEL and (prev_candle['minus_di'] <= PULLBACK_DI_LEVEL and sig_candle['minus_di'] > PULLBACK_DI_LEVEL): return True
+    return None
+
+def check_15m_stretch(symbol, target_side):
+    """🔥 Новая функция: Просто проверяет математическое натяжение (Отрыв от EMA)."""
+    try:
+        df = get_ohlcv(symbol, ENTRY_TF, 50)
+        if df.empty or len(df) < 25: return False, 0
+            
+        df['atr'] = ta.atr(df['high'], df['low'], df['close'], length=14)
+        df['ema20'] = ta.ema(df['close'], length=20)
+        df.dropna(inplace=True)
+        
+        # 🔥 ЗАЩИТА 2: Убеждаемся, что данные не пустые
+        if len(df) < 2: return False, 0
+        
+        c1 = df.iloc[-2]  
+        atr, ema20, c = c1['atr'], c1['ema20'], c1['close']
+        
+        if target_side == 'LONG' and (ema20 - c) / atr > 2.5: return True, atr
+        if target_side == 'SHORT' and (c - ema20) / atr > 2.5: return True, atr
+            
+    except Exception: pass
+    return False, 0
+
+# =========================================================
+# MAIN LOOP
+# =========================================================
+print(f"🚀 {BOT_ID} ЗАПУЩЕН.")
+send_tg("✅ Бот Mean Reversion запущен. Фиксы ошибок и 5-минутное подтверждение включены.")
+
+threading.Thread(target=telegram_command_listener, daemon=True).start()
+last_top_update = 0
+top_symbols = []
+
+while True:
+    try:
+        manage_active_positions()
+
+        # 🔥 БЛОК ПРОВЕРКИ 5-МИНУТНОГО ПОДТВЕРЖДЕНИЯ
+        for sym in list(pending_5m_list.keys()):
+            item = pending_5m_list[sym]
+            
+            # Если 5 минут прошло
+            if time.time() >= item['check_time']:
+                df_5m = get_ohlcv(sym, CONFIRM_TF, 10)
+                
+                # 🔥 ЗАЩИТА 3: Убеждаемся, что биржа отдала свечи
+                if not df_5m.empty and len(df_5m) >= 2:
+                    c1 = df_5m.iloc[-2]  # Только что закрытая 5m свеча
+                    o = c1['open']
+                    c = c1['close']
+                    bias = item['bias']
+                    current_atr = item['atr']
+                    
+                    if bias == 'LONG' and c > o:
+                        # Разворот вверх подтвержден. Стоп под открытие свечи.
+                        stop_price = o - (current_atr * SCALP_STOP_BUFFER_ATR)
+                        EXECUTION_QUEUE.append({
+                            'symbol': sym, 'counter_bias': bias, 'counter_side': 'buy',
+                            'stop_price': stop_price, 'current_atr': current_atr
+                        })
+                        send_tg(f"✅ [Подтверждение 5m]: {sym} закрылась зеленой. Одобряю LONG!")
+                        
+                    elif bias == 'SHORT' and c < o:
+                        # Разворот вниз подтвержден. Стоп над открытием свечи.
+                        stop_price = o + (current_atr * SCALP_STOP_BUFFER_ATR)
+                        EXECUTION_QUEUE.append({
+                            'symbol': sym, 'counter_bias': bias, 'counter_side': 'sell',
+                            'stop_price': stop_price, 'current_atr': current_atr
+                        })
+                        send_tg(f"✅ [Подтверждение 5m]: {sym} закрылась красной. Одобряю SHORT!")
+                        
+                    else:
+                        send_tg(f"❌ [Отмена 5m]: {sym} продолжила движение. Разворота нет. Отмена.")
+                
+                # Удаляем из ожидания (отработали)
+                del pending_5m_list[sym]
+
+
+        # 🔥 ЭКЗЕКЬЮШЕН БЕЗ ЗАДЕРЖЕК
+        if EXECUTION_QUEUE:
+            task = EXECUTION_QUEUE.pop(0)
+            symbol = task['symbol']
+            
+            if symbol not in load_tracked_trades():
+                counter_bias = task['counter_bias']
+                counter_side = task['counter_side']
+                stop_price = task['stop_price']
+                current_atr = task['current_atr']
+                
+                try:
+                    # МИЛЛИСЕКУНДНЫЙ ПЕРЕРАСЧЕТ ОБЪЕМА ПЕРЕД ВХОДОМ
+                    live_price = float(exchange.fetch_ticker(symbol).get('last'))
+                    
+                    if counter_bias == 'LONG': stop_dist = live_price - stop_price
+                    else: stop_dist = stop_price - live_price
+                        
+                    # Если цена улетела за стоп до входа - отбой
+                    if stop_dist <= (current_atr * 0.05):
+                        print(f"⚠️ [{symbol}] Цена пробила расчетный стоп. Вход отменен.")
+                    else:
+                        padded_stop_dist = stop_dist + (current_atr * 0.2)
+                        raw_contracts = SCALP_FIXED_LOSS_USD / padded_stop_dist
+                        amount = float(exchange.amount_to_precision(symbol, raw_contracts))
+                        
+                        if (amount * live_price) > MAX_POSITION_USD:
+                            amount = float(exchange.amount_to_precision(symbol, MAX_POSITION_USD / live_price))
+                            
+                        if (amount * live_price) >= 10.0:
+                            # 🔥 ЗАЩИТА ОТ ОШИБКИ -4005 (Превышение лимита контрактов биржи)
+                            try:
+                                market_info = exchange.markets.get(symbol)
+                                if market_info:
+                                    max_allowed_qty = market_info.get('limits', {}).get('amount', {}).get('max')
+                                    if max_allowed_qty and amount > max_allowed_qty:
+                                        print(f"⚠️ [{symbol}] Объем ({amount}) превышает лимит. Урезаем до {max_allowed_qty}.")
+                                        amount = float(exchange.amount_to_precision(symbol, max_allowed_qty))
+                            except Exception: pass
+                            
+                            try: exchange.set_leverage(LEVERAGE, symbol)
+                            except: pass
+                            try: exchange.cancel_all_orders(symbol, params={'positionSide': counter_bias})
+                            except: pass
+                            
+                            # Мгновенная пред-запись (Pre-save)
+                            update_bot_tracked_symbol(symbol, counter_bias, live_price, current_atr, amount, is_be=0, last_stop=stop_price)
+                            
+                            exchange.create_order(symbol, 'market', counter_side, amount, None, {'positionSide': counter_bias})
+                            time.sleep(1.0) 
+                            
+                            active_pos = [p for p in exchange.fetch_positions([symbol]) if str(p.get('info', {}).get('positionSide', '')).upper() == counter_bias and float(p.get('contracts', 0)) != 0]
+                            if not active_pos: 
+                                remove_bot_tracked_symbol(symbol)
+                            else:
+                                real_entry = float(active_pos[0]['entryPrice'])
+                                actual_contracts = abs(float(active_pos[0]['contracts']))
+                                
+                                # 🔥 Ваша старая логика ТП (по ATR)
+                                if counter_bias == 'LONG': tp_price = real_entry + (current_atr * PARTIAL_TP_ATR)
+                                else: tp_price = real_entry - (current_atr * PARTIAL_TP_ATR)
+                                
+                                close_side = 'sell' if counter_side == 'buy' else 'buy'
+                                
+                                try:
+                                    exchange.create_order(symbol, 'STOP_MARKET', close_side, actual_contracts, None, {'stopPrice': exchange.price_to_precision(symbol, stop_price), 'positionSide': counter_bias, 'workingType': 'CONTRACT_PRICE'})
+                                    
+                                    tp_amount = float(exchange.amount_to_precision(symbol, actual_contracts * 0.5))
+                                    if (tp_amount * tp_price) >= 5.0:
+                                        exchange.create_order(symbol, 'TAKE_PROFIT_MARKET', close_side, tp_amount, None, {'stopPrice': exchange.price_to_precision(symbol, tp_price), 'positionSide': counter_bias, 'workingType': 'CONTRACT_PRICE'})
+                                    else:
+                                        exchange.create_order(symbol, 'TAKE_PROFIT_MARKET', close_side, actual_contracts, None, {'stopPrice': exchange.price_to_precision(symbol, tp_price), 'positionSide': counter_bias, 'workingType': 'CONTRACT_PRICE'})
+                                        
+                                    update_bot_tracked_symbol(symbol, counter_bias, real_entry, current_atr, actual_contracts, is_be=0, last_stop=stop_price)
+                                    send_tg(f"🔪 ВХОД УСПЕШЕН!\nПара: {symbol}\nВход: {real_entry:.5f}\nSL (100%): {stop_price:.5f}\nTP1 (50%): {tp_price:.5f}")
+                                
+                                except Exception as e:
+                                    error_msg = str(e)
+                                    # 🔥 ЗАЩИТА ОТ ОШИБКИ -2021 (Резкий скачок цены за секунду)
+                                    if "-2021" in error_msg:
+                                        send_tg(f"⚡ [{symbol}] Ошибка -2021! Цена прошила уровень стопа/тейка за секунду.\nЗакрываю сделку по рынку.")
+                                    else:
+                                        send_tg(f"🚨 Ошибка API при установке стопов для {symbol}.\nЗакрываю по рынку: {error_msg}")
+                                    
+                                    # Закрываем аварийно
+                                    exchange.create_order(symbol, 'market', close_side, actual_contracts, None, {'positionSide': counter_bias})
+                                    remove_bot_tracked_symbol(symbol)
+                except Exception as outer_e:
+                    print(f"Ошибка экзекьюшена: {outer_e}")
+                    remove_bot_tracked_symbol(symbol)
+
+        if BOT_MANUAL_PAUSE:
+            time.sleep(15); continue
+
+        if time.time() - last_top_update > 1800 or not top_symbols:
+            top_symbols = get_top_100_symbols()
+            last_top_update = time.time()
+            if not top_symbols: time.sleep(30); continue
+
+        for symbol in top_symbols:
+            if BOT_MANUAL_PAUSE: break
+            if symbol in load_tracked_trades() or is_pair_cooldown(symbol): continue
+            
+            # 🔥 Пропускаем, если уже ждем 5-минутку или стоим в очереди исполнения
+            if symbol in pending_5m_list or any(t['symbol'] == symbol for t in EXECUTION_QUEUE): continue
+
+            bias = get_htf_bias(symbol)
+            if not bias: continue
+            if not get_entry_signal(symbol, bias): continue
+
+            counter_bias = 'SHORT' if bias == 'LONG' else 'LONG'
+            
+            # Смотрим, есть ли сейчас сильное натяжение
+            is_stretched, current_atr = check_15m_stretch(symbol, counter_bias)
+            if not is_stretched: continue
+            
+            # Запускаем таймер на подтверждение
+            pending_5m_list[symbol] = {
+                'bias': counter_bias,
+                'atr': current_atr,
+                'check_time': time.time() + 305  # Ровно 5 минут + 5 сек буфер
+            }
+            send_tg(f"👀 [15m Сигнал]: {symbol} ({counter_bias}).\n⏳ Жду закрытия следующей 5m свечи для подтверждения...")
+            
+            break 
+            
+        # ПРОПУСКАЕМ СОН, ЕСЛИ ЕСТЬ РАБОТА ИЛИ ОЖИДАНИЕ
+        if EXECUTION_QUEUE or pending_5m_list:
+            time.sleep(1)
+        else:
+            time.sleep(20)
+
+    except Exception as e: 
+        print(f"⚠️ ОШИБКА ЦИКЛА: {e}")
+        time.sleep(30)

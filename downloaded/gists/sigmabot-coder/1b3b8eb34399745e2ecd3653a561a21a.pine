@@ -1,0 +1,307 @@
+# Kill Switch Hardening Spec — PR #582 Follow-Up
+
+**Repo:** `3ScreensCapital/nautilus-trading`  
+**Context:** [PR #582](https://github.com/3ScreensCapital/nautilus-trading/pull/582) implements a kill switch for the Deribit options strategy. The Reviewer approved with 5 non-blocking findings. This spec defines the production-grade fixes for each finding, plus additional hardening discovered during deep review.
+
+**Design philosophy:** No legacy. No backwards compatibility. This is a new hedge fund system — every component should be industrial-grade from day one.
+
+---
+
+## F1: Flatten Timeout Escalation (Critical for Mainnet)
+
+### Problem
+`KillSwitchConfig.flatten_timeout_seconds` is set (default 30, overridden to 120 in strategy config) but **never read** by any `KillSwitch` logic. The verify loop retries indefinitely with no escalation. If Deribit is degraded or the exchange adapter is broken, the kill switch will silently retry forever while positions remain open.
+
+### Current Code
+```python
+# KillSwitchConfig
+flatten_timeout_seconds: int = 30  # DEAD — never referenced
+
+# verify_flat() — retries forever
+def verify_flat(self) -> bool:
+    self._state.verify_attempts += 1
+    if self._host and not self._host.ks_has_open_positions():
+        self._state.flatten_complete = True
+        return True
+    # Retry flatten... forever
+    self._flatten()
+    return False
+```
+
+### Proposed Solution
+
+Implement a **3-tier escalation model** in `verify_flat()`:
+
+| Tier | Trigger | Action |
+|------|---------|--------|
+| **Normal** | `elapsed < flatten_timeout_seconds` | Retry flatten each verify interval |
+| **Escalation** | `elapsed >= flatten_timeout_seconds` | Log CRITICAL, send escalation alert with position details, switch to aggressive flatten (cancel + close every verify tick) |
+| **Terminal** | `elapsed >= 3 × flatten_timeout_seconds` | Call `sys.exit(1)` to force process termination — Nomad restarts the alloc, lockout file persists, strategy comes back locked |
+
+```python
+# kill_switch.py — KillSwitch class
+
+def verify_flat(self) -> bool:
+    """Check if all positions are closed. Escalates if flatten stalls."""
+    if not self._state.active or self._state.flatten_complete:
+        return True
+
+    self._state.verify_attempts += 1
+    elapsed = time.time() - (self._state.triggered_at or time.time())
+
+    # Happy path: all flat
+    if self._host and not self._host.ks_has_open_positions():
+        self._state.flatten_complete = True
+        self._alert_flatten_complete()
+        return True
+
+    # Tier 1: Normal retry
+    if elapsed < self._config.flatten_timeout_seconds:
+        if self._host:
+            self._host.ks_log_warning(
+                f"Kill switch: positions still open "
+                f"(attempt {self._state.verify_attempts}, "
+                f"{elapsed:.0f}s elapsed), retrying flatten..."
+            )
+            self._flatten()
+        return False
+
+    # Tier 2: Escalation — aggressive retry + escalation alert
+    if elapsed < self._config.flatten_timeout_seconds * 3:
+        if self._host:
+            self._host.ks_log_error(
+                f"KILL SWITCH ESCALATION: flatten stalled for {elapsed:.0f}s "
+                f"(timeout: {self._config.flatten_timeout_seconds}s). "
+                f"Attempt {self._state.verify_attempts}."
+            )
+            if not self._state.escalation_alerted:
+                self._state.escalation_alerted = True
+                self._send_escalation_alert(elapsed)
+            self._flatten()  # Keep trying
+        return False
+
+    # Tier 3: Terminal — force exit, Nomad restarts with lockout
+    if self._host:
+        self._host.ks_log_error(
+            f"KILL SWITCH TERMINAL: flatten failed after {elapsed:.0f}s. "
+            f"Forcing process exit. Lockout file persists."
+        )
+        self._send_terminal_alert(elapsed)
+    sys.exit(1)
+```
+
+**State change:** Add `escalation_alerted: bool = False` to `KillSwitchState`.
+
+### Why `sys.exit(1)` Is Correct
+- Nomad's `restart` block handles process crashes — it'll restart the alloc
+- Lockout file persists on disk → strategy comes back in locked state
+- This is the **last resort** — 3× the flatten timeout has passed, exchange interaction is likely broken
+- Better to crash loud than silently hold stale positions through an exchange outage
+
+---
+
+## F2: Dead `verify_interval_seconds` Config Field
+
+### Problem
+`KillSwitchConfig.verify_interval_seconds` exists but is never read. The actual timer interval comes from `DeribitOptionsBaseConfig.kill_switch_verify_interval_s`. This is dead weight that will confuse future readers.
+
+### Proposed Solution
+
+**Remove** `verify_interval_seconds` from `KillSwitchConfig` entirely. The KillSwitch class is a pure state machine — it doesn't own timers. Timer scheduling is the strategy's responsibility.
+
+```python
+@dataclass
+class KillSwitchConfig:
+    """Kill switch configuration."""
+    enabled: bool = True
+    warning_threshold_pct: float = -0.3
+    kill_threshold_pct: float = -1.0
+    lockout_dir: str = "/tmp/nautilus_kill_switch"
+    flatten_timeout_seconds: int = 120
+    telegram_alert: bool = True
+    # verify_interval_seconds REMOVED — timer scheduling is the host's concern
+```
+
+---
+
+## F3: Config Field Ordering — Kill Switch Splits `no_quote` Group
+
+### Problem
+The 7 kill switch fields are inserted between `no_quote_alert_seconds` and `no_quote_critical_seconds`, splitting a logical field group.
+
+### Proposed Solution
+
+Move kill switch fields **after** the entire `no_quote` group:
+
+```python
+# ── Data Health / No-Quote Monitoring ────────────────────────────
+no_quote_grace_seconds: int = 60
+no_quote_alert_seconds: int = 300
+no_quote_critical_seconds: int = 900
+no_quote_force_close_seconds: int = 0
+
+# ── Kill Switch ──────────────────────────────────────────────────
+kill_switch_enabled: bool = False
+kill_switch_warning_pct: float = -0.3
+kill_switch_threshold_pct: float = -1.0
+kill_switch_lockout_dir: str = "/tmp/kill_switch"
+kill_switch_flatten_timeout_s: int = 120
+kill_switch_verify_interval_s: int = 30
+kill_switch_telegram_alert: bool = True
+```
+
+This is a `frozen=True` pydantic model, so field order is serialization-visible but doesn't affect runtime behavior. Safe to reorder.
+
+---
+
+## F4: Integration-Level Kill Switch Test
+
+### Problem
+Unit tests cover the `KillSwitch` class in isolation and verify the hedge guard exists via source inspection. But there's no test that exercises the full flow: strategy receives bad PnL → kill switch triggers → timers gated → flatten executes → positions closed.
+
+### Proposed Solution
+
+Add a **backtest-mode integration test** that:
+1. Instantiates the strategy with `kill_switch_enabled=True` and a tight threshold (e.g., `-0.1%`)
+2. Feeds quote data that produces a losing position
+3. Triggers the PnL check timer
+4. Asserts: kill switch activated, all timers gated (except `kill_switch_verify` and `pnl_check`), close orders submitted, positions eventually flat
+
+```python
+# tests/strats/deribit/base/test_kill_switch_integration.py
+
+@pytest.mark.integration
+class TestKillSwitchIntegration:
+    """Full-flow kill switch tests using strategy test harness."""
+
+    def test_pnl_breach_triggers_flatten(self, strategy_harness):
+        strategy = strategy_harness.strategy
+        strategy_harness.inject_pnl(total_percent=-0.5)
+        strategy_harness.fire_timer("pnl_check")
+        
+        assert strategy._kill_switch.is_active
+        for timer in ["signal", "hedge", "take_profit", "unwind_check"]:
+            assert strategy._is_timer_gated(timer) is True
+        assert strategy._is_timer_gated("kill_switch_verify") is False
+        assert strategy._is_timer_gated("pnl_check") is False
+        
+        orders = strategy_harness.submitted_orders()
+        assert any(o.type == "MARKET" and o.reduce_only for o in orders)
+
+    def test_lockout_survives_restart(self, strategy_harness, tmp_path):
+        strategy = strategy_harness.strategy
+        strategy_harness.inject_pnl(total_percent=-0.5)
+        strategy_harness.fire_timer("pnl_check")
+        
+        strategy2 = strategy_harness.restart_strategy()
+        assert strategy2._kill_switch.is_active
+        assert strategy2._kill_switch.is_flat
+
+    def test_verify_timer_completes_when_flat(self, strategy_harness):
+        strategy = strategy_harness.strategy
+        strategy_harness.inject_pnl(total_percent=-0.5)
+        strategy_harness.fire_timer("pnl_check")
+        
+        strategy_harness.close_all_positions()
+        strategy_harness.fire_timer("kill_switch_verify")
+        
+        assert strategy._kill_switch.is_flat
+```
+
+> **Note:** Requires a `strategy_harness` fixture. Blueprint should spec this as a separate deliverable if it doesn't exist.
+
+---
+
+## F5: `_Adapter` Should Explicitly Implement `KillSwitchHost`
+
+### Problem
+The inner `_Adapter` class duck-types to `KillSwitchHost` but doesn't declare it. If a new method is added to the protocol, the adapter silently becomes non-conformant — caught only at runtime during a live emergency.
+
+### Proposed Solution
+
+```python
+class _Adapter(KillSwitchHost):
+    def ks_cancel_all_orders(self) -> None: ...
+    # ... all methods explicitly implementing the protocol
+```
+
+This gives: mypy catches missing methods at type-check time, fail-fast at definition.
+
+---
+
+## Additional Hardening (Discovered During Deep Review)
+
+### H1: `_close_position_market` Is Not Idempotent
+
+The kill switch calls `ks_close_position` on each verify tick if positions remain open. This submits a new market IOC order every time. If the exchange is slow to fill, this creates duplicate close orders that could **overshoot** (close, then open a new position in the opposite direction).
+
+**Fix:** Track submitted close orders by instrument ID. Skip re-submission if a close order is already in-flight:
+
+```python
+def ks_close_position(self, position) -> None:
+    inst_id = position.instrument_id
+    for order in strategy.cache.orders_open(instrument_id=inst_id):
+        if order.is_reduce_only:
+            strategy.log.warning(
+                f"Kill switch: close order already in-flight for {inst_id}, skipping"
+            )
+            return
+    strategy._close_position_market(inst_id)
+```
+
+### H2: PnL Check Interval Is Too Slow for Kill Switch
+
+The PnL check runs on `timer_pnl_seconds` (default 30s). In a flash crash, 30 seconds is an eternity.
+
+**Fix:** When kill switch is enabled, enforce a maximum PnL check interval (e.g., 10s). Better yet, consider a **quote-tick-driven PnL check** for the perp (largest P&L contributor) that runs on every perp quote update.
+
+### H3: Lockout File on `/tmp` Is Volatile
+
+`/tmp` is cleared on reboot on most Linux systems. If the node reboots while locked out, the strategy restarts without lockout.
+
+**Fix:** Default `lockout_dir` to a persistent path (`/opt/nautilus/data/kill_switch`). In Nomad, mount as a host volume:
+```hcl
+volume "kill_switch" {
+  type   = "host"
+  source = "kill-switch-data"
+}
+```
+
+### H4: No Daily Auto-Reset
+
+The kill switch is terminal for the day but has no concept of "day boundary." For a 0DTE strategy that trades daily, this means manual intervention every time it fires.
+
+**Fix:** Add automatic daily reset at UTC day boundary:
+```python
+def _on_daily_reset(self) -> None:
+    if self._kill_switch is None or not self._kill_switch.is_active:
+        return
+    triggered_date = datetime.fromtimestamp(
+        self._kill_switch._state.triggered_at, tz=UTC
+    ).date()
+    if datetime.now(UTC).date() > triggered_date:
+        self.log.warning(f"Kill switch: new trading day, auto-resetting lockout")
+        self._kill_switch.reset()
+```
+
+---
+
+## Implementation Priority
+
+| Item | Priority | Risk if Deferred | Estimated LOC |
+|------|----------|------------------|---------------|
+| **F1** Flatten timeout escalation | 🔴 P0 | Infinite retry loop in production | ~80 |
+| **H1** Idempotent close orders | 🔴 P0 | Position overshoot during flatten | ~15 |
+| **H3** Persistent lockout dir | 🔴 P0 | Lockout lost on reboot | ~5 |
+| **F5** Explicit protocol impl | 🟡 P1 | Silent protocol drift | ~5 |
+| **F2** Remove dead config field | 🟡 P1 | Confusion only | ~5 |
+| **F3** Config field reorder | 🟢 P2 | Cosmetic | ~10 |
+| **F4** Integration test | 🟡 P1 | No full-flow coverage | ~150 |
+| **H2** Faster PnL check | 🟡 P1 | Slow kill switch reaction | ~20 |
+| **H4** Daily auto-reset | 🟡 P1 | Manual intervention daily | ~30 |
+
+**Recommendation:** Ship F1 + H1 + H3 + F5 as a single PR before mainnet. The rest can follow in a fast-follow PR.
+
+---
+
+*Generated from review of PR #582 diff and source on branch `pr-582` @ 2026-03-21*

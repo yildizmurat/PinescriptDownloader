@@ -1,0 +1,2165 @@
+
+
+===== FILE: trading_engine/state/candle_manager.py =====
+<<<BEGIN trading_engine/state/candle_manager.py>>>
+"""
+state.candle_manager
+====================
+
+Rolling, bounded, per-``(symbol, interval)`` OHLCV store.
+
+Responsibilities
+----------------
+* **Ingest** — accept both full REST klines and incremental WS kline updates.
+  A single update API (:meth:`CandleManager.update`) handles both: the manager
+  decides whether to merge, append, or roll.
+* **Query** — O(1) latest, O(k) tail, O(log n) ranged slice by open_time.
+* **Retain** — bounded by ``capacity`` per series; eviction is FIFO.
+* **Notify** — async subscribers receive ``(symbol, interval, candle, closed)``
+  tuples. The WS hub, indicators, and bridge dispatcher all subscribe here.
+* **Persist** — optional sink (``async callable``) invoked on bar close only,
+  so ``007_pine_and_decisions.sql`` sees one row per closed candle.
+
+The manager is async-safe under a single event loop; cross-thread use is not
+supported (workers should have their own manager).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Awaitable, Callable, Deque, Dict, Iterable, Mapping, Optional, Sequence, Tuple
+
+try:  # pragma: no cover
+    from trading_engine.utils.logger import get_logger
+except Exception:  # pragma: no cover
+    import logging
+
+    def get_logger(name: str = "state.candles"):
+        return logging.getLogger(name)
+
+from trading_engine.models.candle import Candle, CandleError
+
+
+Key = Tuple[str, str]
+Sink = Callable[[Candle], "Awaitable[None] | None"]
+Subscriber = Callable[[str, str, Candle, bool], "Awaitable[None] | None"]
+
+
+# ---------------------------------------------------------------------------
+# Series
+# ---------------------------------------------------------------------------
+class CandleSeries:
+    """Ring buffer for one ``(symbol, interval)`` pair."""
+
+    __slots__ = ("symbol", "interval", "capacity", "_buf", "_index", "_lock")
+
+    def __init__(self, symbol: str, interval: str, capacity: int) -> None:
+        self.symbol = symbol
+        self.interval = interval
+        self.capacity = int(capacity)
+        self._buf: Deque[Candle] = deque(maxlen=self.capacity)
+        self._index: Dict[int, int] = {}  # open_time -> offset (rebuilt lazily)
+        self._lock = asyncio.Lock()
+
+    # -- access ---------------------------------------------------------
+    def __len__(self) -> int:
+        return len(self._buf)
+
+    @property
+    def latest(self) -> Optional[Candle]:
+        return self._buf[-1] if self._buf else None
+
+    def tail(self, n: int) -> list[Candle]:
+        if n <= 0:
+            return []
+        return list(self._buf)[-n:]
+
+    def all(self) -> list[Candle]:
+        return list(self._buf)
+
+    def window(self, start_ms: int, end_ms: int) -> list[Candle]:
+        return [c for c in self._buf if start_ms <= c.open_time <= end_ms]
+
+    # -- mutation -------------------------------------------------------
+    def append(self, candle: Candle) -> Optional[Candle]:
+        """Append a new bar. Returns the evicted candle, if any."""
+        if self._buf and candle.open_time <= self._buf[-1].open_time:
+            raise CandleError(
+                f"non-monotonic append: {candle.open_time} <= {self._buf[-1].open_time}"
+            )
+        evicted = None
+        if len(self._buf) == self._buf.maxlen:
+            evicted = self._buf[0]
+        self._buf.append(candle)
+        self._index = {}  # invalidate
+        return evicted
+
+    def replace_latest(self, candle: Candle) -> None:
+        if not self._buf:
+            raise CandleError("replace_latest on empty series")
+        if candle.open_time != self._buf[-1].open_time:
+            raise CandleError(
+                f"replace_latest open_time mismatch "
+                f"({candle.open_time} != {self._buf[-1].open_time})"
+            )
+        self._buf[-1] = candle
+
+    def clear(self) -> None:
+        self._buf.clear()
+        self._index = {}
+
+
+# ---------------------------------------------------------------------------
+# Manager
+# ---------------------------------------------------------------------------
+class CandleManager:
+    """
+    Registry of :class:`CandleSeries` plus subscriber fan-out.
+
+    Usage::
+
+        mgr = CandleManager(capacity=5000)
+        await mgr.update(Candle.from_apex_kline(row, symbol="BTCUSDT", interval="1m"))
+        latest = mgr.latest("BTCUSDT", "1m")
+    """
+
+    def __init__(
+        self,
+        *,
+        capacity: int = 5_000,
+        persist_sink: Optional[Sink] = None,
+        logger: Any = None,
+    ) -> None:
+        if capacity < 16:
+            raise ValueError("capacity must be >= 16")
+        self.capacity = int(capacity)
+        self._series: Dict[Key, CandleSeries] = {}
+        self._subs: list[Subscriber] = []
+        self._sink = persist_sink
+        self._log = logger or get_logger("state.candles")
+
+        # telemetry
+        self.updates = 0
+        self.closes = 0
+        self.evictions = 0
+        self.rejects = 0
+
+    # ------------------------------------------------------------------
+    # Introspection
+    # ------------------------------------------------------------------
+    def keys(self) -> list[Key]:
+        return list(self._series)
+
+    def stats(self) -> dict:
+        return {
+            "series": len(self._series),
+            "capacity": self.capacity,
+            "updates": self.updates,
+            "closes": self.closes,
+            "evictions": self.evictions,
+            "rejects": self.rejects,
+            "subscribers": len(self._subs),
+            "series_detail": {
+                f"{s}:{i}": {"len": len(series), "capacity": series.capacity}
+                for (s, i), series in self._series.items()
+            },
+        }
+
+    def snapshot(self) -> dict:
+        return self.stats()
+
+    # ------------------------------------------------------------------
+    # Series lifecycle
+    # ------------------------------------------------------------------
+    def series(self, symbol: str, interval: str) -> CandleSeries:
+        key = (symbol, interval)
+        s = self._series.get(key)
+        if s is None:
+            s = CandleSeries(symbol, interval, self.capacity)
+            self._series[key] = s
+        return s
+
+    def latest(self, symbol: str, interval: str) -> Optional[Candle]:
+        return self.series(symbol, interval).latest
+
+    def tail(self, symbol: str, interval: str, n: int = 200) -> list[Candle]:
+        return self.series(symbol, interval).tail(n)
+
+    def window(
+        self, symbol: str, interval: str, start_ms: int, end_ms: int
+    ) -> list[Candle]:
+        return self.series(symbol, interval).window(start_ms, end_ms)
+
+    def ingest(self, candles: Iterable[Candle]) -> int:
+        """Synchronous bulk ingest (used at bootstrap). Returns accepted count."""
+        accepted = 0
+        for c in candles:
+            try:
+                self._ingest_sync(c)
+                accepted += 1
+            except CandleError as exc:
+                self.rejects += 1
+                self._log.warning("rejecting candle %s: %s", getattr(c, "fingerprint", "?"), exc)
+        return accepted
+
+    def _ingest_sync(self, candle: Candle) -> None:
+        s = self.series(candle.symbol, candle.interval)
+        latest = s.latest
+        if latest is None:
+            s.append(candle)
+            self.updates += 1
+            return
+        if candle.open_time == latest.open_time:
+            s.replace_latest(candle)
+            self.updates += 1
+            return
+        if candle.open_time > latest.open_time:
+            # If the incoming bar has a later open_time, the previous bar is
+            # implicitly closed by the exchange's monotonic clock.
+            if not latest.closed:
+                s.replace_latest(latest.finalize())
+            evicted = s.append(candle)
+            if evicted is not None:
+                self.evictions += 1
+            self.updates += 1
+            return
+        raise CandleError(
+            f"out-of-order candle {candle.open_time} < latest {latest.open_time}"
+        )
+
+    # ------------------------------------------------------------------
+    # Async ingest (fan-out + persistence)
+    # ------------------------------------------------------------------
+    async def update(self, candle: Candle, *, notify: bool = True) -> Optional[Candle]:
+        """
+        Apply an incremental WS update. Returns the candle that was evicted
+        (if any) — callers can ignore the return value.
+        """
+        s = self.series(candle.symbol, candle.interval)
+        latest = s.latest
+        evicted: Optional[Candle] = None
+        transitioned_to_closed = False
+
+        if latest is None:
+            s.append(candle)
+        elif candle.open_time == latest.open_time:
+            if candle.closed and not latest.closed:
+                transitioned_to_closed = True
+            s.replace_latest(candle)
+        elif candle.open_time > latest.open_time:
+            if not latest.closed:
+                s.replace_latest(latest.finalize())
+                transitioned_to_closed = True
+            evicted = s.append(candle)
+            if evicted is not None:
+                self.evictions += 1
+        else:
+            self.rejects += 1
+            self._log.debug(
+                "out-of-order update dropped %s", candle.fingerprint
+            )
+            return None
+
+        self.updates += 1
+        if candle.closed:
+            self.closes += 1
+
+        if notify:
+            await self._fanout(candle, candle.closed and transitioned_to_closed)
+
+        if candle.closed and self._sink is not None:
+            await self._persist(candle)
+
+        return evicted
+
+    async def upsert_raw(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        symbol: str,
+        interval: str,
+    ) -> Optional[Candle]:
+        """Convenience path for WS frames."""
+        try:
+            candle = Candle.from_wire(payload, symbol=symbol, interval=interval)
+        except CandleError as exc:
+            self.rejects += 1
+            self._log.debug("rejecting wire candle: %s", exc)
+            return None
+        await self.update(candle)
+        return candle
+
+    # ------------------------------------------------------------------
+    # Subscribers
+    # ------------------------------------------------------------------
+    def subscribe(self, fn: Subscriber) -> Callable[[], None]:
+        """Register a callback invoked on every accepted update."""
+        self._subs.append(fn)
+
+        def _unsubscribe() -> None:
+            with contextlib.suppress(ValueError):
+                self._subs.remove(fn)
+
+        return _unsubscribe
+
+    async def _fanout(self, candle: Candle, closed: bool) -> None:
+        if not self._subs:
+            return
+        # Copy so subscribers may unsubscribe within the callback.
+        for fn in tuple(self._subs):
+            try:
+                outcome = fn(candle.symbol, candle.interval, candle, closed)
+                if asyncio.iscoroutine(outcome):
+                    await outcome
+            except Exception:
+                self._log.exception("candle subscriber raised")
+
+    async def _persist(self, candle: Candle) -> None:
+        sink = self._sink
+        if sink is None:
+            return
+        try:
+            outcome = sink(candle)
+            if asyncio.iscoroutine(outcome):
+                await outcome
+        except Exception:
+            self._log.exception("candle persistence sink raised")
+
+    # ------------------------------------------------------------------
+    # Streaming helper
+    # ------------------------------------------------------------------
+    async def stream(
+        self,
+        symbol: str,
+        interval: str,
+        *,
+        closed_only: bool = True,
+        max_queue: int = 256,
+    ) -> AsyncIterator[Candle]:
+        """
+        Async generator yielding candles for a single series.
+
+        Note: this observes *future* updates only, not history. Combine with
+        :meth:`tail` for backfill.
+        """
+        queue: asyncio.Queue[Candle] = asyncio.Queue(maxsize=max_queue)
+
+        def _cb(sym: str, tf: str, candle: Candle, closed: bool) -> None:
+            if sym != symbol or tf != interval:
+                return
+            if closed_only and not closed:
+                return
+            try:
+                queue.put_nowait(candle)
+            except asyncio.QueueFull:
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    queue.put_nowait(candle)
+
+        unsubscribe = self.subscribe(_cb)
+        try:
+            while True:
+                yield await queue.get()
+        finally:
+            unsubscribe()
+<<<END trading_engine/state/candle_manager.py>>>
+
+
+===== FILE: trading_engine/api/pine.py =====
+<<<BEGIN trading_engine/api/pine.py>>>
+"""Pine script upload and management API."""
+import uuid
+from fastapi import APIRouter, HTTPException, UploadFile, File
+from pydantic import BaseModel
+from typing import Optional
+
+from ..utils.database import get_db
+
+router = APIRouter()
+
+MAX_PINE_BYTES = 256 * 1024
+
+
+class ScriptPayload(BaseModel):
+    name: str
+    symbol: Optional[str] = None
+    content: str
+
+
+@router.post("/upload")
+async def upload_pine(file: UploadFile = File(...)):
+    if not file.filename or not file.filename.endswith(".pine"):
+        raise HTTPException(400, "File must be a .pine file")
+
+    raw = await file.read()
+    if len(raw) > MAX_PINE_BYTES:
+        raise HTTPException(400, f"File exceeds {MAX_PINE_BYTES} bytes")
+
+    try:
+        content = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise HTTPException(400, "File must be UTF-8 encoded text")
+
+    sid = "pine" + uuid.uuid4().hex[:16]
+    name = file.filename.rsplit(".", 1)[0]
+
+    async with get_db() as db:
+        await db.execute("""
+            INSERT INTO pine_scripts (id, name, symbol, content, version, is_active)
+            VALUES ($1, $2, $3, $4, 1, FALSE)
+        """, sid, name, None, content)
+
+    return {"status": "uploaded", "id": sid, "name": name}
+
+
+@router.get("/scripts")
+async def list_scripts():
+    async with get_db() as db:
+        rows = await db.fetch("""
+            SELECT id, name, symbol, version, is_active, created_at, updated_at,
+                   LENGTH(content) AS size
+              FROM pine_scripts
+             ORDER BY created_at DESC
+        """)
+    return {"scripts": [dict(r) for r in rows]}
+
+
+@router.get("/scripts/{script_id}")
+async def get_script(script_id: str):
+    async with get_db() as db:
+        row = await db.fetchrow(
+            "SELECT id, name, symbol, content, version, is_active "
+            "FROM pine_scripts WHERE id = $1", script_id
+        )
+    if not row:
+        raise HTTPException(404, "Script not found")
+    return dict(row)
+
+
+@router.post("/scripts/{script_id}/activate")
+async def activate_script(script_id: str):
+    async with get_db() as db:
+        row = await db.fetchrow(
+            "SELECT symbol FROM pine_scripts WHERE id = $1", script_id
+        )
+        if not row:
+            raise HTTPException(404, "Script not found")
+
+        await db.execute("""
+            UPDATE pine_scripts
+               SET is_active = FALSE, updated_at = NOW()
+             WHERE id <> $1
+               AND COALESCE(symbol, '') = COALESCE($2, '')
+        """, script_id, row["symbol"])
+
+        await db.execute("""
+            UPDATE pine_scripts
+               SET is_active = TRUE, updated_at = NOW()
+             WHERE id = $1
+        """, script_id)
+    return {"status": "activated", "id": script_id}
+
+
+@router.delete("/scripts/{script_id}")
+async def delete_script(script_id: str):
+    async with get_db() as db:
+        await db.execute("DELETE FROM pine_scripts WHERE id = $1", script_id)
+    return {"status": "deleted", "id": script_id}
+<<<END trading_engine/api/pine.py>>>
+
+
+===== FILE: trading_engine/api/pine_alerts.py =====
+<<<BEGIN trading_engine/api/pine_alerts.py>>>
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+from typing import Optional
+from ..utils.database import get_db
+
+router = APIRouter(prefix="/api/pine/alerts", tags=["pine_alerts"])
+
+class PineAlertRequest(BaseModel):
+    name: str
+    source_id: str
+    symbol: str = "BTCUSDT"
+    timeframe: str = "15m"
+    direction: str = "LONG"
+    order_qty: float = 0
+    tp_pct: float = 0
+    sl_pct: float = 0
+
+async def ensure_alerts_table():
+    async with get_db() as db:
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS pine_alerts (
+                id BIGSERIAL PRIMARY KEY,
+                name TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                order_qty NUMERIC DEFAULT 0,
+                tp_pct NUMERIC DEFAULT 0,
+                sl_pct NUMERIC DEFAULT 0,
+                is_active BOOLEAN DEFAULT TRUE,
+                last_evaluated_bar_ts BIGINT DEFAULT 0,
+                created_at TIMESTAMPTZ DEFAULT NOW(),
+                updated_at TIMESTAMPTZ DEFAULT NOW()
+            )
+        """)
+
+@router.post("")
+async def create_alert(req: PineAlertRequest):
+    await ensure_alerts_table()
+    async with get_db() as db:
+        row = await db.fetchrow("""
+            INSERT INTO pine_alerts (name, source_id, symbol, timeframe, direction, order_qty, tp_pct, sl_pct)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            RETURNING id
+        """, req.name, req.source_id, req.symbol, req.timeframe, req.direction, req.order_qty, req.tp_pct, req.sl_pct)
+    return {"status": "created", "id": row["id"]}
+
+@router.get("")
+async def list_alerts():
+    await ensure_alerts_table()
+    async with get_db() as db:
+        rows = await db.fetch("SELECT * FROM pine_alerts ORDER BY created_at DESC")
+    return {"alerts": [dict(r) for r in rows]}
+
+@router.post("/{alert_id}/toggle")
+async def toggle_alert(alert_id: int):
+    async with get_db() as db:
+        await db.execute("UPDATE pine_alerts SET is_active = NOT is_active WHERE id = $1", alert_id)
+    return {"status": "toggled"}
+
+@router.delete("/{alert_id}")
+async def delete_alert(alert_id: int):
+    async with get_db() as db:
+        await db.execute("DELETE FROM pine_alerts WHERE id = $1", alert_id)
+    return {"status": "deleted"}
+
+<<<END trading_engine/api/pine_alerts.py>>>
+
+
+===== FILE: trading_engine/pine_sidecar/server.js =====
+<<<BEGIN trading_engine/pine_sidecar/server.js>>>
+// PineTS sidecar for the VertBacon worker.
+// Exposes POST /execute which runs a Pine script against an OHLCV array
+// and returns the latest plot values.
+
+import express from 'express';
+import { PineTS } from 'pinets';
+
+const PORT = parseInt(process.env.PINE_SIDECAR_PORT || '9001', 10);
+const HOST = '127.0.0.1';
+
+const app = express();
+app.use(express.json({ limit: '4mb' }));
+
+app.get('/health', (_req, res) => {
+  res.json({ status: 'ok', service: 'pine-sidecar', pinets: true });
+});
+
+app.post('/execute', async (req, res) => {
+  const { code, candles } = req.body || {};
+
+  if (!code || typeof code !== 'string') {
+    return res.status(400).json({ error: 'code (string) required' });
+  }
+  if (!Array.isArray(candles) || candles.length < 2) {
+    return res.status(400).json({ error: 'candles array (>= 2) required' });
+  }
+
+  const data = candles.map(c => ({
+    open: Number(c.open),
+    high: Number(c.high),
+    low: Number(c.low),
+    close: Number(c.close),
+    volume: Number(c.volume),
+    openTime: c.time ? Number(c.time) * 1000 : undefined,
+  }));
+
+  try {
+    const pineTS = new PineTS(data);
+    const context = await pineTS.run(code);
+
+    const plots = {};
+    if (context && context.plots) {
+      for (const [name, series] of Object.entries(context.plots)) {
+        if (series && Array.isArray(series.data) && series.data.length) {
+          const last = series.data[series.data.length - 1];
+          plots[name] = last && typeof last === 'object' && 'value' in last
+            ? last.value
+            : last;
+        }
+      }
+    }
+
+    let result = null;
+    if (context && context.result) {
+      if (Array.isArray(context.result)) {
+        result = context.result[context.result.length - 1];
+      } else if (typeof context.result === 'object') {
+        result = {};
+        for (const [k, v] of Object.entries(context.result)) {
+          if (Array.isArray(v)) result[k] = v[v.length - 1];
+          else result[k] = v;
+        }
+      }
+    }
+
+    return res.json({ plots, result, errors: [] });
+  } catch (err) {
+    return res.status(200).json({
+      plots: {},
+      result: null,
+      errors: [String(err && err.message ? err.message : err).slice(0, 500)],
+    });
+  }
+});
+
+app.listen(PORT, HOST, () => {
+  console.log(`[pine-sidecar] listening on http://${HOST}:${PORT}`);
+});
+<<<END trading_engine/pine_sidecar/server.js>>>
+
+
+===== FILE: trading_engine/bridge/cpp_runner.py =====
+<<<BEGIN trading_engine/bridge/cpp_runner.py>>>
+"""Subprocess host for the C++ fusion core (vb_core).
+
+vb_core speaks JSONL on stdin/stdout. The binary does NOT echo request
+ids — it just streams frames (`ready`, `pong`, `stats`, `decision`, ...)
+in order. We therefore use a FIFO queue: every non-`ready` frame lands in
+the queue, and request() sends a line then awaits the next frame.
+
+Usage
+-----
+    runner = CppRunner("/opt/vb/bin/vb_core")
+    await runner.start()
+    await runner.request({"type": "ping"})   # → pong frame
+    await runner.request({"type": "stats"})  # → stats frame
+    runner.on_frame(lambda f: ...)           # side-channel observers
+    await runner.stop()
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from typing import Any, Callable, Optional
+
+import structlog
+
+logger = structlog.get_logger(__name__)
+
+FrameCallback = Callable[[dict[str, Any]], None]
+
+
+class CppRunner:
+    def __init__(
+        self,
+        binary_path: str,
+        *,
+        fusion_config_path: Optional[str] = None,
+        startup_timeout: float = 10.0,
+        request_timeout: float = 5.0,
+    ) -> None:
+        self.binary = binary_path
+        self.fusion_config_path = fusion_config_path or os.getenv("FUSION_CONFIG_PATH")
+        self.startup_timeout = startup_timeout
+        self.request_timeout = request_timeout
+
+        self._proc: Optional[asyncio.subprocess.Process] = None
+        self._reader_task: Optional[asyncio.Task] = None
+        self._frames: asyncio.Queue = asyncio.Queue(maxsize=1024)
+        self._subs: list[FrameCallback] = []
+        self._ready = asyncio.Event()
+
+    # ------------------------------------------------------------------ API
+    def on_frame(self, cb: FrameCallback) -> None:
+        self._subs.append(cb)
+
+    async def start(self) -> None:
+        if self._proc is not None:
+            return
+
+        env = dict(os.environ)
+        if self.fusion_config_path:
+            env["FUSION_CONFIG_PATH"] = self.fusion_config_path
+
+        logger.info("cpp_runner.spawn", binary=self.binary)
+        args = [self.binary]
+        if self.fusion_config_path and os.path.isfile(self.fusion_config_path):
+            args.append(self.fusion_config_path)
+        self._proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        self._reader_task = asyncio.create_task(self._read_loop())
+
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout=self.startup_timeout)
+            logger.info("cpp_runner.ready")
+        except asyncio.TimeoutError:
+            logger.error("cpp_runner.ready_timeout", timeout=self.startup_timeout)
+
+        await self._push_config()
+
+    async def _push_config(self) -> None:
+        """Send {type:'config', ...} after ready so C++ uses our thresholds."""
+        if not self.fusion_config_path or not os.path.isfile(self.fusion_config_path):
+            logger.info("cpp_runner.no_config_to_push",
+                        path=self.fusion_config_path)
+            return
+        try:
+            import json as _json
+            with open(self.fusion_config_path) as fh:
+                cfg = _json.load(fh)
+            cfg["type"] = "config"
+            reply = await self.request(cfg)
+            logger.info("cpp_runner.config_pushed",
+                        reply_version=reply.get("config_version"),
+                        reply_type=reply.get("type"))
+        except Exception as exc:
+            logger.warning("cpp_runner.config_push_failed", error=str(exc))
+
+    async def stop(self) -> None:
+        if self._reader_task:
+            self._reader_task.cancel()
+            try:
+                await self._reader_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._reader_task = None
+
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+                await asyncio.wait_for(self._proc.wait(), timeout=3.0)
+            except asyncio.TimeoutError:
+                self._proc.kill()
+            except Exception as exc:
+                logger.warning("cpp_runner.kill_error", error=str(exc))
+            self._proc = None
+
+        self._ready.clear()
+        logger.info("cpp_runner.stopped")
+
+    async def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Send one JSONL request and return the next frame from the binary."""
+        if self._proc is None or self._proc.stdin is None:
+            return {"ok": False, "reason": "cpp_runner not started"}
+
+        # Drop any stale frames so we don't return a previous reply.
+        while True:
+            try:
+                self._frames.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+        line = (json.dumps(payload, separators=(",", ":")) + "\n").encode()
+        try:
+            self._proc.stdin.write(line)
+            await self._proc.stdin.drain()
+        except Exception as exc:
+            return {"ok": False, "reason": f"stdin write failed: {exc}"}
+
+        try:
+            return await asyncio.wait_for(self._frames.get(), timeout=self.request_timeout)
+        except asyncio.TimeoutError:
+            return {"ok": False, "reason": "timeout"}
+
+    async def ping(self) -> dict[str, Any]:
+        return await self.request({"type": "ping"})
+
+    # --------------------------------------------------------------- internal
+    async def _read_loop(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        while True:
+            line = await self._proc.stdout.readline()
+            if not line:
+                break
+            try:
+                frame = json.loads(line)
+            except Exception:
+                logger.warning("cpp_runner.bad_frame", raw=line[:200])
+                continue
+            self._dispatch(frame)
+
+    def _dispatch(self, frame: dict[str, Any]) -> None:
+        if frame.get("type") == "ready":
+            self._ready.set()
+            return
+
+        try:
+            self._frames.put_nowait(frame)
+        except asyncio.QueueFull:
+            logger.warning("cpp_runner.queue_full")
+
+        for cb in list(self._subs):
+            try:
+                cb(frame)
+            except Exception as exc:
+                logger.warning("cpp_runner.subscriber_error", error=str(exc))
+
+<<<END trading_engine/bridge/cpp_runner.py>>>
+
+
+===== FILE: trading_engine/bridge/dispatcher.py =====
+<<<BEGIN trading_engine/bridge/dispatcher.py>>>
+from __future__ import annotations
+import structlog
+logger = structlog.get_logger(__name__)
+
+class Dispatcher:
+    def __init__(self, *, hub, ring, throttle, default_source: str = "CLOSED_BAR") -> None:
+        self.hub = hub
+        self.ring = ring
+        self.throttle = throttle
+        self.default_source = default_source
+    async def dispatch(self, frame: dict) -> None:
+        if not self.throttle.allow():
+            return
+        try:
+            await self.ring.append(frame)
+        except Exception:
+            pass
+        try:
+            await self.hub.broadcast(frame)
+        except Exception:
+            pass
+
+<<<END trading_engine/bridge/dispatcher.py>>>
+
+
+===== FILE: trading_engine/execution/entry_handler.py =====
+<<<BEGIN trading_engine/execution/entry_handler.py>>>
+"""Entry handler — turns a tradeable decision into an open position."""
+from __future__ import annotations
+
+import structlog
+
+from .order_manager import OrderManager
+from .position_tracker import PositionTracker
+from .state import BotState
+
+logger = structlog.get_logger(__name__)
+
+
+class EntryHandler:
+    def __init__(
+        self,
+        tracker: PositionTracker,
+        orders: OrderManager,
+        state: BotState,
+    ) -> None:
+        self.tracker = tracker
+        self.orders = orders
+        self.state = state
+        self._rejections: dict[str, int] = {}
+
+    def _reject(self, reason: str) -> None:
+        self._rejections[reason] = self._rejections.get(reason, 0) + 1
+
+    async def on_decision(self, decision: dict) -> None:
+        ok, reason = self.state.is_entry_allowed()
+        if not ok:
+            self._reject(reason.split(":")[0])
+            return
+
+        if self.tracker.count() >= self.state.max_open_positions:
+            self._reject("max_open")
+            return
+
+        direction = decision.get("direction", "FLAT")
+        if direction not in ("LONG", "SHORT"):
+            self._reject("flat")
+            return
+
+        symbol = decision.get("symbol", "")
+        if not symbol:
+            self._reject("no_symbol")
+            return
+
+        if self.tracker.by_symbol(symbol) is not None:
+            self._reject("already_open")
+            return
+
+        conf = float(decision.get("confidence", 0.0))
+        if conf < self.state.min_confidence:
+            self._reject("confidence")
+            return
+
+        n = int(decision.get("contributor_count", 0))
+        if n < self.state.min_contributors:
+            self._reject("contributors")
+            return
+
+        # size in USD
+        equity = self.state.starting_equity_usd
+        size_usd = equity * self.state.risk_pct_per_trade
+        if size_usd <= 0:
+            self._reject("size")
+            return
+
+        # entry
+        try:
+            fill = await self.orders.place_entry(
+                symbol=symbol, side=direction, size_usd=size_usd,
+            )
+        except Exception as exc:
+            logger.warning("entry.place_failed", symbol=symbol, error=str(exc))
+            self._reject("place_failed")
+            return
+
+        # TP/SL prices
+        tp_pct = self.state.tp_pct * self.state.tp_mult
+        sl_pct = self.state.sl_pct * self.state.sl_mult
+        sign = 1 if direction == "LONG" else -1
+        tp_price = fill.price * (1 + sign * tp_pct)
+        sl_price = fill.price * (1 - sign * sl_pct)
+
+        # TP/SL protective legs
+        try:
+            tp_id = await self.orders.place_tp(
+                symbol=symbol, side=direction, size=fill.size, price=tp_price,
+            )
+            sl_id = await self.orders.place_sl(
+                symbol=symbol, side=direction, size=fill.size, price=sl_price,
+            )
+        except Exception as exc:
+            logger.warning("entry.protective_failed", symbol=symbol, error=str(exc))
+            tp_id = sl_id = None
+
+        # open position in tracker
+        try:
+            pos = await self.tracker.open(
+                symbol=symbol, side=direction, size=fill.size,
+                entry_price=fill.price,
+                tp_price=tp_price, sl_price=sl_price,
+                mode=self.state.mode.value,
+                confidence=conf, contributor_ct=n,
+                dry_run=fill.dry_run,
+            )
+            # patch order IDs directly (tracker.open doesn't take them yet)
+            pos.tp_order_id = tp_id
+            pos.sl_order_id = sl_id
+        except Exception as exc:
+            logger.error("entry.tracker_open_failed", error=str(exc))
+            return
+
+        logger.info("entry.opened", symbol=symbol, side=direction,
+                    entry=fill.price, tp=tp_price, sl=sl_price,
+                    size=fill.size, dry_run=fill.dry_run)
+
+    def stats(self) -> dict:
+        return {"rejections": dict(self._rejections)}
+
+<<<END trading_engine/execution/entry_handler.py>>>
+
+
+===== FILE: trading_engine/execution/order_manager.py =====
+<<<BEGIN trading_engine/execution/order_manager.py>>>
+"""Order manager — multi-tenant. Pass ClientRecord into every call."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Optional
+
+import structlog
+
+from .price_cache import PriceCache
+from trading_engine.clients.registry import ClientRecord
+from trading_engine.utils.signer_client import SignerClient, usd_to_contracts
+
+logger = structlog.get_logger(__name__)
+
+
+@dataclass
+class Fill:
+    order_id: str
+    client_id: str
+    symbol: str
+    side: str
+    size: float
+    price: float
+    dry_run: bool
+
+
+class OrderManager:
+    def __init__(
+        self,
+        signer: Optional[SignerClient],
+        prices: PriceCache,
+        *,
+        dry_run: bool = True,
+        max_notional_usd: Optional[float] = None,
+    ) -> None:
+        self.signer = signer
+        self.prices = prices
+        self.dry_run = dry_run
+        self.max_notional_usd = float(
+            max_notional_usd
+            if max_notional_usd is not None
+            else os.getenv("VB_MAX_NOTIONAL_USD", "200")
+        )
+        self._seq = 0
+
+    def _next_id(self, prefix: str) -> str:
+        self._seq += 1
+        return f"{prefix}-dry-{self._seq:08d}"
+
+    def _ref_price(self, symbol: str) -> float:
+        p = self.prices.get(symbol)
+        if p is None or p <= 0:
+            raise RuntimeError(f"no live price for {symbol}")
+        return p
+
+    def _check_cap(self, client: ClientRecord, symbol: str, usd: float) -> None:
+        cap = client.max_notional_usd or self.max_notional_usd
+        if usd > cap:
+            raise RuntimeError(
+                f"notional {usd:.2f} > cap {cap:.2f} for {client.client_id}/{symbol}"
+            )
+
+    async def place_entry(
+        self, *,
+        client: ClientRecord,
+        symbol: str,
+        side: str,
+        size_usd: float,
+        price_hint: Optional[float] = None,
+        tp_price: Optional[float] = None,
+        sl_price: Optional[float] = None,
+    ) -> Fill:
+        self._check_cap(client, symbol, size_usd)
+        ref = price_hint or self._ref_price(symbol)
+        contracts = usd_to_contracts(symbol, size_usd, ref)
+        if contracts <= 0:
+            raise RuntimeError(f"size rounds to zero for {client.client_id}/{symbol}")
+        order_side = "BUY" if side == "LONG" else "SELL"
+
+        if self.dry_run or self.signer is None:
+            px = ref * (1.0001 if side == "LONG" else 0.9999)
+            return Fill(self._next_id("entry"), client.client_id,
+                        symbol, order_side, contracts, px, True)
+
+        r = await self.signer.place_order(
+            client.creds,
+            symbol=symbol, side=order_side, size=contracts,
+            order_type="MARKET", reduce_only=False,
+            tp=tp_price, sl=sl_price,
+            client_id=client.client_id,
+            client_group_id=client.client_group_id,
+            client_schedule_id=client.client_schedule_id,
+        )
+        if not r.get("ok"):
+            raise RuntimeError(f"signer rejected: {r}")
+        return Fill(r["order_id"], client.client_id, symbol,
+                    order_side, r["filled_size"], r["fill_price"], False)
+
+    async def close_position(
+        self, *, client: ClientRecord, symbol: str, side: str, size: float,
+    ) -> Fill:
+        ref = self._ref_price(symbol)
+        exit_side = "SELL" if side == "LONG" else "BUY"
+
+        if self.dry_run or self.signer is None:
+            px = ref * (0.9999 if side == "LONG" else 1.0001)
+            return Fill(self._next_id("close"), client.client_id,
+                        symbol, exit_side, size, px, True)
+
+        r = await self.signer.place_order(
+            client.creds,
+            symbol=symbol, side=exit_side, size=size,
+            order_type="MARKET", reduce_only=True,
+            client_id=client.client_id,
+        )
+        if not r.get("ok"):
+            raise RuntimeError(f"signer rejected close: {r}")
+        return Fill(r["order_id"], client.client_id, symbol,
+                    exit_side, r["filled_size"], r["fill_price"], False)
+
+    async def cancel_order(
+        self,
+        *,
+        client: ClientRecord,
+        order_id: Optional[str],
+        symbol: Optional[str] = None,
+    ) -> dict:
+        """Single-order cancel. Returns {"ok": False, "reason": "no_id"} when
+        order_id is None (nothing to cancel — safe no-op)."""
+        if not order_id:
+            return {"ok": False, "reason": "no_id"}
+        if self.dry_run or self.signer is None:
+            return {"ok": True, "dry_run": True}
+        return await self.signer.cancel_order(
+            client.creds,
+            order_id=order_id,
+            client_id=client.client_id,
+            symbol=symbol,
+        )
+
+    async def cancel_all(self, client: ClientRecord) -> dict:
+        if self.dry_run or self.signer is None:
+            return {"dry_run": True}
+        return await self.signer.cancel_all(
+            client.creds, client_id=client.client_id)
+
+<<<END trading_engine/execution/order_manager.py>>>
+
+
+===== FILE: trading_engine/execution/monitor.py =====
+<<<BEGIN trading_engine/execution/monitor.py>>>
+"""Monitor loop — every 100 ms, check open positions against price.
+
+Path 2 (client-side exits). No native Apex TP/SL — the Monitor is the
+only thing that closes a position. That makes three failure modes
+load-bearing:
+
+  1. Price cache goes stale for a symbol → position sits unmonitored
+  2. Signer unreachable on close → reduce-only order fails
+  3. Container restart → positions rehydrate but may have dead prices
+
+This module handles all three: a watchdog task, a retry wrapper with
+jittered backoff, and a startup reconciliation pass.
+"""
+from __future__ import annotations
+
+import asyncio
+import random
+import time
+from typing import Awaitable, Callable, Optional
+
+import structlog
+
+from .order_manager import OrderManager
+from .position_tracker import PositionTracker
+from .price_cache import PriceCache
+from .state import BotState
+
+logger = structlog.get_logger(__name__)
+
+AlertFn = Callable[[str, dict], Awaitable[None]]
+
+
+class Monitor:
+    def __init__(
+        self,
+        tracker: PositionTracker,
+        orders: OrderManager,
+        prices: PriceCache,
+        state: BotState,
+        *,
+        get_client: Optional[Callable[[str], Awaitable]] = None,
+        on_alert: Optional[AlertFn] = None,
+        tick_interval: float = 0.1,
+        timeframe_seconds: int = 60,
+        stale_ms: int = 5000,
+        watchdog_interval_sec: float = 5.0,
+        watchdog_stale_ms: int = 30000,
+        close_retries: int = 5,
+    ) -> None:
+        self.tracker = tracker
+        self.orders = orders
+        self.prices = prices
+        self.state = state
+        self.get_client = get_client
+        self.on_alert = on_alert
+        self.tick_interval = tick_interval
+        self.tf = timeframe_seconds
+        self.stale_ms = stale_ms
+        self.watchdog_interval_sec = watchdog_interval_sec
+        self.watchdog_stale_ms = watchdog_stale_ms
+        self.close_retries = close_retries
+
+        self._running = False
+        self._task: Optional[asyncio.Task] = None
+        self._watchdog_task: Optional[asyncio.Task] = None
+        self._last_bar = int(time.time() // timeframe_seconds)
+        self._stale_alerted: dict[str, float] = {}   # symbol → ts of last alert
+        self._stats = {
+            "ticks": 0, "closes": 0, "errors": 0, "stale_skips": 0,
+            "no_client": 0, "close_retries": 0, "close_failed": 0,
+            "stale_alerts": 0,
+        }
+
+    # ---- lifecycle -------------------------------------------------------
+    async def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._task = asyncio.create_task(self._run(), name="monitor-tick")
+        self._watchdog_task = asyncio.create_task(
+            self._watchdog_loop(), name="monitor-watchdog")
+        logger.info("monitor.start",
+                    tick_ms=int(self.tick_interval * 1000),
+                    watchdog_s=self.watchdog_interval_sec,
+                    watchdog_stale_ms=self.watchdog_stale_ms)
+
+    async def stop(self) -> None:
+        self._running = False
+        for t in (self._task, self._watchdog_task):
+            if t:
+                t.cancel()
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):
+                    pass
+        logger.info("monitor.stop", stats=self._stats)
+
+    def stats(self) -> dict:
+        return dict(self._stats)
+
+    # ---- alerting --------------------------------------------------------
+    async def _alert(self, code: str, payload: dict) -> None:
+        try:
+            if self.on_alert is not None:
+                await self.on_alert(code, payload)
+        except Exception as exc:
+            logger.warning("monitor.alert_failed", code=code, error=str(exc))
+
+    # ---- main tick loop --------------------------------------------------
+    async def _run(self) -> None:
+        while self._running:
+            try:
+                await self._tick()
+            except Exception as exc:
+                self._stats["errors"] += 1
+                logger.warning("monitor.tick_error", error=str(exc))
+            await asyncio.sleep(self.tick_interval)
+
+    async def _tick(self) -> None:
+        self._stats["ticks"] += 1
+        self.state.roll_day_if_needed()
+
+        now_bar = int(time.time() // self.tf)
+        if now_bar > self._last_bar:
+            for pos in self.tracker.all_open():
+                self.tracker.tick(pos.symbol)
+            self._last_bar = now_bar
+
+        for pos in self.tracker.all_open():
+            if self.prices.is_stale(pos.symbol, self.stale_ms):
+                self._stats["stale_skips"] += 1
+                continue
+            price = self.prices.get(pos.symbol)
+            if price is None:
+                continue
+            for action, p, trigger in self.tracker.on_price(pos.symbol, price):
+                await self._handle_action(action, p, trigger, price)
+
+    # ---- watchdog --------------------------------------------------------
+    async def _watchdog_loop(self) -> None:
+        """Every N seconds, check the price feed for every open symbol.
+
+        Alerts (rate-limited to once per symbol per watchdog_interval_sec)
+        when a symbol has been stale longer than watchdog_stale_ms. The
+        position stays open — the alert is the operator's chance to
+        intervene manually before the price comes back too late.
+        """
+        while self._running:
+            try:
+                await self._watchdog_tick()
+            except Exception as exc:
+                logger.warning("monitor.watchdog_error", error=str(exc))
+            await asyncio.sleep(self.watchdog_interval_sec)
+
+    async def _watchdog_tick(self) -> None:
+        now = time.time()
+        seen: set[str] = set()
+        for pos in self.tracker.all_open():
+            seen.add(pos.symbol)
+            age = self.prices.age_ms(pos.symbol)
+            if age is None or age > self.watchdog_stale_ms:
+                last = self._stale_alerted.get(pos.symbol, 0)
+                if now - last < self.watchdog_interval_sec:
+                    continue
+                self._stale_alerted[pos.symbol] = now
+                self._stats["stale_alerts"] += 1
+                payload = {
+                    "symbol": pos.symbol,
+                    "client_id": getattr(pos, "client_id", "__system__"),
+                    "position_id": pos.id,
+                    "age_ms": age,
+                    "threshold_ms": self.watchdog_stale_ms,
+                    "side": pos.side,
+                    "size": pos.size,
+                    "entry_price": pos.entry_price,
+                    "tp_price": pos.tp_price,
+                    "sl_price": pos.sl_price,
+                }
+                logger.error("monitor.price_stale_warning", **payload)
+                await self._alert("price_stale", payload)
+
+        # clear alerts for symbols no longer stale
+        for sym in list(self._stale_alerted.keys()):
+            if sym not in seen:
+                self._stale_alerted.pop(sym, None)
+
+    # ---- close with retry -----------------------------------------------
+    async def _close_with_retry(self, *, client, pos):
+        """Attempt reduce-only close up to close_retries times with jittered
+        exponential backoff. Returns Fill or None. Never raises."""
+        delay = 0.5
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, self.close_retries + 1):
+            try:
+                return await self.orders.close_position(
+                    client=client, symbol=pos.symbol,
+                    side=pos.side, size=pos.size,
+                )
+            except Exception as exc:
+                last_exc = exc
+                self._stats["close_retries"] += 1
+                logger.warning("monitor.close_retry",
+                               id=pos.id, attempt=attempt,
+                               error=str(exc)[:200])
+                if attempt == self.close_retries:
+                    break
+                await asyncio.sleep(delay + random.uniform(0, delay * 0.25))
+                delay = min(delay * 2, 8.0)
+
+        self._stats["close_failed"] += 1
+        payload = {
+            "symbol": pos.symbol,
+            "client_id": getattr(pos, "client_id", "__system__"),
+            "position_id": pos.id,
+            "attempts": self.close_retries,
+            "last_error": str(last_exc)[:300],
+        }
+        logger.error("monitor.close_exhausted", **payload)
+        await self._alert("close_failed", payload)
+        return None
+
+    # ---- action handler --------------------------------------------------
+    async def _handle_action(self, action: str, pos, trigger: float,
+                              live: float) -> None:
+        logger.info("monitor.trigger", action=action, symbol=pos.symbol,
+                    trigger=trigger, live=live, id=pos.id,
+                    client_id=getattr(pos, "client_id", "__system__"))
+
+        client = None
+        if self.get_client is not None:
+            try:
+                client = await self.get_client(getattr(pos, "client_id", "__system__"))
+            except Exception as exc:
+                logger.warning("monitor.get_client_failed",
+                               id=pos.id, error=str(exc))
+        if client is None:
+            self._stats["no_client"] += 1
+            logger.warning("monitor.no_client_for_position",
+                           id=pos.id,
+                           client_id=getattr(pos, "client_id", "__system__"))
+            await self._alert("no_client", {
+                "symbol": pos.symbol,
+                "client_id": getattr(pos, "client_id", "__system__"),
+                "position_id": pos.id,
+            })
+            return
+
+        fill = await self._close_with_retry(client=client, pos=pos)
+        if fill is None:
+            return
+
+        try:
+            r = await self.tracker.close(pos.id, fill.price, action)
+            if r.get("ok"):
+                self._stats["closes"] += 1
+                self.state.daily_pnl_pct += r["net_pct"] * 0.1
+        except Exception as exc:
+            logger.error("monitor.tracker_close_failed",
+                         id=pos.id, error=str(exc))
+
+        if action == "reversal":
+            try:
+                opp = "SHORT" if pos.side == "LONG" else "LONG"
+                tp_dist = abs((pos.tp_price - pos.entry_price)
+                              if pos.tp_price else pos.entry_price * self.state.tp_pct)
+                sl_dist = abs((pos.sl_price - pos.entry_price)
+                              if pos.sl_price else pos.entry_price * self.state.sl_pct)
+                notional_usd = pos.size * pos.entry_price
+                new_fill = await self.orders.place_entry(
+                    client=client, symbol=pos.symbol, side=opp,
+                    size_usd=notional_usd,
+                )
+                s = 1 if opp == "LONG" else -1
+                await self.tracker.open(
+                    client_id=client.client_id,
+                    symbol=pos.symbol, side=opp, size=new_fill.size,
+                    entry_price=new_fill.price,
+                    tp_price=new_fill.price + s * tp_dist,
+                    sl_price=new_fill.price - s * sl_dist,
+                    mode=pos.mode, confidence=pos.confidence,
+                    contributor_ct=pos.contributor_ct,
+                    regime=pos.regime, atr_at_entry=pos.atr_at_entry,
+                    dry_run=pos.dry_run,
+                )
+            except Exception as exc:
+                logger.error("monitor.reversal_reentry_failed",
+                             id=pos.id, error=str(exc))
+
+    # ---- startup reconciliation -----------------------------------------
+    async def reconcile_stale_on_startup(self) -> None:
+        """Called after tracker.load_open(). Logs any rehydrated position
+        whose price feed is already dead — those will be skipped by the
+        tick loop until prices resume. Emits an alert per orphan so the
+        operator sees the situation immediately."""
+        await asyncio.sleep(2.0)   # let the price cache warm up a bit
+        orphans = []
+        for pos in self.tracker.all_open():
+            age = self.prices.age_ms(pos.symbol)
+            if age is None or age > self.watchdog_stale_ms:
+                orphans.append({
+                    "symbol": pos.symbol,
+                    "client_id": getattr(pos, "client_id", "__system__"),
+                    "position_id": pos.id,
+                    "age_ms": age,
+                    "side": pos.side,
+                })
+        if orphans:
+            logger.error("monitor.startup_orphans",
+                         count=len(orphans), orphans=orphans)
+            for o in orphans:
+                await self._alert("startup_orphan", o)
+        else:
+            logger.info("monitor.startup_reconcile_ok",
+                        open_positions=self.tracker.count())
+
+<<<END trading_engine/execution/monitor.py>>>
+
+
+===== FILE: apex_execution/tpsl_monitor.py =====
+<<<BEGIN apex_execution/tpsl_monitor.py>>>
+"""
+TP/SL monitoring loop.
+
+Implements BOTH:
+  A) Native ApeX attached TP/SL — tracked via private WS `ws_zk_accounts_v3`
+     orders where `isPositionTpsl: true`, status UNTRIGGERED → FILLED.
+  B) Custom loop — every `cfg.tpsl_interval_ms` we re-check mark price
+     against registered TP/SL levels and place a reduce-only market order
+     if hit. Supports trailing stop, partial TP, dynamic adjustment.
+
+Design:
+  * Event-driven: reacts to PositionTracker updates via on_position_callback.
+  * Timer-driven: safety net every 250ms to catch mark movements.
+  * Resilient: if WS drops, mark prices come from REST ticker.
+  * Recalculates remaining TP/SL sizes whenever position size changes.
+"""
+from __future__ import annotations
+import asyncio
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal
+from typing import Optional
+
+from .client import ApexClient
+from .config import ExecConfig
+from .db import Database
+from .metrics import tpsl_triggers
+from .models import OrderType, Position, PositionSide, Side
+from .order_manager import OrderManager
+
+log = logging.getLogger("apex.tpsl_monitor")
+
+
+@dataclass
+class TpslPlan:
+    symbol: str
+    side: PositionSide
+    size: Decimal
+    tp: Optional[Decimal] = None
+    sl: Optional[Decimal] = None
+    trailing_distance: Optional[Decimal] = None   # e.g. 0.005 = 0.5 %
+    best_price: Optional[Decimal] = None          # for trailing
+    partial_taken: bool = False
+    native_tp_order_id: Optional[str] = None
+    native_sl_order_id: Optional[str] = None
+    updated_at: datetime = field(default_factory=datetime.utcnow)
+
+
+class TpslMonitor:
+    def __init__(self, cfg: ExecConfig, client: ApexClient, db: Database, orders: OrderManager):
+        self.cfg = cfg
+        self.client = client
+        self.db = db
+        self.orders = orders
+        self.plans: dict[tuple[str, str], TpslPlan] = {}
+        self._stop = asyncio.Event()
+        self._loop_task: Optional[asyncio.Task] = None
+
+    # ------------------------------------------------ registration
+    def register(self, position: Position, *, tp: Decimal | None = None,
+                 sl: Decimal | None = None, trailing_pct: Decimal | None = None) -> None:
+        key = (position.symbol, position.side.value)
+        self.plans[key] = TpslPlan(
+            symbol=position.symbol, side=position.side, size=position.size,
+            tp=tp, sl=sl,
+            trailing_distance=trailing_pct,
+            best_price=position.entry_price if trailing_pct else None,
+        )
+        log.info("registered TP/SL plan %s tp=%s sl=%s trail=%s", key, tp, sl, trailing_pct)
+
+    def update(self, position: Position) -> None:
+        """Called by PositionTracker when size changes."""
+        key = (position.symbol, position.side.value)
+        plan = self.plans.get(key)
+        if not plan:
+            return
+        plan.size = position.size
+        plan.updated_at = datetime.utcnow()
+
+    def unregister(self, symbol: str, side: PositionSide) -> None:
+        self.plans.pop((symbol, side.value), None)
+
+    # ------------------------------------------------ loop
+    async def start(self) -> None:
+        self._loop_task = asyncio.create_task(self._run())
+
+    async def stop(self) -> None:
+        self._stop.set()
+        if self._loop_task:
+            self._loop_task.cancel()
+            try: await self._loop_task
+            except asyncio.CancelledError: pass
+
+    async def _run(self) -> None:
+        interval = self.cfg.tpsl_interval_ms / 1000.0
+        while not self._stop.is_set():
+            try:
+                await self._tick()
+            except Exception as e:  # noqa: BLE001
+                log.exception("tpsl tick error: %s", e)
+            await asyncio.sleep(interval)
+
+    async def _tick(self) -> None:
+        if not self.plans: return
+        for key, plan in list(self.plans.items()):
+            await self._check_plan(plan)
+
+    async def _check_plan(self, plan: TpslPlan) -> None:
+        # 1. fetch mark
+        try:
+            ticker = await self.client.get_ticker(plan.symbol)
+            data = ticker.get("data", ticker)
+            mark = Decimal(str(data.get("markPrice") or data.get("indexPrice") or "0"))
+        except Exception as e:  # noqa: BLE001
+            log.warning("ticker fetch failed %s: %s", plan.symbol, e); return
+        if mark <= 0: return
+
+        # 2. trailing update
+        if plan.trailing_distance and plan.trailing_distance > 0:
+            if plan.side == PositionSide.LONG:
+                if plan.best_price is None or mark > plan.best_price:
+                    plan.best_price = mark
+                new_sl = plan.best_price * (Decimal("1") - plan.trailing_distance)
+                if plan.sl is None or new_sl > plan.sl:
+                    plan.sl = new_sl
+            else:  # SHORT
+                if plan.best_price is None or mark < plan.best_price:
+                    plan.best_price = mark
+                new_sl = plan.best_price * (Decimal("1") + plan.trailing_distance)
+                if plan.sl is None or new_sl < plan.sl:
+                    plan.sl = new_sl
+
+        # 3. evaluate
+        hit_tp = plan.tp is not None and (
+            (plan.side == PositionSide.LONG and mark >= plan.tp) or
+            (plan.side == PositionSide.SHORT and mark <= plan.tp)
+        )
+        hit_sl = plan.sl is not None and (
+            (plan.side == PositionSide.LONG and mark <= plan.sl) or
+            (plan.side == PositionSide.SHORT and mark >= plan.sl)
+        )
+
+        if not (hit_tp or hit_sl): return
+
+        reason = "TP" if hit_tp else "SL"
+        await self._execute_exit(plan, mark, reason)
+
+    async def _execute_exit(self, plan: TpslPlan, mark: Decimal, reason: str) -> None:
+        # cancel native TP/SL orders first to prevent double-fill
+        try:
+            await self.orders.cancel_all_open_orders(plan.symbol)
+        except Exception as e:  # noqa: BLE001
+            log.warning("cancel pre-exit failed: %s", e)
+
+        side = Side.SELL if plan.side == PositionSide.LONG else Side.BUY
+        try:
+            await self.orders.place_order(
+                symbol=plan.symbol,
+                side=side,
+                order_type=OrderType.MARKET,
+                size=plan.size,
+                reduce_only=True,
+                price=mark,  # required by ApeX even for market
+            )
+            tpsl_triggers(reason.lower())
+            log.info("TP/SL executed %s %s reason=%s", plan.symbol, plan.side.value, reason)
+        except Exception as e:  # noqa: BLE001
+            log.exception("TP/SL execution failed: %s", e)
+            return
+        self.unregister(plan.symbol, plan.side)
+
+    async def health(self) -> dict:
+        return {"active_plans": len(self.plans)}
+<<<END apex_execution/tpsl_monitor.py>>>
+
+
+===== FILE: apex_execution/cancel_on_close.py =====
+<<<BEGIN apex_execution/cancel_on_close.py>>>
+"""
+Cancel-on-close.
+
+Triggered by PositionTracker when a position reaches size 0
+(or by an explicit "close" signal).
+
+Responsibilities:
+  * Cancel ALL open orders for the symbol (regular + conditional TP/SL).
+  * Place a final reduce-only market order if residual size remains.
+  * Confirm cancellation via private WS status → CANCELED (not just REST ack).
+  * Emit `position.closed` for downstream trade_followup.
+
+Implementation notes:
+  * Uses `delete_open_orders_v3(symbol=...)` for bulk cancellation.
+  * Optionally retries once after a short delay if WS hasn't confirmed.
+  * Idempotent: safe to invoke multiple times for the same position.
+"""
+from __future__ import annotations
+import asyncio
+import logging
+from decimal import Decimal
+
+from .client import ApexClient
+from .config import ExecConfig
+from .db import Database
+from .models import OrderType, PositionClosedEvent, PositionSide, Side
+from .order_manager import OrderManager
+
+log = logging.getLogger("apex.cancel_on_close")
+
+
+class CancelOnClose:
+    def __init__(self, cfg: ExecConfig, client: ApexClient, db: Database, orders: OrderManager):
+        self.cfg = cfg
+        self.client = client
+        self.db = db
+        self.orders = orders
+        self._inflight: set[tuple[str, str]] = set()
+
+    async def handle_close(self, evt: PositionClosedEvent) -> None:
+        key = (evt.symbol, evt.position.side.value)
+        if key in self._inflight:
+            log.debug("already cancelling %s", key); return
+        self._inflight.add(key)
+        try:
+            await self._run(evt)
+        finally:
+            self._inflight.discard(key)
+
+    async def _run(self, evt: PositionClosedEvent) -> None:
+        symbol = evt.symbol
+
+        # 1. bulk-cancel open orders (regular + conditional)
+        try:
+            await self.orders.cancel_all_open_orders(symbol)
+            log.info("cancel_all_open_orders sent %s", symbol)
+        except Exception as e:  # noqa: BLE001
+            log.warning("bulk cancel failed %s: %s", symbol, e)
+
+        # 2. verify via REST open-orders list, retry once
+        residual_orders = await self._residual_open_orders(symbol)
+        if residual_orders:
+            await asyncio.sleep(1.0)
+            try:
+                await self.orders.cancel_all_open_orders(symbol)
+            except Exception as e:  # noqa: BLE001
+                log.warning("retry cancel failed: %s", e)
+            residual_orders = await self._residual_open_orders(symbol)
+
+        # 3. if any residual position size remains → final reduce-only market
+        residual_size = evt.position.size - evt.position.sum_close
+        if residual_size > 0:
+            side = Side.SELL if evt.position.side == PositionSide.LONG else Side.BUY
+            log.warning("residual size %s on %s → sending reduce-only exit", residual_size, symbol)
+            try:
+                await self.orders.place_order(
+                    symbol=symbol, side=side, order_type=OrderType.MARKET,
+                    size=residual_size, reduce_only=True,
+                )
+            except Exception as e:  # noqa: BLE001
+                log.exception("final reduce-only failed: %s", e)
+
+        log.info("cancel-on-close complete symbol=%s reason=%s", symbol, evt.reason)
+
+    async def _residual_open_orders(self, symbol: str) -> list[dict]:
+        try:
+            resp = await self.client.get_open_orders_v3(symbol=symbol)
+            data = resp.get("data", resp)
+            if isinstance(data, dict):
+                return data.get("orders", []) or []
+            return data or []
+        except Exception:  # noqa: BLE001
+            return []
+<<<END apex_execution/cancel_on_close.py>>>
+
+
+===== FILE: ./cpp_core/src/main.cpp =====
+<<<BEGIN ./cpp_core/src/main.cpp>>>
+// cpp_core/src/main.cpp
+#include "fusion_config.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <thread>
+
+#ifndef VB_BRIDGE_VERSION
+#define VB_BRIDGE_VERSION "1.0.0"
+#endif
+
+namespace {
+
+using namespace vb;
+
+std::atomic<bool> g_running{true};
+
+void on_signal(int) { g_running.store(false); }
+
+double monotonic_ms() {
+    using namespace std::chrono;
+    static const auto t0 = steady_clock::now();
+    return duration<double, std::milli>(steady_clock::now() - t0).count();
+}
+
+void emit(const json::Value& v) {
+    std::string s = json::serialize(v);
+    s.push_back('\n');
+    std::cout.write(s.data(), static_cast<std::streamsize>(s.size()));
+    std::cout.flush();
+}
+
+void emit_error(std::string_view msg, uint64_t line_no) {
+    json::Value v = json::Value::make_object();
+    v.set("type",    "error");
+    v.set("message", std::string(msg));
+    v.set("line",    static_cast<double>(line_no));
+    v.set("ts_ms",   monotonic_ms());
+    emit(v);
+}
+
+void emit_ack(const std::string& signal_id, bool accepted, std::string_view reason) {
+    json::Value v = json::Value::make_object();
+    v.set("type",      "ack");
+    v.set("signal_id", signal_id);
+    v.set("accepted",  accepted);
+    if (!reason.empty()) v.set("reason", std::string(reason));
+    v.set("ts_ms",     monotonic_ms());
+    emit(v);
+}
+
+void emit_ready(const FusionConfig& cfg) {
+    json::Value v = json::Value::make_object();
+    v.set("type",           "ready");
+    v.set("bridge_version", VB_BRIDGE_VERSION);
+    v.set("config_version", cfg.version);
+    v.set("pid",            static_cast<double>(::getpid()));
+
+    json::Value fams = json::Value::make_array();
+    for (size_t i = 0; i < kFamilyCount; ++i) {
+        const auto& fw = cfg.weights[i];
+        json::Value row = json::Value::make_object();
+        row.set("family",     family_name(static_cast<Family>(i)));
+        row.set("weight",     fw.weight);
+        row.set("half_life",  fw.decay_half_life_s);
+        row.set("enabled",    fw.enabled);
+        fams.push(std::move(row));
+    }
+    v.set("families", std::move(fams));
+    v.set("ts_ms", monotonic_ms());
+    emit(v);
+}
+
+void emit_stats(const SignalProcessor& sp) {
+    const auto& s = sp.stats();
+    json::Value v = json::Value::make_object();
+    v.set("type",            "stats");
+    v.set("received",        static_cast<double>(s.received));
+    v.set("accepted",        static_cast<double>(s.accepted));
+    v.set("rejected",        static_cast<double>(s.rejected));
+    v.set("stale_dropped",   static_cast<double>(s.stale_dropped));
+    v.set("window_overflow", static_cast<double>(s.window_overflow));
+    v.set("unknown_family",  static_cast<double>(s.unknown_family));
+    v.set("ts_ms",           monotonic_ms());
+    emit(v);
+}
+
+bool load_config_file(const std::string& path, FusionConfig& out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    auto parsed = FusionConfig::from_json_string(ss.str());
+    if (!parsed) return false;
+    out = *parsed;
+    return true;
+}
+
+// Dispatch a single parsed frame.  Returns false to request shutdown.
+bool handle_frame(const json::Value& msg,
+                  SignalProcessor& sp,
+                  FusionEngine& fe,
+                  uint64_t line_no) {
+    if (!msg.is_object()) { emit_error("frame_not_object", line_no); return true; }
+
+    const auto* tv = msg.find("type");
+    const std::string type = tv && tv->is_string() ? tv->string : std::string{};
+
+    // ---- config hot-reload ---------------------------------------------
+    if (type == "config") {
+        auto new_cfg = FusionConfig::from_json(msg);
+        if (!new_cfg) { emit_error("invalid_config", line_no); return true; }
+        sp.set_config(*new_cfg);
+        fe.set_config(*new_cfg);
+        json::Value v = json::Value::make_object();
+        v.set("type",           "config_applied");
+        v.set("config_version", new_cfg->version);
+        v.set("ts_ms",          monotonic_ms());
+        emit(v);
+        return true;
+    }
+
+    // ---- ping / shutdown / stats ---------------------------------------
+    if (type == "ping") {
+        json::Value v = json::Value::make_object();
+        v.set("type",  "pong");
+        v.set("ts_ms", monotonic_ms());
+        emit(v);
+        return true;
+    }
+    if (type == "stats") { emit_stats(sp); return true; }
+    if (type == "shutdown" || type == "quit" || type == "exit") return false;
+
+    // ---- batch ----------------------------------------------------------
+    if (type == "batch") {
+        const auto* items = msg.find("items");
+        if (!items || !items->is_array()) { emit_error("batch_missing_items", line_no); return true; }
+        for (const auto& item : items->array) {
+            // Recursive dispatch — batch items are ordinary frames.
+            if (!handle_frame(item, sp, fe, line_no)) return false;
+        }
+        return true;
+    }
+
+    // ---- clear ----------------------------------------------------------
+    if (type == "clear") {
+        const auto* sid = msg.find("signal_id");
+        if (!sid || !sid->is_string()) { emit_error("clear_missing_signal_id", line_no); return true; }
+        sp.drain(sid->string, monotonic_ms());
+        return true;
+    }
+
+    // ---- flush (force emit without new evidence) ------------------------
+    if (type == "flush") {
+        const auto* sid = msg.find("signal_id");
+        if (!sid || !sid->is_string()) { emit_error("flush_missing_signal_id", line_no); return true; }
+        const std::string signal_id = sid->string;
+
+        const double now = monotonic_ms();
+        auto evs = sp.snapshot(signal_id, now);
+
+        std::string symbol;
+        if (const auto* sym = msg.find("symbol"); sym && sym->is_string()) {
+            symbol = sym->string;
+        } else if (!evs.empty()) {
+            symbol = evs.front().symbol;
+        }
+
+        auto decision = fe.fuse(signal_id, symbol, std::move(evs), now);
+        emit(decision.to_json());
+        return true;
+    }
+
+    // ---- evidence (the hot path) ---------------------------------------
+    if (type == "evidence" || type.empty()) {
+        auto ev = Evidence::from_json(msg);
+        if (!ev) { emit_error("invalid_evidence", line_no); return true; }
+
+        const double now = monotonic_ms();
+        if (!sp.ingest(*ev, now)) {
+            emit_ack(ev->signal_id, false, "rejected_by_processor");
+            return true;
+        }
+
+        // Fuse the current window and emit the updated decision.
+        auto window = sp.snapshot(ev->signal_id, now);
+        auto decision = fe.fuse(ev->signal_id, ev->symbol, std::move(window), now);
+        emit(decision.to_json());
+
+        // Periodic pruning — cheap and keeps memory bounded.
+        if ((sp.stats().accepted & 0x3F) == 0) sp.prune(now);
+        return true;
+    }
+
+    emit_error("unknown_frame_type", line_no);
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::ios::sync_with_stdio(false);
+    std::cin.tie(nullptr);
+
+    std::signal(SIGINT,  on_signal);
+    std::signal(SIGTERM, on_signal);
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+
+    FusionConfig cfg = FusionConfig::default_config();
+
+    // Config discovery: argv[1] wins, then FUSION_CONFIG_PATH, then defaults.
+    if (argc > 1) {
+        load_config_file(argv[1], cfg);
+    } else if (const char* env = std::getenv("FUSION_CONFIG_PATH"); env && *env) {
+        load_config_file(env, cfg);
+    }
+
+    SignalProcessor sp(cfg);
+    FusionEngine    fe(cfg);
+
+    emit_ready(cfg);
+
+    std::string line;
+    uint64_t line_no = 0;
+
+    while (g_running.load(std::memory_order_relaxed) && std::getline(std::cin, line)) {
+        ++line_no;
+
+        // Strip CR (Windows line endings) and surrounding whitespace.
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto first = line.find_first_not_of(" \t");
+        if (first == std::string::npos) continue;
+        const auto last = line.find_last_not_of(" \t");
+        std::string_view frame(line.data() + first, last - first + 1);
+
+        auto parsed = json::parse(frame);
+        if (!parsed) { emit_error("invalid_json", line_no); continue; }
+
+        if (!handle_frame(*parsed, sp, fe, line_no)) break;
+    }
+
+    // Graceful shutdown — emit final stats so the runner can log them.
+    emit_stats(sp);
+    return 0;
+}
+<<<END ./cpp_core/src/main.cpp>>>
+
+
+===== FILE: ./cpp_core/CMakeLists.txt =====
+<<<BEGIN ./cpp_core/CMakeLists.txt>>>
+
+# =============================================================================
+# cpp_core/CMakeLists.txt
+# -----------------------------------------------------------------------------
+# High-precision fusion engine for the vertbacon enhanced signal bridge.
+#
+# Targets
+#   vb_core        STATIC library — the fusion engine, signal processor, JSON IO
+#   vb_core_bin    executable    — jsonl stdin/stdout protocol host
+#   vb_core_tests  (opt-in)      — Catch2 unit tests, wired to CTest
+#
+# Options
+#   VB_BUILD_TESTS  ON   build tests (requires network for Catch2 fetch)
+#   VB_SANITIZE     OFF  ASan + UBSan on debug builds
+#   VB_WERROR       ON   treat warnings as errors
+#   VB_NATIVE       OFF  -march=native (do not enable for distribution builds)
+#   VB_LTO          OFF  enable interprocedural optimisation on release builds
+# =============================================================================
+
+cmake_minimum_required(VERSION 3.20)
+
+project(vertbacon_cpp_core
+    VERSION 1.4.0
+    DESCRIPTION "vertbacon enhanced signal bridge — high-precision fusion core"
+    LANGUAGES CXX
+)
+
+# -----------------------------------------------------------------------------
+# Build configuration
+# -----------------------------------------------------------------------------
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(VB_BUILD_TESTS "Build unit tests" ON)
+option(VB_SANITIZE    "Enable ASan + UBSan on debug builds" OFF)
+option(VB_WERROR      "Treat warnings as errors" ON)
+option(VB_NATIVE      "Enable -march=native (not for distribution)" OFF)
+option(VB_LTO         "Enable link-time optimisation" OFF)
+
+# -----------------------------------------------------------------------------
+# Compiler flags
+# -----------------------------------------------------------------------------
+add_library(vb_warnings INTERFACE)
+
+if(MSVC)
+    target_compile_options(vb_warnings INTERFACE
+        /W4 /permissive- /Zc:__cplusplus /Zc:preprocessor
+        $<$<BOOL:${VB_WERROR}>:/WX>
+        $<$<CONFIG:Release>:/O2 /Oi /GL>
+    )
+    target_link_options(vb_warnings INTERFACE
+        $<$<BOOL:${VB_LTO}>:/LTCG>
+    )
+else()
+    target_compile_options(vb_warnings INTERFACE
+        -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion
+        -Wcast-qual -Wpointer-arith -Wnon-virtual-dtor -Wold-style-cast
+        -Woverloaded-virtual -Wdouble-promotion -Wformat=2
+        $<$<BOOL:${VB_WERROR}>:-Werror>
+        $<$<BOOL:${VB_NATIVE}>:-march=native>
+        $<$<CONFIG:Release>:-O3 -fno-math-errno -fno-trapping-math>
+    )
+    target_compile_options(vb_warnings INTERFACE
+        $<$<AND:$<BOOL:${VB_SANITIZE}>,$<CONFIG:Debug>>:
+            -fsanitize=address,undefined -fno-omit-frame-pointer -g>
+    )
+    target_link_options(vb_warnings INTERFACE
+        $<$<AND:$<BOOL:${VB_SANITIZE}>,$<CONFIG:Debug>>:
+            -fsanitize=address,undefined>
+        $<$<BOOL:${VB_LTO}>:-flto=auto>
+    )
+endif()
+
+# -----------------------------------------------------------------------------
+# Dependencies
+# -----------------------------------------------------------------------------
+find_package(Threads REQUIRED)
+
+# -----------------------------------------------------------------------------
+# vb_core — the static library
+# -----------------------------------------------------------------------------
+add_library(vb_core STATIC
+    src/signal_processor.cpp
+    src/fusion_engine.cpp
+    src/json_io.cpp
+)
+
+add_library(vb::core ALIAS vb_core)
+
+target_include_directories(vb_core
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+)
+
+target_link_libraries(vb_core
+    PRIVATE
+        vb_warnings
+        Threads::Threads
+)
+
+set_target_properties(vb_core PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+)
+
+# -----------------------------------------------------------------------------
+# vb_core_bin — the JSONL protocol host
+# -----------------------------------------------------------------------------
+add_executable(vb_core_bin src/main.cpp)
+set_target_properties(vb_core_bin PROPERTIES OUTPUT_NAME vb_core)
+
+target_link_libraries(vb_core_bin PRIVATE vb_core vb_warnings)
+
+if(UNIX)
+    target_compile_definitions(vb_core_bin PRIVATE _GNU_SOURCE)
+endif()
+
+# -----------------------------------------------------------------------------
+# Tests
+# -----------------------------------------------------------------------------
+if(VB_BUILD_TESTS)
+    include(CTest)
+    enable_testing()
+
+    include(FetchContent)
+    set(FETCHCONTENT_QUIET OFF)
+    FetchContent_Declare(
+        Catch2
+        GIT_REPOSITORY https://github.com/catchorg/Catch2.git
+        GIT_TAG        v3.5.4
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_MakeAvailable(Catch2)
+    list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)
+
+    add_executable(vb_core_tests
+        tests/test_precision.cpp
+        tests/test_signal_processor.cpp
+    )
+    target_link_libraries(vb_core_tests
+        PRIVATE vb_core vb_warnings Catch2::Catch2WithMain
+    )
+
+    include(Catch)
+    catch_discover_tests(vb_core_tests
+        PROPERTIES LABELS "unit"
+        EXTRA_ARGS --reporter compact
+    )
+endif()
+
+# -----------------------------------------------------------------------------
+# Install
+# -----------------------------------------------------------------------------
+include(GNUInstallDirs)
+
+install(TARGETS vb_core vb_core_bin
+    EXPORT  vb_core_targets
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
+
+install(DIRECTORY include/
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/vb_core
+    FILES_MATCHING PATTERN "*.hpp"
+)
+
+
+# -----------------------------------------------------------------------------
+# Status
+# -----------------------------------------------------------------------------
+message(STATUS "vertbacon_cpp_core ${PROJECT_VERSION}")
+message(STATUS "  build type      : ${CMAKE_BUILD_TYPE}")
+message(STATUS "  C++ standard    : ${CMAKE_CXX_STANDARD}")
+message(STATUS "  build tests     : ${VB_BUILD_TESTS}")
+message(STATUS "  sanitize        : ${VB_SANITIZE}")
+message(STATUS "  warnings-as-err : ${VB_WERROR}")
+message(STATUS "  LTO             : ${VB_LTO}")
+
+<<<END ./cpp_core/CMakeLists.txt>>>

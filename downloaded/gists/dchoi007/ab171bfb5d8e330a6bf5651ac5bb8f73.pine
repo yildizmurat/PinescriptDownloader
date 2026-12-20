@@ -1,0 +1,373 @@
+# CIC TradingView Signal Adapter
+
+| | |
+|---|---|
+| **Status** | Design — conditional adapter |
+| **Date** | 3 September 2026 |
+| **Owner** | Platform / CIC Atelier |
+| **Parent** | [`01_P1_TECHNICAL_DESIGN.md`](01_P1_TECHNICAL_DESIGN.md) — source of truth for CIC. This doc is the TradingView **adapter** only. |
+| **Sources** | TradingView Signal Import proposal v0.1; CIC functional spec v0.3 §4 / E4; parent §5.3 / §6.2.1 / §6.2.3 |
+| **Not this** | [`docs/technical-requirements/TRADINGVIEW_INTEGRATION_SPIKE.md`](../technical-requirements/TRADINGVIEW_INTEGRATION_SPIKE.md) (user TV accounts / charts — **not feasible**, not CIC). algo724 `tvsignal` (internal ClickHouse reader — **not** partner ingest). |
+
+---
+
+## 0. Verdict
+
+| Question | Answer |
+|---|---|
+| Can a partner keep Pine private and still send Midas a Buy/Sell event? | **Yes.** TradingView webhooks are outbound HTTP POST only. Midas never needs Pine, TV login, or script internals (FR-TV-09). |
+| Is that enough to ship a **TradingView-branded, monetised** product? | **No, not yet.** A working webhook is not a licence. TV Terms treat alerts/webhooks as display-only / personal-internal unless written permission exists. **FR-TV-07 is a launch gate.** |
+| What should we build first regardless? | The **source-neutral Partner Signal API** in parent §6.2.1 (HMAC). Paths A, C, D in the proposal all use it. Path B (this adapter) maps into the same envelope. |
+| Should CIC reuse `/api/v1/tradingview/webhook` from the old spike? | **No.** That spike was end-user alerts. CIC partner ingest is a different trust domain. |
+
+**Build order:** parent Slice C **C1** (Partner Signal API + `cic_strategies` / `cic_signals`) → this adapter behind a rights flag → at most one concierge partner as a dry run. Do not block C1 on TradingView.
+
+---
+
+## 1. How this fits parent `01`
+
+Parent locks that this doc must not reopen:
+
+- Signals are partner-provided. Midas does not create, interpret, rank, backtest, or execute them.
+- SoT row is `cic_content_items` + `cic_signals`. Not `strategy_config` (executor). Not `algo724_*`.
+- Default live door: `POST /api/v1/partner/cic/ingest` HMAC (proposal **path A**).
+- TradingView is proposal **path B**: same contract, different door, **gated**.
+- Path **C** (partner micro-bridge) is HMAC ingest. Midas cannot tell it apart from A.
+- Path **D** (assisted) is CC admin upload. Not a live high-frequency route.
+- Symbols: `symbol_config` / `SymbolConfigCache` only. Never append `-USDT` or split on `-`. Never store `NASDAQ:AAPL` as a Midas trading symbol.
+- Fast ack, then fan-out (`cic:new` → alert + insight `owner_kind=cic`).
+- Phase 1: CC configures Signal Connect. No Partner Studio.
+
+```mermaid
+flowchart LR
+  subgraph TV["TradingView - partner keeps Pine"]
+    ALERT["Alert on chart"]
+  end
+  subgraph Doors["Public doors"]
+    HMAC["HMAC ingest path A and C"]
+    TVWH["TV webhook path B"]
+    ADMIN["CC assisted path D"]
+  end
+  CIC["midas-cic common ingest"]
+  SOT["cic_signals"]
+  ALERT --> TVWH
+  HMAC --> CIC
+  TVWH --> CIC
+  ADMIN --> CIC
+  CIC --> SOT
+```
+
+User-facing copy stays **Partner Signal Feed** plus the partner’s strategy description. Do not market “Midas TradingView integration” as the product.
+
+---
+
+## 2. Feasibility (technical vs commercial)
+
+### 2.1 What TradingView actually supports
+
+| Capability | Feasible? | Implication |
+|---|---|---|
+| Partner-created alert POSTs JSON to an HTTPS URL we host | Yes | Path B. Ports 80/443 only. IPv4 only. |
+| `application/json` if the message is valid JSON, else `text/plain` | Yes | Reject non-JSON. Quote every placeholder so substitution cannot break JSON. |
+| Dynamic fields via `{{ticker}}`, `{{close}}`, `{{timenow}}`, `{{interval}}`, `{{strategy.order.action}}`, `{{strategy.order.price}}`, `{{strategy.order.id}}`, `{{strategy.order.alert_message}}` | Yes | Two templates: indicator `alert()` vs strategy order-fill. |
+| Keep invite-only / protected Pine | Yes | Preferred partner story. |
+| HMAC-sign the body from TradingView | **No** | TV cannot compute our HMAC. Path B uses a **connect token in the URL path**, not HMAC. HMAC stays on path A/C. |
+| OAuth, read partner TV account, watchlists, or push markers onto charts | **No** | Confirmed by the old spike. Out of scope. |
+| Prove a strategy is non-repainting because we received a webhook | **No** | Record partner-declared `trigger_basis` only. |
+| Guaranteed delivery | **No** | Official timeout ~3s cancels the request. Resend behaviour exists for some 5xx cases. Design for **at-least-once** + idempotency, not exactly-once. |
+
+### 2.2 Commercial / legal gate (FR-TV-07)
+
+Do not activate a `source_type=tradingview_alert` connection for **user fan-out or token entitlements** until CC records written rights approval (TradingView and, where relevant, data providers) plus counsel review.
+
+Until then:
+
+- Path A/C/D can go live for the Atelier cohort.
+- Path B may be enabled as **`test_audience` only** (durable receipt, CC preview, no alerts, no charges) for one consenting partner — if product/legal agree that a dry run is in-bounds.
+- Pause token remains instant even after approval.
+
+This is a product/legal decision, not an engineering workaround.
+
+### 2.3 Prior art to copy vs avoid
+
+| Live thing | Use for CIC TV? |
+|---|---|
+| HMAC + nonce pattern (parent ingest) | Auth for path A/C only |
+| Stripe webhook idempotency (`stripe_webhook_events`) | Pattern: persist raw body, unique event key, then process |
+| algo724 / `midas-signal/internal/tvsignal` | **Do not reuse.** That is an internal ClickHouse snapshot of Midas strategies, not a partner webhook. |
+| Old `/api/v1/tradingview/webhook` spike | **Do not reuse.** Different audience (end users). |
+
+---
+
+## 3. Architecture
+
+### 3.1 New pieces (all in `midas-cic` + gateway)
+
+| Piece | Role |
+|---|---|
+| `cic_signal_connect` | One row per live door: route `partner_hmac` \| `tradingview_alert` \| `assisted`. Token, strategy, rights flag, test/paused, last health. |
+| `cic_symbol_aliases` | Partner/TV ticker → `symbol_config.symbol`. Ops-maintained. Reject ingest if unmapped. |
+| `POST /api/v1/webhooks/tradingview/cic/{connect_token}` | Path B public door. Gateway → midas-cic. `@Hidden`. |
+| Adapter | Parse TV JSON → parent Partner Signal envelope (`source_type=tradingview_alert`) → **same** `IngestSignal` service as HMAC. |
+| CC Signal Connect | Copy URL + template, test inbox, health, rights checkbox, pause. Admin APIs only in Phase 1. |
+
+HMAC ingest URL stays `POST /api/v1/partner/cic/ingest`. Do not send TradingView to that URL (TV cannot HMAC).
+
+### 3.2 Auth model for path B
+
+TradingView will POST to a URL the partner pastes. Controls:
+
+1. **Opaque `connect_token` in the path** (unpredictable, stored hashed). Identifies `cic_id` + `strategy_id`. Rotate/pause in CC without a second webhook product.
+2. **Connection must be `active` or `test`.** Paused / rights-blocked / unknown token → **2xx still** with no processing (do not 401/5xx: TV may retry 5xx and we must not leak token validity via 404 storms). Log internally.
+3. Per-token rate limit.
+4. **No secret in Pine and no secret in the JSON template** (TV warns against credentials in URL or message; screenshots leak). Path token is the credential; treat URL like an API key. HTTPS only.
+5. Optional later: allowlist known TV egress IPs **if** they publish a stable list. Do not block Slice C on this.
+
+Gateway returns **202 or 200 within ~3s** after durable write of the raw body (or after a cheap “ignored” ack). Schema, symbol map, and `cic:new` run **after** the HTTP response (worker / async), matching parent ingest.
+
+### 3.3 Sequence (path B)
+
+```mermaid
+sequenceDiagram
+  participant TV as TradingView alert
+  participant GW as Gateway
+  participant CIC as midas-cic
+  participant DB as Postgres
+  participant Q as async ingest
+  TV->>GW: POST JSON to connect token URL
+  GW->>CIC: Token lookup
+  CIC->>DB: Insert raw receipt
+  CIC-->>GW: 202
+  GW-->>TV: 202
+  CIC->>Q: Map to Partner Signal envelope
+  Q->>Q: symbol_config alias
+  Q->>DB: Upsert cic_signals
+  Note over Q: test_audience skips fan-out
+```
+
+### 3.4 Partner Signal envelope (unchanged from parent / proposal)
+
+Adapter **output** is the same shape HMAC ingest already accepts. Field names on the wire for path A:
+
+| Envelope field | P1 | From TradingView template |
+|---|---|---|
+| `schema_version` | required | Constant `1` in template |
+| `partner_id` / `cic_id` / `strategy_id` | required | **From connect row**, not from TV body (body values are ignored if present — prevents token reuse across CICs) |
+| `signal_id` | required | See §3.5 |
+| `event_type` | required | Map `buy`/`long` → `buy`; `sell`/`short` → `sell`. Other values → quarantine, no fan-out. P1 does not treat `close` as Midas execution. |
+| `instrument` | required | TV `{{ticker}}` via `cic_symbol_aliases` → trading symbol |
+| `signal_time` | required | `{{timenow}}` parsed as UTC; Midas also stores `received_at` |
+| `reference_price` | optional | `{{close}}` or `{{strategy.order.price}}`. Label **partner-provided**. Never substitute Midas live last. |
+| `source_type` | required | Always `tradingview_alert` on this door |
+| `source_event_id` | recommended | `{{strategy.order.id}}` when present |
+| `timeframe` | recommended | `{{interval}}` |
+| `trigger_basis` | recommended | From **connect record** (ops/partner declared), not guessed |
+| `user_message` | optional | Static partner sentence in the template. Never LLM-rewritten. |
+
+Proposal example `midas_symbol: "NASDAQ:AAPL"` is **invalid** on Midas. Canonical id is `symbol_config.symbol` (e.g. equity ticker as configured, crypto as `BTC-USDT`). TV `NASDAQ:AAPL` / `BINANCE:BTCUSDT` live only in `cic_symbol_aliases.partner_symbol`.
+
+### 3.5 Idempotency
+
+`signal_id` unique per `(cic_id, strategy_id)`:
+
+1. If template includes `signal_id`, use it.
+2. Else `hash(connect_id, ticker, event_type, signal_time, source_event_id)`.
+
+Duplicates → status `duplicate`, 202, no second alert. Required because TV may resend after slow/5xx responses.
+
+Raw body stored on `cic_ingest_receipts` (or equivalent) with `connect_id`, `received_at`, `parse_status`.
+
+### 3.6 Status machine (FR-TV-03 / FR-TV-05)
+
+`received` → `validated` | `rejected` | `duplicate` → (if validated) `suppressed` (test/paused/no entitlement) | `entitled` → `delivered` | `corrected` | `cancelled`.
+
+CC health: last receipt, last success, reject/duplicate counts, connect paused, rights flag, named pause contact.
+
+---
+
+## 4. Data model (additions to parent `50_cic.sql`)
+
+Ship with Slice C. TV-specific columns stay unused until a connect row is `tradingview_alert`.
+
+```text
+cic_signal_connect
+  id UUID
+  cic_id UUID
+  strategy_id UUID          -- cic_strategies
+  route  partner_hmac | tradingview_alert | assisted
+  token_hash                -- path token, shown once
+  status  test | active | paused
+  rights_approved_at        -- NULL = FR-TV-07 block for tradingview_alert fan-out
+  trigger_basis             -- bar_close | intrabar | strategy_order_fill | unknown
+  chart_standard            -- standard | non_standard  (partner declaration)
+  timeframe_declared
+  expected_cadence
+  pine_alert_kind           -- indicator_alert | strategy_order_fill
+  last_received_at
+  last_validated_at
+  reject_count / duplicate_count
+
+cic_symbol_aliases
+  cic_id
+  partner_symbol            -- TV ticker as received, exact string
+  trading_symbol            -- FK-equivalent to symbol_config.symbol
+  approved
+
+cic_ingest_receipts
+  id
+  connect_id
+  raw_body
+  content_type
+  parse_status
+  signal_id nullable
+  created_at
+```
+
+Do not put TV tickers on `cic_signals.symbol`. That column is always a trading symbol after map.
+
+---
+
+## 5. Command Center — Signal Connect (Phase 1)
+
+Parent A4 CIC Console gains a **Signals** tab. Midas ops run this with the partner on a call. Not Partner Studio.
+
+1. Identify service → existing `cic_strategies` (name, blurb, symbols, offer).
+2. Choose route: HMAC (default) / TradingView (disabled until rights flag **or** explicitly `test`) / assisted.
+3. If TV: create connect → show **webhook URL once** + copy-paste JSON template for the chosen `pine_alert_kind`.
+4. Ops maps each expected TV ticker → `symbol_config` (search cache, no hyphen split).
+5. Partner sends a **test** alert. CC shows `received / validated / duplicate / rejected`. `test` status never fans out.
+6. Rights checkbox + launch checklist (parent) before `active`.
+7. Health + pause.
+
+User history (FR-TV-08) is the CIC signal list in midas-web: partner time, Midas receipt time, corrections, **Partner-provided** label. Optional Midas last price beside it when we have a data entitlement — labelled as Midas data, not a TV verify.
+
+---
+
+## 6. Step by step on TradingView (partner + ops)
+
+Assume: CIC and `cic_strategies` exist, connect is `test`, URL and template copied from CC. Partner account can create webhook alerts (TV plan that includes webhooks; **2FA enabled** — TV requires it for webhooks).
+
+### 6.1 Shared checklist (both Pine paths)
+
+1. Open the **same** chart, symbol, and timeframe the strategy is meant to run on.
+2. Confirm the script on the chart is the intended version (invite-only is fine). Changing script or inputs later **invalidates** the running alert; recreate it.
+3. Prefer **bar close** / once-per-bar-close if the partner claims non-repaint. Record that as `trigger_basis=bar_close`. Midas cannot verify it.
+4. Create Alert → condition = this indicator or this strategy.
+5. Enable **Webhook URL** → paste `https://<gateway-host>/api/v1/webhooks/tradingview/cic/<connect_token>` (port 443 implied; no other ports).
+6. Message box: paste the CC JSON template **exactly**. Do not wrap it in extra text.
+7. Alert name: include CIC + strategy + timeframe so ops can match screenshots.
+8. Expiration / frequency: partner-owned; ops notes expected cadence on the connect row.
+9. Fire a test (TV “test alert” if available, or a condition that will hit on next bar).
+10. Ops confirms CC test inbox `validated` and the mapped Midas symbol. Then pause or promote per FR-TV-07.
+
+Never put HMAC secrets, passwords, or Midas user ids in the message or URL query string.
+
+### 6.2 Path 1 — Pine indicator `alert()` (preferred)
+
+Partner keeps all logic in the indicator. `alert()` emits when their condition fires. Message uses placeholders (all quoted):
+
+```json
+{
+  "schema_version": "1",
+  "signal_id": "{{ticker}}-{{timenow}}-{{interval}}",
+  "event_type": "buy",
+  "ticker": "{{ticker}}",
+  "reference_price": "{{close}}",
+  "signal_time": "{{timenow}}",
+  "timeframe": "{{interval}}",
+  "user_message": "Partner-provided signal. See strategy description."
+}
+```
+
+`event_type` is static in this template (`buy` or a second alert for `sell`). If the partner needs both, create **two alerts** or use `alert()` with a Pine-built JSON string (still valid JSON after substitution).
+
+CC records `pine_alert_kind=indicator_alert`.
+
+### 6.3 Path 2 — Strategy order-fill alert
+
+Create Alert on the **strategy**, event = order fill. Message:
+
+```json
+{
+  "schema_version": "1",
+  "signal_id": "{{strategy.order.id}}-{{timenow}}",
+  "event_type": "{{strategy.order.action}}",
+  "ticker": "{{ticker}}",
+  "reference_price": "{{strategy.order.price}}",
+  "signal_time": "{{timenow}}",
+  "timeframe": "{{interval}}",
+  "source_event_id": "{{strategy.order.id}}",
+  "user_message": "Partner-provided strategy order-fill. Not a Midas broker fill."
+}
+```
+
+Adapter maps TV `buy`/`sell` to envelope `event_type`. Disclose to users: this is a **TradingView broker-emulator / realtime strategy event**, not a Midas-confirmed exchange fill (proposal §5.2).
+
+CC records `pine_alert_kind=strategy_order_fill`, `trigger_basis=strategy_order_fill`.
+
+### 6.4 Path 3 — Invite-only / protected script
+
+Same as 6.1–6.3. Midas never asks for the source. Disclosure profile (FR-TV-06) is mandatory: partner, strategy version, assets, timeframe, trigger basis, limitations, correction contact, partner-provided label.
+
+### 6.5 If the partner cannot or must not use path B
+
+Use parent §6.2.1: small service receives the TV webhook **on the partner’s side**, then HMAC-posts the envelope (proposal path C). Same user experience. **This is the default recommendation** until FR-TV-07 is recorded.
+
+---
+
+## 7. Gateway / service rules
+
+- Route on gateway, proxy to `midas-cic`. Hidden from Swagger. `endpoints_handler.go` + CC category.
+- `gin.New` + HealthAwareLogger (errors only).
+- Shared DB pool / `FromDB`.
+- No Redis config in service YAML.
+- Do not log `connect_token`, raw URL, or full raw body at INFO (receipt id only). Raw body in DB for ops quarantine.
+- Worker: unmapped ticker → `rejected`, no hyphen fallback.
+- `test` or missing `rights_approved_at` on `tradingview_alert` → persist + CC only, skip `cic:new`.
+- Insight cards: partner headline/body as given; no recipe generate (parent D1).
+
+---
+
+## 8. Implementation steps (engineering)
+
+Depends on parent Jira **C1** (Partner Signal API). Do not start TV fan-out before C1.
+
+| Step | Work | Repo | Gate |
+|---|---|---|---|
+| T0 | Envelope + `cic_signals` upsert + HMAC ingest (parent C1) | backend | Required |
+| T1 | `cic_signal_connect`, `cic_symbol_aliases`, `cic_ingest_receipts` DDL (docker + helm, GRANTs in 90) | backend | With C1 or immediately after |
+| T2 | Webhook handler: durable receipt + 202 + async map | backend | Token auth only |
+| T3 | CC Signal Connect: URL, templates, alias mapper, test inbox, pause, rights checkbox | CC | Phase 1 ops |
+| T4 | Health panel + user signal history labels (FR-TV-05/08) | backend + FE | After T2 |
+| T5 | One partner dry run in `test` | ops | Legal OK for dry run |
+| T6 | Set `rights_approved_at` and `active` | ops + legal | **FR-TV-07** |
+| T7 | Fan-out via existing `cic:new` (parent D2) | backend | After T6 |
+
+Path C (micro-bridge) needs **T0 only** — no T2.
+
+---
+
+## 9. Acceptance
+
+- HMAC ingest (path A) works with TV disconnected.
+- Invalid JSON / unmapped ticker / unknown token: no user alert; CC can see reject or silent ignore.
+- Duplicate `signal_id`: one delivery.
+- HTTP handler p95 well under 3s including DB insert of receipt.
+- `test` connect never charges tokens or alerts followers.
+- `tradingview_alert` + `rights_approved_at IS NULL` never fans out.
+- Zero Pine or TV passwords in logs or Midas DB except hashed connect token.
+- `cic_signals.symbol` always a `symbol_config` trading symbol.
+- midas-signal executor never reads these rows.
+- User card: Partner-provided; not interpreted by Midas. Reference price not labelled as Midas last.
+
+---
+
+## 10. Open decisions (do not block C1)
+
+| Item | Recommendation |
+|---|---|
+| Pursue a TradingView commercial agreement? | Legal/CTO. Until yes, default partners to path A/C. |
+| First partner: indicator vs order-fill vs their own backend? | Template choice only. Backend → skip this adapter. |
+| Close / exit / cancel in P1? | Quarantine non buy/sell. Schema allows `cancel` later (parent already has cancel/replace on `cic_signals`). |
+| Always show Midas last next to partner reference price? | Yes when symbol is in market-data entitlement; two labels. |
+| TV “test alert” vs waiting for next bar | Prefer real bar-close test before `active`. |

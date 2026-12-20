@@ -1,0 +1,418 @@
+/**
+ * pine-preprocess.ts
+ *
+ * Modular source-to-source fixes for the engine error
+ *   "undefined is not an object (evaluating 'x.params[a][b]')"
+ *
+ * Passes (each is independent, line-based, no AST):
+ *   hoistTaFromBlocks       ta.* calls inside if/for/while/switch -> hoisted above the block
+ *   inlineSimpleSecurityFns zero-arg one-expression functions used in request.security -> inlined
+ *   cloneSecurityFns        every request.security(..., f(...)) gets its own private copy of f
+ *                           (and of any user function f calls)
+ *
+ * loadWithAutoFix() tries the passes from least to most invasive and stops at the first
+ * combination that loads. Only "params" errors trigger escalation; any other error is rethrown.
+ */
+
+export type Pass = { name: string; run: (src: string) => string };
+
+// ----------------------------------------------------------------------------
+// helpers
+// ----------------------------------------------------------------------------
+const FN_DEF = /^([A-Za-z_]\w*)\s*\(([^)]*)\)\s*=>\s*$/; // multi-line function header (col 0)
+const FN_DEF_INLINE = /^([A-Za-z_]\w*)\s*\(([^)]*)\)\s*=>\s*(\S.*)$/; // single-line function (col 0)
+
+const indentOf = (l: string) => l.length - l.trimStart().length;
+const isBlank = (l: string) => l.trim() === '';
+const isComment = (l: string) => l.trimStart().startsWith('//');
+const isCode = (l: string) => !isBlank(l) && !isComment(l);
+
+/** Index of the ")" matching the "(" at `open`, ignoring string literals. -1 if not on this line. */
+function matchParen(s: string, open: number): number {
+  let depth = 0;
+  let quote = '';
+  for (let i = open; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === '(') depth++;
+    else if (c === ')' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+function insideString(s: string, idx: number): boolean {
+  let quote = '';
+  for (let i = 0; i < idx; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = '';
+    } else if (c === '"' || c === "'") quote = c;
+  }
+  return quote !== '';
+}
+
+function stripLineComment(s: string): string {
+  let quote = '';
+  for (let i = 0; i < s.length - 1; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = '';
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === '/' && s[i + 1] === '/') return s.slice(0, i);
+  }
+  return s;
+}
+
+const PINE_WORDS = new Set([
+  'true', 'false', 'na', 'and', 'or', 'not', 'if', 'else', 'for', 'to', 'by', 'in', 'while',
+  'switch', 'var', 'varip', 'float', 'int', 'bool', 'string', 'color',
+]);
+
+function identifiers(expr: string): string[] {
+  const noStr = expr.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
+  const out: string[] = [];
+  const re = /(?<![\w.])([A-Za-z_]\w*)(?!\s*\()/g; // bare identifiers, not member access / calls
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(noStr))) if (!PINE_WORDS.has(m[1])) out.push(m[1]);
+  return out;
+}
+
+interface FnInfo {
+  start: number;
+  end: number; // exclusive; includes trailing blank lines
+}
+
+function indexFunctions(lines: string[]): Map<string, FnInfo> {
+  const fns = new Map<string, FnInfo>();
+  for (let i = 0; i < lines.length; i++) {
+    const m = FN_DEF.exec(lines[i]);
+    if (!m) continue;
+    let end = i + 1;
+    while (end < lines.length && (isBlank(lines[end]) || /^\s/.test(lines[end]))) end++;
+    fns.set(m[1], { start: i, end });
+  }
+  return fns;
+}
+
+// ----------------------------------------------------------------------------
+// PASS 1 — hoist ta.* calls out of conditional / loop blocks
+// ----------------------------------------------------------------------------
+const TUPLE_TA = new Set(['dmi', 'macd', 'bb', 'kc', 'supertrend']);
+const BLOCK_OPENER = /^(if|for|while|switch)\b/;
+
+export function hoistTaFromBlocks(src: string): string {
+  const lines = src.split('\n');
+  const inserts = new Map<number, string[]>();
+  let counter = 0;
+
+  let inFn = false;
+  let base = 0;
+
+  const prevAtBase = (from: number): number => {
+    for (let k = from - 1; k >= 0; k--) {
+      if (isCode(lines[k]) && indentOf(lines[k]) === base) return k;
+      if (isCode(lines[k]) && indentOf(lines[k]) < base) return -1;
+    }
+    return -1;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!isCode(line)) continue;
+
+    // scope tracking (col 0 code line)
+    if (indentOf(line) === 0) {
+      inFn = FN_DEF.test(line);
+      base = 0;
+      if (inFn) {
+        for (let k = i + 1; k < lines.length; k++) {
+          if (isCode(lines[k])) {
+            base = indentOf(lines[k]);
+            break;
+          }
+        }
+      }
+      if (inFn) continue;
+    }
+
+    if (indentOf(line) <= base) continue; // not inside a nested block / continuation
+
+    // find the statement at `base` that owns this line
+    let j = -1;
+    for (let k = i - 1; k >= 0; k--) {
+      if (!isCode(lines[k])) continue;
+      const ind = indentOf(lines[k]);
+      if (ind === base) {
+        j = k;
+        break;
+      }
+      if (ind < base) break;
+    }
+    if (j < 0) continue;
+
+    // walk back to the start of an if / else-if / else chain
+    while (j >= 0 && /^else\b/.test(lines[j].trim())) j = prevAtBase(j);
+    if (j < 0) continue;
+    if (!BLOCK_OPENER.test(lines[j].trim())) continue; // continuation line, not a block
+
+    // locals declared between the opener and this line (conservative)
+    const locals = new Set<string>();
+    for (let k = j; k <= i; k++) {
+      const t = stripLineComment(lines[k]).trim();
+      let m: RegExpExecArray | null;
+      if ((m = /^for\s+([A-Za-z_]\w*)\s*(?:=|in)\b/.exec(t))) locals.add(m[1]);
+      if ((m = /^for\s+\[\s*([A-Za-z_]\w*)\s*,\s*([A-Za-z_]\w*)\s*\]\s+in\b/.exec(t))) {
+        locals.add(m[1]);
+        locals.add(m[2]);
+      }
+      if (k === i && !/^[A-Za-z_]/.test(t)) continue;
+      if (
+        (m = /^(?:(?:var|varip)\s+)?(?:[A-Za-z_][\w.<>\[\]]*\s+)?([A-Za-z_]\w*)\s*(?::=|=)(?!=)/.exec(t))
+      )
+        locals.add(m[1]);
+    }
+
+    // hoist every eligible ta.* call on this line
+    let work = lines[i];
+    let searchFrom = 0;
+    const re = /\bta\.([A-Za-z_]\w*)\s*\(/g;
+    for (;;) {
+      re.lastIndex = searchFrom;
+      const m = re.exec(work);
+      if (!m) break;
+      const callStart = m.index;
+      const openIdx = callStart + m[0].length - 1;
+      const closeIdx = matchParen(work, openIdx);
+      searchFrom = callStart + m[0].length;
+      if (closeIdx < 0) continue; // multi-line call: leave alone
+      if (insideString(work, callStart)) continue;
+      if (callStart > 0 && /[\w.]/.test(work[callStart - 1])) continue;
+      if (TUPLE_TA.has(m[1])) continue;
+
+      const call = work.slice(callStart, closeIdx + 1);
+      const argIds = identifiers(call.slice(call.indexOf('(') + 1, -1));
+      if (argIds.some((id) => locals.has(id))) continue;
+
+      const name = `__ta_h${counter++}`;
+      const pad = ' '.repeat(base);
+      if (!inserts.has(j)) inserts.set(j, []);
+      inserts.get(j)!.push(`${pad}${name} = ${call}`);
+      work = work.slice(0, callStart) + name + work.slice(closeIdx + 1);
+      searchFrom = callStart + name.length;
+    }
+    lines[i] = work;
+  }
+
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const ins = inserts.get(i);
+    if (ins) out.push(...ins);
+    out.push(lines[i]);
+  }
+  return out.join('\n');
+}
+
+// ----------------------------------------------------------------------------
+// PASS 2 — inline zero-arg, single-expression functions used inside request.security
+// ----------------------------------------------------------------------------
+export function inlineSimpleSecurityFns(src: string): string {
+  const lines = src.split('\n');
+  const simple = new Map<string, string>();
+
+  for (let i = 0; i < lines.length; i++) {
+    let m = FN_DEF_INLINE.exec(lines[i]);
+    if (m && m[2].trim() === '' && !/^\s*$/.test(m[3])) {
+      simple.set(m[1], stripLineComment(m[3]).trim());
+      continue;
+    }
+    m = FN_DEF.exec(lines[i]);
+    if (m && m[2].trim() === '') {
+      const body: string[] = [];
+      let k = i + 1;
+      for (; k < lines.length && (isBlank(lines[k]) || /^\s/.test(lines[k])); k++)
+        if (isCode(lines[k])) body.push(stripLineComment(lines[k]).trim());
+      if (body.length === 1 && !/^(var|varip|if|for|while|switch)\b/.test(body[0]) && !/(:=|[^=!<>]=(?!=))/.test(body[0]))
+        simple.set(m[1], body[0]);
+    }
+  }
+  if (simple.size === 0) return src;
+
+  return src.replace(
+    /(request\.security\(\s*[^,]+,\s*[^,]+,\s*)([A-Za-z_]\w*)\(\s*\)/g,
+    (full, head, fn) => (simple.has(fn) ? `${head}(${simple.get(fn)})` : full),
+  );
+}
+
+// ----------------------------------------------------------------------------
+// PASS 3 — private copy of every user function per request.security call site
+// ----------------------------------------------------------------------------
+export function cloneSecurityFns(src: string): string {
+  const lines = src.split('\n');
+  const fns = indexFunctions(lines);
+  if (fns.size === 0) return src;
+
+  const names = [...fns.keys()];
+  const clones = new Map<string, string[]>();
+  let counter = 0;
+
+  const clone = (name: string): string => {
+    const { start, end } = fns.get(name)!;
+    const newName = `${name}__c${++counter}`;
+    let body = lines.slice(start, end).join('\n');
+    body = body.replace(new RegExp(`^${name}\\(`), `${newName}(`);
+    for (const inner of names) {
+      if (inner === name) continue;
+      body = body.replace(new RegExp(`(?<![\\w.])${inner}\\(`, 'g'), () => clone(inner) + '(');
+    }
+    if (!clones.has(name)) clones.set(name, []);
+    clones.get(name)!.push(body);
+    return newName;
+  };
+
+  const rewritten = lines.join('\n').replace(
+    /(request\.security\(\s*[^,]+,\s*[^,]+,\s*)([A-Za-z_]\w*)(\([^()]*\))/g,
+    (full, head, fn, call) => (fns.has(fn) ? head + clone(fn) + call : full),
+  );
+  if (clones.size === 0) return src;
+
+  const out = rewritten.split('\n'); // line count unchanged by the replace above
+  [...clones.entries()]
+    .map(([name, blocks]) => ({ end: fns.get(name)!.end, text: blocks.join('\n') }))
+    .sort((a, b) => b.end - a.end)
+    .forEach(({ end, text }) => out.splice(end, 0, text));
+  return out.join('\n');
+}
+
+// ----------------------------------------------------------------------------
+// registry (order matters: hoist -> inline -> clone)
+// ----------------------------------------------------------------------------
+export const PASSES: Pass[] = [
+  { name: 'hoistTaFromBlocks', run: hoistTaFromBlocks },
+  { name: 'inlineSimpleSecurityFns', run: inlineSimpleSecurityFns },
+  { name: 'cloneSecurityFns', run: cloneSecurityFns },
+];
+
+export function applyPasses(src: string, names: string[]): string {
+  let out = src;
+  for (const p of PASSES) if (names.includes(p.name)) out = p.run(out);
+  return out;
+}
+
+// ----------------------------------------------------------------------------
+// auto-fix ladder
+// ----------------------------------------------------------------------------
+export const isParamsError = (e: unknown): boolean =>
+  /\.?params\s*\[/.test(String((e as any)?.message ?? e));
+
+/** every subset of passes, fewest + least invasive first */
+function ladder(): string[][] {
+  const n = PASSES.length;
+  const combos: string[][] = [];
+  for (let mask = 0; mask < 1 << n; mask++)
+    combos.push(PASSES.filter((_, i) => mask & (1 << i)).map((p) => p.name));
+  return combos.sort((a, b) => a.length - b.length);
+}
+
+const winnerCache = new Map<string, string[]>();
+const hash = (s: string) => {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+  return String(h >>> 0) + ':' + s.length;
+};
+
+export interface AutoFixResult<T> {
+  result: T;
+  applied: string[]; // passes that were needed ([] = script loaded untouched)
+  source: string; // the source that finally loaded
+  attempts: { passes: string[]; error?: string }[];
+}
+
+/**
+ * tryLoad(src) must throw/reject when the engine fails to load/run the script.
+ * Example:  loadWithAutoFix(code, (s) => pineEngine.load(s))
+ */
+export async function loadWithAutoFix<T>(
+  src: string,
+  tryLoad: (source: string) => Promise<T> | T,
+  opts: { isFixable?: (e: unknown) => boolean; log?: (msg: string) => void } = {},
+): Promise<AutoFixResult<T>> {
+  const isFixable = opts.isFixable ?? isParamsError;
+  const log = opts.log ?? (() => {});
+  const attempts: AutoFixResult<T>['attempts'] = [];
+  const key = hash(src);
+
+  const combos = ladder();
+  const cached = winnerCache.get(key);
+  if (cached) combos.unshift(cached);
+
+  let lastErr: unknown;
+  const seen = new Set<string>();
+  for (const passes of combos) {
+    const id = passes.join('+');
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    const candidate = applyPasses(src, passes);
+    // skip combos that do not change anything (except the untouched original)
+    if (passes.length > 0 && candidate === src) continue;
+
+    try {
+      const result = await tryLoad(candidate);
+      winnerCache.set(key, passes);
+      attempts.push({ passes });
+      log(`[pine-preprocess] loaded with: ${passes.length ? passes.join(' + ') : '(no changes)'}`);
+      return { result, applied: passes, source: candidate, attempts };
+    } catch (e) {
+      lastErr = e;
+      attempts.push({ passes, error: String((e as any)?.message ?? e) });
+      if (!isFixable(e)) throw e; // unrelated error: do not mask it
+    }
+  }
+  const err = new Error(
+    `[pine-preprocess] no pass combination fixed the params error. Last error: ${String(
+      (lastErr as any)?.message ?? lastErr,
+    )}`,
+  );
+  (err as any).attempts = attempts;
+  throw err;
+}
+
+// ----------------------------------------------------------------------------
+// diagnostics: report risky patterns without changing anything
+// ----------------------------------------------------------------------------
+export function diagnose(src: string): string[] {
+  const lines = src.split('\n');
+  const fns = indexFunctions(lines);
+  const report: string[] = [];
+
+  const secRe = /request\.security\(\s*[^,]+,\s*[^,]+,\s*([A-Za-z_]\w*)\(/g;
+  lines.forEach((l, i) => {
+    secRe.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = secRe.exec(l))) {
+      const f = fns.get(m[1]);
+      if (!f) continue;
+      const body = lines.slice(f.start, f.end).join('\n');
+      const flags = [
+        /\bta\./.test(body) && 'ta.*',
+        /\bvar(ip)?\b/.test(body) && 'var state',
+        /\bfor\b|\bwhile\b/.test(body) && 'loop',
+      ].filter(Boolean);
+      report.push(`L${i + 1}: request.security(... ${m[1]}() ...) -> user fn with [${flags.join(', ')}]`);
+    }
+  });
+
+  const hoisted = hoistTaFromBlocks(src);
+  if (hoisted !== src) {
+    const n = (hoisted.match(/__ta_h\d+ =/g) ?? []).length;
+    report.push(`${n} ta.* call(s) sit inside if/for/while blocks (hoistTaFromBlocks would lift them)`);
+  }
+  return report;
+}

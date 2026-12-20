@@ -1,0 +1,1610 @@
+# I was reading through virattt's code at https://github.com/virattt/ai-hedge-fund
+# but I was not a fan of using financialdatasets.ai because I don't have $200/mo for an account
+# so I tried to do the same thing, but with Alpaca-py and yfinance.
+#
+# You'll need some dependencies:
+#     python -m venv venv
+#     . venv/bin/activate
+#     pip install langchain_core langchain_community openai rich alpaca-py python-dotenv yfinance numpy pandas
+#
+# And some environment variables:
+#     ALPACA_API_KEY
+#     ALPACA_SECRET_KEY
+#     OPENROUTER_API_KEY
+#
+# Right now the Hedge Fund consists of four agents: a Technical agent, a Warren Buffett, a Bill Ackman, and a
+# Ben Graham. The way it works is, it collects all the data it needs from Alpaca and YahooFinance, bundles that
+# into the State object, and then calls all four hedge fund managers with that data at the same time. The hedge
+# fund managers then create buy and sell signals for every ticker in the list, and send their results to risk
+# assessment, which balances the available money currently. Finally, Risk Assessmet passes all this data to the
+# Portfolio Manager, who makes the final decision based on all that data, whether or not to pursue a signal.
+
+from typing import TypedDict, Optional, Tuple, Annotated, Sequence, Dict, Any, Union, List, Literal
+from pydantic import BaseModel, Field
+from langchain_core.messages import HumanMessage, SystemMessage, AIMessage, BaseMessage
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_community.chat_models import ChatOpenAI
+from langgraph.graph import StateGraph, START, END
+from alpaca.data.historical import StockHistoricalDataClient, CryptoHistoricalDataClient
+from alpaca.data.requests import (
+    StockLatestQuoteRequest,
+    CryptoLatestQuoteRequest,
+    StockBarsRequest,
+    CryptoBarsRequest,
+)
+from alpaca.data.timeframe import TimeFrame
+from rich.console import Console
+from rich.live import Live
+from rich.table import Table
+from rich.style import Style
+from rich.text import Text
+from dotenv import load_dotenv
+import numpy as np
+import yfinance as yf
+import json
+import operator
+import math
+import os
+import pandas as pd
+
+# Constants and initialization
+load_dotenv()
+console = Console()
+stock_client = StockHistoricalDataClient(
+    os.getenv("ALPACA_API_KEY"), os.getenv("ALPACA_SECRET_KEY")
+)
+crypto_client = CryptoHistoricalDataClient(
+    os.getenv("ALPACA_API_KEY"), os.getenv("ALPACA_SECRET_KEY")
+)
+model_cache = {}
+
+
+# recursive merge of dictionaries
+def merge_dicts(a: dict[str, any], b: dict[str, any]) -> dict[str, any]:
+    return {**a, **b}
+
+
+class ChatOpenRouter(ChatOpenAI):
+    openai_api_base: str
+    openai_api_key: str
+    model_name: str
+
+    def __init__(
+        self,
+        model_name: str,
+        openai_api_key: Optional[str] = None,
+        openai_api_base: Optional[str] = "https://openrouter.ai/api/v1",
+        **kwargs,
+    ):
+        openai_api_key = openai_api_key or os.getenv("OPENROUTER_API_KEY")
+        super().__init__(
+            model_name=model_name,
+            openai_api_key=openai_api_key,
+            openai_api_base=openai_api_base,
+            **kwargs,
+        )
+
+
+class BaseAnalysis(BaseModel):
+    """Base class for all analysis signals"""
+    signal: Literal["buy", "sell", "hold"] = Field(description="The investment signal to take")
+    confidence: float = Field(description="The confidence in the signal")
+    reasoning: str = Field(description="The reasoning for the signal")
+
+
+class WarrenBuffettAnalysis(BaseAnalysis):
+    """Warren Buffett analysis signal"""
+    pass
+
+
+class BenGrahamAnalysis(BaseAnalysis):
+    """Ben Graham analysis signal"""
+    pass
+
+
+class BillAckmanAnalysis(BaseAnalysis):
+    """Bill Ackman analysis signal"""
+    pass
+
+
+class TechnicalAnalysis(BaseAnalysis):
+    """Technical analysis signal"""
+    pass
+
+
+class RiskAssessmentAnalysis(BaseAnalysis):
+    """Risk assessment signal"""
+    pass
+
+
+class PortfolioDecision(BaseModel):
+    """Portfolio decision model"""
+    action: Literal["buy", "sell", "hold"] = Field(description="The action to take")
+    quantity: float = Field(description="The quantity to trade")
+    confidence: float = Field(description="The confidence in the action")
+    reasoning: str = Field(description="The reason for the action")
+
+    def model_dump(self):
+        return super().model_dump()
+
+
+class AgentState(TypedDict):
+    """State maintained between agents"""
+    messages: Annotated[Sequence[BaseMessage], operator.add]
+    data: Annotated[Dict[str, Any], merge_dicts]
+    metadata: Annotated[Dict[str, Any], merge_dicts]
+
+
+class AvailableModel(BaseModel):
+    """Available model configuration"""
+    display_name: str
+    model_name: str
+
+    def to_choice_tuple(self) -> Tuple[str, str]:
+        return self.display_name, self.model_name
+
+    def is_deepseek(self) -> bool:
+        return "deepseek" in self.model_name
+
+
+class AgentLog:
+    def __init__(self):
+        self.status: Dict[str, Dict[str, str]] = {}
+        self.table = Table(
+            show_header=False,
+            box=None,
+            padding=(0, 1),
+        )
+        self.live = Live(self.table, console=console, refresh_per_second=10)
+        self.running = False
+
+    def info(
+        self, agent_name: str, status: str = "", additional_data: Dict[str, Any] = {}
+    ):
+        if agent_name not in self.status:
+            self.status[agent_name] = {
+                "status": status,
+                "additional_data": additional_data,
+            }
+
+        if status:
+            self.status[agent_name]["status"] = status
+
+        if additional_data:
+            self.status[agent_name]["additional_data"] = additional_data
+
+        self.update_table()
+
+    def update_table(self):
+        self.table.columns.clear()
+        self.table.add_column()
+
+        for agent_name, data in self.status.items():
+            status = data["status"]
+            additional_data = data["additional_data"]
+
+            if status.lower() == "done":
+                style = Style(color="green", bold=True)
+                symbol = "✅"
+            elif status.lower() == "error":
+                style = Style(color="red", bold=True)
+                symbol = "❌"
+            else:
+                style = Style(color="yellow", bold=True)
+                symbol = "⏳"
+
+            agent_display = agent_name.replace("_agent", "").replace("_", " ").title()
+            status_text = Text(symbol, style=style)
+            status_text.append(f" {agent_display: <20}", style=Style(color="white"))
+
+            if additional_data:
+                if "ticker" in additional_data:
+                    status_text.append(
+                        f" {additional_data['ticker']: <20}", style=Style(color="cyan")
+                    )
+
+            status_text.append(f" {status: <20}", style=Style(color="white"))
+
+            self.table.add_row(status_text)
+
+        self.live.update(self.table)
+
+    def close(self):
+        if self.running:
+            self.live.stop()
+            self.running = False
+
+    def start(self):
+        if not self.running:
+            self.live.start()
+            self.running = True
+
+
+def get_model_by_name(model_name: str) -> ChatOpenRouter:
+    global model_cache
+    if model_name in model_cache:
+        return model_cache[model_name]
+
+    for model in AVAILABLE_MODELS:
+        if model.model_name == model_name:
+            model_cache[model_name] = ChatOpenRouter(model_name=model.model_name)
+            return model_cache[model_name]
+    raise ValueError(f"Model {model_name} not found")
+
+
+AVAILABLE_MODELS = [
+    AvailableModel(
+        display_name="Claude 3.5 Sonnet",
+        model_name="anthropic/claude-3.5-sonnet",
+    ),
+    AvailableModel(
+        display_name="Gemini Flash 2.0",
+        model_name="google/gemini-2.0-flash-001",
+    ),
+    AvailableModel(
+        display_name="DeepSeek R1",
+        model_name="deepseek/deepseek-r1",
+    ),
+    AvailableModel(
+        display_name="Llama 3.1 405B",
+        model_name="meta-llama/llama-3.1-405b-instruct",
+    ),
+    AvailableModel(
+        display_name="Mistral Small 3B",
+        model_name="mistralai/mistral-small-24b-instruct-2501",
+    ),
+    AvailableModel(
+        display_name="Llama 3.2 Vision",
+        model_name="meta-llama/llama-3.2-90b-vision-instruct",
+    ),
+]
+
+
+agent_log = AgentLog()
+
+
+# Market Data Functions
+def get_ask_price(symbol: str, market: str = "stock") -> float:
+    """Get the current ask price for a symbol"""
+    if market == "stock":
+        quote = stock_client.get_stock_latest_quote(
+            StockLatestQuoteRequest(symbol_or_symbols=[symbol])
+        )
+        return quote[symbol].ask_price
+    elif market == "crypto":
+        quote = crypto_client.get_crypto_latest_quote(
+            CryptoLatestQuoteRequest(symbol_or_symbols=[symbol])
+        )
+        return quote[symbol].ask_price
+    else:
+        raise ValueError(f"Invalid market: {market}")
+
+def get_historical_data(
+    symbol: str, 
+    market: str, 
+    timeframe: TimeFrame, 
+    start_date: str, 
+    end_date: str
+) -> pd.DataFrame:
+    """Get historical price data for a symbol"""
+    if market == "stock":
+        return stock_client.get_stock_bars(
+            StockBarsRequest(
+                symbol_or_symbols=[symbol],
+                timeframe=timeframe,
+                start=start_date,
+                end=end_date,
+            )
+        ).df
+    elif market == "crypto":
+        return crypto_client.get_crypto_bars(
+            CryptoBarsRequest(
+                symbol_or_symbols=[symbol],
+                timeframe=timeframe,
+                start=start_date,
+                end=end_date,
+            )
+        ).df
+    else:
+        raise ValueError(f"Invalid market: {market}")
+
+def get_market_info(symbol: str, market: str) -> Dict[str, float]:
+    """Get fundamental market data for a symbol"""
+    market_info = yf.Ticker(symbol)
+    info = market_info.info
+    balance_sheet = market_info.balance_sheet
+
+    # Extract basic metrics
+    result = {
+        "current_price": info.get("currentPrice", 0),
+        "market_cap": info.get("marketCap", 0),
+        "revenue": info.get("totalRevenue", 0),
+        "enterprise_value": info.get("enterpriseValue", 0),
+        "pb_ratio": info.get("priceToBook", 0),
+        "ps_ratio": info.get("priceToSalesTrailing12Months", 0),
+        "ev_to_ebitda": info.get("enterpriseToEbitda", 0),
+        "ev_to_revenue": info.get("enterpriseToRevenue", 0),
+    }
+
+    # Add margin metrics
+    result.update({
+        "gross_margin": info.get("grossMargins", 0),
+        "operating_margin": info.get("operatingMargins", 0),
+        "net_margin": info.get("profitMargins", 0),
+    })
+
+    # Add return metrics
+    result.update({
+        "roe": info.get("returnOnEquity", 0),
+        "roa": info.get("returnOnAssets", 0),
+        "revenue_growth": info.get("revenueGrowth", 0),
+    })
+
+    # Add liquidity metrics
+    result.update({
+        "current_ratio": info.get("currentRatio", 0),
+        "quick_ratio": info.get("quickRatio", 0),
+        "payout_ratio": info.get("payoutRatio", 0),
+        "debt_to_equity": info.get("debtToEquity", 0),
+    })
+
+    # Add cash flow metrics
+    result.update({
+        "free_cash_flow": info.get("freeCashflow", 0),
+        "earnings_per_share": info.get("trailingEps", 0),
+        "free_cash_flow_per_share": info.get("freeCashflow", 0) / info.get("sharesOutstanding", 1),
+    })
+
+    # Add balance sheet metrics
+    if not balance_sheet.empty:
+        current_assets = balance_sheet.loc["Current Assets"].iloc[0]
+        current_liabilities = balance_sheet.loc["Current Liabilities"].iloc[0]
+        result.update({
+            "working_capital": current_assets - current_liabilities,
+            "working_capital_turnover": info["totalRevenue"] / (current_assets - current_liabilities),
+            "outstanding_shares": info["sharesOutstanding"],
+            "current_assets": current_assets,
+            "current_liabilities": current_liabilities,
+            "total_assets": balance_sheet.loc["Total Assets"].iloc[0],
+            "total_debt": balance_sheet.loc["Total Debt"].iloc[0],
+            "total_equity": balance_sheet.loc["Total Capitalization"].iloc[0],
+            "total_liabilities": balance_sheet.loc["Total Liabilities Net Minority Interest"].iloc[0],
+        })
+        result["book_value_per_share"] = result["total_equity"] / result["outstanding_shares"]
+
+    return result
+
+
+# Technical Analysis Functions
+def ta_sma(data: pd.DataFrame, window: int) -> pd.Series:
+    """Simple Moving Average"""
+    return data["close"].rolling(window=window).mean()
+
+def ta_ema(data: pd.DataFrame, window: int) -> pd.Series:
+    """Exponential Moving Average"""
+    return data["close"].ewm(span=window, adjust=False).mean()
+
+def ta_rsi(data: pd.DataFrame, window: int) -> pd.Series:
+    """Relative Strength Index"""
+    delta = data["close"].diff()
+    gain = delta.where(delta > 0, 0)
+    loss = -delta.where(delta < 0, 0)
+
+    avg_gain = gain.rolling(window=window).mean()
+    avg_loss = loss.rolling(window=window).mean()
+
+    rs = avg_gain / avg_loss
+    return 100 - 100 / (1 + rs)
+
+def ta_macd(data: pd.DataFrame, window_fast: int, window_slow: int, window_signal: int) -> Tuple[pd.Series, pd.Series]:
+    """Moving Average Convergence Divergence"""
+    ema_fast = ta_ema(data, window_fast)
+    ema_slow = ta_ema(data, window_slow)
+
+    macd = ema_fast - ema_slow
+    signal_line = macd.ewm(span=window_signal, adjust=False).mean()
+
+    return macd, signal_line
+
+def ta_bollinger_bands(data: pd.DataFrame, window: int, std_dev: int) -> Tuple[pd.Series, pd.Series]:
+    """Bollinger Bands"""
+    sma = ta_sma(data, window)
+    std = data["close"].rolling(window=window).std()
+
+    upper_band = sma + std_dev * std
+    lower_band = sma - std_dev * std
+    return upper_band, lower_band
+
+def ta_stochastic_oscillator(data: pd.DataFrame, window: int, window_k: int, window_d: int) -> Tuple[pd.Series, pd.Series]:
+    """Stochastic Oscillator"""
+    low = data["low"].rolling(window=window).min()
+    high = data["high"].rolling(window=window).max()
+    stoch = (data["close"] - low) / (high - low) * 100
+    k_line = stoch.rolling(window=window_k).mean()
+    d_line = k_line.rolling(window=window_d).mean()
+    return k_line, d_line
+
+def ta_obv(data: pd.DataFrame) -> pd.Series:
+    """On Balance Volume"""
+    return data["close"].diff().where(data["close"].diff() > 0, 0).sum()
+
+def ta_adx(data: pd.DataFrame, window: int) -> pd.Series:
+    """Average Directional Index"""
+    delta = data["high"].diff()
+    direction = delta.where(delta > 0, 0)
+    direction = direction.where(direction < 0, 0)
+    return direction.rolling(window=window).mean()
+
+def ta_mfi(data: pd.DataFrame, window: int) -> pd.Series:
+    """Money Flow Index"""
+    typical_price = (data["high"] + data["low"] + data["close"]) / 3
+    money_flow = typical_price * data["volume"]
+    positive_flow = money_flow.where(typical_price > typical_price.shift(1), 0)
+    negative_flow = money_flow.where(typical_price < typical_price.shift(1), 0)
+    return (
+        positive_flow.rolling(window=window).mean()
+        / negative_flow.rolling(window=window).mean()
+    )
+
+def get_ta_indicators(symbol: str, market: str) -> dict:
+    result = {}
+
+    # Get recent data
+    historical_data = get_historical_data(
+        symbol, market, TimeFrame.Day, "2024-01-01", "2025-02-16"
+    )
+
+    # DON'T USE TA LIBRARY
+    result["sma_20"] = ta_sma(historical_data, 20)
+    result["sma_50"] = ta_sma(historical_data, 50)
+    result["sma_200"] = ta_sma(historical_data, 200)
+
+    result["ema_20"] = ta_ema(historical_data, 20)
+    result["ema_50"] = ta_ema(historical_data, 50)
+    result["ema_200"] = ta_ema(historical_data, 200)
+
+    result["rsi_14"] = ta_rsi(historical_data, 14)
+    result["macd_12_26_9_macd"], result["macd_12_26_9_signal"] = ta_macd(
+        historical_data, 12, 26, 9
+    )
+    result["bollinger_bands_20_2_upper"], result["bollinger_bands_20_2_lower"] = (
+        ta_bollinger_bands(historical_data, 20, 2)
+    )
+    (
+        result["stochastic_oscillator_14_3_3_k"],
+        result["stochastic_oscillator_14_3_3_d"],
+    ) = ta_stochastic_oscillator(historical_data, 14, 3, 3)
+    result["obv"] = ta_obv(historical_data)
+    result["adx_14"] = ta_adx(historical_data, 14)
+    result["mfi_14"] = ta_mfi(historical_data, 14)
+
+    return result
+
+
+def initial_state(state: AgentState) -> AgentState:
+    return state
+
+
+def fundamental_analysis_agent(state: AgentState) -> AgentState:
+    data = state["data"]
+    tickers = data["tickers"]
+    market = data["market"]
+
+    fundamental_analysis = {}
+
+    for ticker in tickers:
+        agent_log.info(
+            "fundamental_analysis_agent",
+            f"Beginning profitability analysis",
+            {"ticker": ticker},
+        )
+
+        # Get recent data
+        agent_log.info(
+            "fundamental_analysis_agent", f"Getting market info", {"ticker": ticker}
+        )
+        market_info = get_market_info(ticker, market)
+        agent_log.info(
+            "fundamental_analysis_agent", f"Getting TA indicators", {"ticker": ticker}
+        )
+        ta_indicators = get_ta_indicators(ticker, market)
+        fundamental_analysis[ticker] = {
+            "market_info": market_info,
+            "ta_indicators": {
+                indicator: value for indicator, value in ta_indicators.items()
+            },
+        }
+
+    agent_log.info("fundamental_analysis_agent", f"Done", {})
+    message = HumanMessage(
+        content=json.dumps(market_info), user="fundamental_analysis_agent"
+    )
+    return {
+        "messages": [message],
+        "data": {"fundamental_analysis": fundamental_analysis},
+    }
+
+
+def warren_buffett_agent(state: AgentState) -> AgentState:
+    data = state["data"]
+    tickers = data["tickers"]
+    market = data["market"]
+
+    warren_buffett_analysis = {}
+    reasoning = []
+
+    for ticker in tickers:
+        score = 0
+        agent_log.info(
+            "warren_buffett_agent",
+            f"Beginning Warren Buffett analysis",
+            {"ticker": ticker},
+        )
+        warren_buffett_analysis[ticker] = {"indicators": {}}
+
+        agent_log.info(
+            "warren_buffett_agent", f"Evaluating fundamentals", {"ticker": ticker}
+        )
+        current_position = data["portfolio"]["positions"][ticker]["long"]
+        market_cap = warren_buffett_analysis[ticker]["indicators"]["market_cap"] = data[
+            "fundamental_analysis"
+        ][ticker]["market_info"]["market_cap"]
+        roe = warren_buffett_analysis[ticker]["indicators"]["roe"] = data[
+            "fundamental_analysis"
+        ][ticker]["market_info"]["roe"]
+        if roe and roe > 0.15:
+            reasoning.append(
+                f"{ticker} has a ROE of {roe} which is greater than 15%, strong ROE."
+            )
+            score += 1
+        else:
+            reasoning.append(
+                f"{ticker} either has no ROE or has a ROE of {roe} which is less than 15%, weak ROE."
+            )
+
+        debt_to_equity = warren_buffett_analysis[ticker]["indicators"][
+            "debt_to_equity"
+        ] = data["fundamental_analysis"][ticker]["market_info"]["debt_to_equity"]
+        if debt_to_equity and debt_to_equity < 0.5:
+            reasoning.append(
+                f"{ticker} has a debt to equity ratio of {debt_to_equity} which is less than 0.5, low debt to equity ratio."
+            )
+            score += 1
+        else:
+            reasoning.append(
+                f"{ticker} either has no debt to equity ratio or has a debt to equity ratio of {debt_to_equity} which is greater than 1, high debt to equity ratio."
+            )
+
+        operating_margin = warren_buffett_analysis[ticker]["indicators"][
+            "operating_margin"
+        ] = data["fundamental_analysis"][ticker]["market_info"]["operating_margin"]
+        if operating_margin and operating_margin > 0.15:
+            reasoning.append(
+                f"{ticker} has an operating margin of {operating_margin} which is greater than 15%, strong operating margin."
+            )
+            score += 1
+        else:
+            reasoning.append(
+                f"{ticker} either has no operating margin or has an operating margin of {operating_margin} which is less than 15%, weak operating margin."
+            )
+
+        current_ratio = warren_buffett_analysis[ticker]["indicators"][
+            "current_ratio"
+        ] = data["fundamental_analysis"][ticker]["market_info"]["current_ratio"]
+        if current_ratio and current_ratio > 1.5:
+            reasoning.append(
+                f"{ticker} has a current ratio of {current_ratio} which is greater than 1.5, strong current ratio."
+            )
+            score += 1
+        else:
+            reasoning.append(
+                f"{ticker} either has no current ratio or has a current ratio of {current_ratio} which is less than 1.5, weak current ratio."
+            )
+
+        agent_log.info(
+            "warren_buffett_agent", f"Evaluating consistency", {"ticker": ticker}
+        )
+        historical_data = get_historical_data(
+            ticker, market, TimeFrame.Month, "2024-08-01", "2025-02-16"
+        )
+        if historical_data["close"].is_monotonic_increasing:
+            reasoning.append(
+                f"{ticker} has a monotonically increasing closing price, consistent price."
+            )
+            score += 1
+        else:
+            reasoning.append(
+                f"{ticker} either has no monotonically increasing closing price or has a monotonically decreasing closing price, inconsistent price."
+            )
+
+        growth_rate = historical_data["close"].pct_change().mean()
+        if growth_rate and growth_rate > 1:
+            reasoning.append(
+                f"{ticker} has a growth rate of {growth_rate} which is greater than 15%, strong growth rate."
+            )
+            score += 1
+        else:
+            reasoning.append(
+                f"{ticker} either has no growth rate or has a growth rate of {growth_rate} which is less than 15%, weak growth rate."
+            )
+
+        quick_ratio = warren_buffett_analysis[ticker]["indicators"]["quick_ratio"] = (
+            data["fundamental_analysis"][ticker]["market_info"]["quick_ratio"]
+        )
+        if quick_ratio and quick_ratio > 1:
+            reasoning.append(
+                f"{ticker} has a quick ratio of {quick_ratio} which is greater than 1, strong quick ratio."
+            )
+        else:
+            reasoning.append(
+                f"{ticker} either has no quick ratio or has a quick ratio of {quick_ratio} which is less than 1, weak quick ratio."
+            )
+
+        agent_log.info(
+            "warren_buffett_agent", f"Evaluating intrinsic value", {"ticker": ticker}
+        )
+        earnings_per_share = warren_buffett_analysis[ticker]["indicators"][
+            "earnings_per_share"
+        ] = data["fundamental_analysis"][ticker]["market_info"]["earnings_per_share"]
+        outstanding_shares = warren_buffett_analysis[ticker]["indicators"][
+            "outstanding_shares"
+        ] = data["fundamental_analysis"][ticker]["market_info"]["outstanding_shares"]
+
+        # Buffett's DCF assumptions
+        growth_rate = 0.05
+        discount_rate = 0.09
+        terminal_multiple = 12
+        projection_years = 10
+
+        future_value = 0
+        for year in range(1, projection_years + 1):
+            future_earnings = earnings_per_share * (1 + growth_rate) ** year
+            present_value = future_earnings / (1 + discount_rate) ** year
+            future_value += present_value
+
+        terminal_value = future_earnings * terminal_multiple
+        intrinsic_value = future_value + terminal_value
+
+        warren_buffett_analysis[ticker]["indicators"]["intrinsic_value"] = {
+            "value": intrinsic_value,
+            "owner_earnings": earnings_per_share * outstanding_shares,
+            "assumptions": {
+                "growth_rate": growth_rate,
+                "discount_rate": discount_rate,
+                "terminal_multiple": terminal_multiple,
+                "projection_years": projection_years,
+            },
+            "details": [
+                "Intrinsic value calculated using DCF model with owner earnings."
+            ],
+        }
+
+        # get AI analysis
+        agent_log.info(
+            "warren_buffett_agent", f"Performing AI analysis", {"ticker": ticker}
+        )
+        prompt = ChatPromptTemplate.from_messages(
+            [
+                (
+                    "system",
+                    """You are a Warren Buffett AI agent. Decide on investment signals based on Warren Buffett's principles:
+
+                Circle of Competence: Only invest in businesses you understand
+                Margin of Safety: Buy well below intrinsic value
+                Economic Moat: Prefer companies with lasting advantages
+                Quality Management: Look for conservative, shareholder-oriented teams
+                Financial Strength: Low debt, strong returns on equity
+                Long-term Perspective: Invest in businesses, not just stocks
+
+                Rules:
+                - Buy only if margin of safety > 30%
+                - Focus on owner earnings and intrinsic value
+                - Prefer consistent earnings growth
+                - Avoid high debt or poor management
+                - Hold good businesses long term
+                - Sell when fundamentals deteriorate or the valuation is too high
+
+            """,
+                ),
+                (
+                    "user",
+                    """Based on the following data, create the investment signal as Warren Buffett would:
+
+             Current Position for {ticker}: {current_position}
+
+             Analysis Data for {ticker}:
+             {indicators}
+
+             Respond only with the investment signal as a JSON object in the following format:
+             {{
+                "signal": "buy" | "sell" | "hold",
+                "confidence": float (0-100),
+                "reasoning": "string"
+             }}
+            """,
+                ),
+            ]
+        )
+        prompt = prompt.invoke(
+            {
+                "ticker": ticker,
+                "indicators": json.dumps(
+                    warren_buffett_analysis[ticker]["indicators"], indent=2
+                ),
+                "current_position": current_position,
+            }
+        )
+        model = get_model_by_name("anthropic/claude-3.5-sonnet")
+        analysis = model.invoke(prompt, temperature=0.0)
+        analysis = json.loads(analysis.content)
+        warren_buffett_analysis[ticker]["warren_buffett_analysis"] = analysis
+
+    agent_log.info("warren_buffett_agent", f"Done", {})
+    message = HumanMessage(
+        content=json.dumps(warren_buffett_analysis), user="warren_buffett_agent"
+    )
+    return {
+        "messages": [message],
+        "data": {"warren_buffett_analysis": warren_buffett_analysis},
+    }
+
+
+def ben_graham_agent(state: AgentState) -> AgentState:
+    data = state["data"]
+    tickers = data["tickers"]
+    market = data["market"]
+
+    ben_graham_analysis = {}
+
+    for ticker in tickers:
+        agent_log.info(
+            "ben_graham_agent",
+            f"Beginning Ben Graham analysis",
+            {"ticker": ticker},
+        )
+        ben_graham_analysis[ticker] = {"indicators": {}}
+
+        current_position = data["portfolio"]["positions"][ticker]["long"]
+        earnings_per_share = data["fundamental_analysis"][ticker]["market_info"][
+            "earnings_per_share"
+        ]
+        revenue = data["fundamental_analysis"][ticker]["market_info"]["revenue"]
+        book_value_per_share = data["fundamental_analysis"][ticker]["market_info"][
+            "book_value_per_share"
+        ]
+        current_assets = data["fundamental_analysis"][ticker]["market_info"][
+            "current_assets"
+        ]
+        current_liabilities = data["fundamental_analysis"][ticker]["market_info"][
+            "current_liabilities"
+        ]
+        outstanding_shares = data["fundamental_analysis"][ticker]["market_info"][
+            "outstanding_shares"
+        ]
+        total_debt = data["fundamental_analysis"][ticker]["market_info"][
+            "total_debt"
+        ]
+        total_equity = data["fundamental_analysis"][ticker]["market_info"][
+            "total_equity"
+        ]
+        total_liabilities = data["fundamental_analysis"][ticker]["market_info"][
+            "total_liabilities"
+        ]
+
+        # analyze earnings stability
+        historical_data = get_historical_data(
+            ticker, market, TimeFrame.Month, "2015-01-01", "2025-01-31"
+        )
+        earnings_stability = historical_data["close"].is_monotonic_increasing
+        overall_growth = historical_data["close"].pct_change().mean()
+
+        # analyze financial strength
+        current_ratio = current_assets / current_liabilities
+        debt_ratio = total_debt / total_equity
+
+        # analyze valuation
+        current_price = historical_data["close"].iloc[-1]
+        net_current_asset_value = current_assets - total_liabilities
+        graham_number = (net_current_asset_value + (total_debt * 0.8)) / outstanding_shares
+        margin_of_safety = (graham_number - current_price) / current_price
+
+        ben_graham_analysis[ticker]["indicators"]["earnings_stability"] = earnings_stability
+        ben_graham_analysis[ticker]["indicators"]["overall_growth"] = overall_growth
+        ben_graham_analysis[ticker]["indicators"]["current_ratio"] = current_ratio
+        ben_graham_analysis[ticker]["indicators"]["debt_ratio"] = debt_ratio
+        ben_graham_analysis[ticker]["indicators"]["net_current_asset_value"] = net_current_asset_value
+        ben_graham_analysis[ticker]["indicators"]["graham_number"] = graham_number
+        ben_graham_analysis[ticker]["indicators"]["margin_of_safety"] = margin_of_safety
+
+        # generate AI analysis
+        agent_log.info(
+            "ben_graham_agent", f"Performing AI analysis", {"ticker": ticker}
+        )
+        prompt = ChatPromptTemplate.from_messages(
+            [
+                ("system",
+                 """You are a Benjamin Graham AI agent, making investment decisions using his principles:
+            1. Insist on a margin of safety by buying below intrinsic value (e.g., using Graham Number, net-net).
+            2. Emphasize the company's financial strength (low leverage, ample current assets).
+            3. Prefer stable earnings over multiple years.
+            4. Consider dividend record for extra safety.
+            5. Avoid speculative or high-growth assumptions; focus on proven metrics.
+                        
+            Return a rational recommendation: bullish, bearish, or neutral, with a confidence level (0-100) and concise reasoning.
+            """),
+                ("user",
+                 """Based on the following data, create the investment signal as Benjamin Graham would:
+
+             Current Position for {ticker}: {current_position}
+
+             Analysis Data for {ticker}:
+             {indicators}
+
+             Respond only with the investment signal as a JSON object in the following format:
+             {{
+                "signal": "buy" | "sell" | "hold",
+                "confidence": float (0-100),
+                "reasoning": "string"
+             }}
+             """),
+            ]
+        )
+        prompt = prompt.invoke(
+            {
+                "ticker": ticker,
+                "indicators": json.dumps(ben_graham_analysis[ticker], indent=2),
+                "current_position": current_position,
+            }
+        )
+
+        model = get_model_by_name("anthropic/claude-3.5-sonnet")
+        analysis = model.invoke(prompt, temperature=0.0)
+        analysis = json.loads(analysis.content)
+        ben_graham_analysis[ticker]["ben_graham_analysis"] = analysis
+
+    agent_log.info("ben_graham_agent", f"Done", {})
+    message = HumanMessage(
+        content=json.dumps(ben_graham_analysis), user="ben_graham_agent"
+    )
+    return {
+        "messages": [message],
+        "data": {"ben_graham_analysis": ben_graham_analysis},
+    }
+
+
+def bill_ackman_agent(state: AgentState) -> AgentState:
+    data = state["data"]
+    tickers = data["tickers"]
+    market = data["market"]
+
+    bill_ackman_analysis = {}
+    reasoning = []
+
+    for ticker in tickers:
+        agent_log.info(
+            "bill_ackman_agent",
+            f"Beginning Bill Ackman analysis",
+            {"ticker": ticker},
+        )
+        bill_ackman_analysis[ticker] = {"indicators": {}}
+
+        # revenue, operating margin, debt to equity, free cash flow, total assets, total liabilities, outstanding shares
+        market_cap = data["fundamental_analysis"][ticker]["market_info"]["market_cap"]
+        revenue = data["fundamental_analysis"][ticker]["market_info"]["revenue"]
+        operating_margin = data["fundamental_analysis"][ticker]["market_info"]["operating_margin"]
+        debt_to_equity = data["fundamental_analysis"][ticker]["market_info"]["debt_to_equity"]
+        free_cash_flow = data["fundamental_analysis"][ticker]["market_info"]["free_cash_flow"]
+        total_assets = data["fundamental_analysis"][ticker]["market_info"]["total_assets"]
+        total_liabilities = data["fundamental_analysis"][ticker]["market_info"]["total_liabilities"]
+        outstanding_shares = data["fundamental_analysis"][ticker]["market_info"]["outstanding_shares"]
+
+        score = 0
+        max_score = 14
+
+        five_year_data = yf.Ticker(ticker).info
+        # did revenue grow in the last 5 years?
+        revenue_growth = five_year_data["revenueGrowth"]
+
+        if revenue_growth > 0.5:
+            score += 2
+            reasoning.append(f"Revenue growth of {revenue_growth} is above 50% over the period.")
+        else:
+            score += 1
+            reasoning.append(f"Revenue growth of {revenue_growth} is positive but below 50% over the period.")
+
+        # did operating margin and free cash flow grow in the last 5 years?
+        # did the majority of operating margins remain above 15%?
+        operating_margin_growth = five_year_data["operatingMargins"]
+        if operating_margin_growth > 0.15:
+            score += 2
+            reasoning.append(f"Operating margin growth of {operating_margin_growth} is above 15% over the period.")
+        else:
+            reasoning.append(f"Operating margin growth of {operating_margin_growth} is positive but below 15% over the period.")
+
+        # is return on equity high?
+        return_on_equity = five_year_data["returnOnEquity"]
+        if return_on_equity > 0.15:
+            score += 2
+            reasoning.append(f"Return on equity of {return_on_equity} is above 15%.")
+        elif return_on_equity > 0:
+            reasoning.append(f"Return on equity of {return_on_equity} is positive but below 15%.")
+        else:
+            reasoning.append(f"ROE data not available.")
+
+        # is the company's leverage improving?
+        debt_to_equity = five_year_data["debtToEquity"]
+        below_one = debt_to_equity < 1
+        if below_one:
+            score += 2
+            reasoning.append(f"Debt to equity ratio of {debt_to_equity} is below 1.")
+        else:
+            reasoning.append(f"Debt to equity ratio of {debt_to_equity} is above 1 or not improving.")
+
+        liab_to_assets = data["fundamental_analysis"][ticker]["market_info"]["total_debt"] / data["fundamental_analysis"][ticker]["market_info"]["total_assets"]
+        below_fifty = liab_to_assets < 0.5
+        if below_fifty:
+            score += 2
+            reasoning.append(f"Liabilities to assets ratio of {liab_to_assets} is below 50%.")
+        else:
+            reasoning.append(f"Liabilities to assets ratio of {liab_to_assets} is above 50% or not improving.")
+
+        # valuation metrics
+        fcf = five_year_data["freeCashflow"]
+
+        # naive growth model
+        growth_rate = 0.06
+        discount_rate = 0.10
+        terminal_multiple = 15
+        projection_years = 5
+
+        if fcf <= 0:
+            bill_ackman_analysis[ticker]["bill_ackman_analysis"] = {
+                "score": 0,
+                "signal": "sell",
+                "confidence": 1,
+                "reasoning": "Free cash flow is negative.",
+            }
+            continue
+
+        present_value = 0
+        for year in range(1, projection_years + 1):
+            fcf_estimate = fcf * (1 + growth_rate) ** year
+            pv = fcf_estimate / (1 + discount_rate) ** year
+            present_value += pv
+
+        terminal_value = (fcf * (1 + growth_rate) ** projection_years * terminal_multiple) / ((1 + discount_rate - growth_rate) ** projection_years)
+        intrinsic_value = present_value + terminal_value    
+        margin_of_safety = (intrinsic_value - market_cap) / market_cap
+
+        if margin_of_safety > 0.3:
+            score += 3
+            reasoning.append(f"Margin of safety of {margin_of_safety} is above 30%.")
+        elif margin_of_safety > 0.1:
+            score += 1
+            reasoning.append(f"Margin of safety of {margin_of_safety} is above 10%.")
+        else:
+            reasoning.append(f"Margin of safety of {margin_of_safety} is below 10%.")
+
+        if score >= 0.7 * max_score:
+            signal = "buy"
+            confidence = score / max_score
+            reasoning.append("The company is a strong buy based on fundamental analysis.")
+        elif score <= 0.3 * max_score:
+            signal = "sell"
+            confidence = 1 - (score / max_score)
+            reasoning.append("The company is a strong sell based on fundamental analysis.")
+        else:
+            signal = "hold"
+            confidence = 0.5
+            reasoning.append("The company is a hold based on fundamental analysis.")
+
+        bill_ackman_analysis[ticker]["indicators"] = {
+            "market_cap": market_cap,
+            "revenue": revenue,
+            "operating_margin": operating_margin,
+            "free_cash_flow": free_cash_flow,
+            "total_assets": total_assets,
+            "total_liabilities": total_liabilities,
+            "outstanding_shares": outstanding_shares,
+            "revenue_growth": revenue_growth,
+            "operating_margin_growth": operating_margin_growth,
+            "return_on_equity": return_on_equity,
+            "debt_to_equity": debt_to_equity,
+            "liabilities_to_assets": liab_to_assets,
+            "margin_of_safety": margin_of_safety,
+            "score": score,
+            "confidence": confidence,
+            "reasoning": reasoning,
+        }
+
+        # ai time
+        agent_log.info("bill_ackman_agent", f"Generating AIanalysis", {"ticker": ticker})
+        prompt = ChatPromptTemplate.from_messages([
+            ("system", """You are a Bill Ackman AI agent, making investment decisions using his principles:
+
+            1. Seek high-quality businesses with durable competitive advantages (moats).
+            2. Prioritize consistent free cash flow and growth potential.
+            3. Advocate for strong financial discipline (reasonable leverage, efficient capital allocation).
+            4. Valuation matters: target intrinsic value and margin of safety.
+            5. Invest with high conviction in a concentrated portfolio for the long term.
+            6. Potential activist approach if management or operational improvements can unlock value.
+            
+            Rules:
+            - Evaluate brand strength, market position, or other moats.
+            - Check free cash flow generation, stable or growing earnings.
+            - Analyze balance sheet health (reasonable debt, good ROE).
+            - Buy at a discount to intrinsic value; higher discount => stronger conviction.
+            - Engage if management is suboptimal or if there's a path for strategic improvements.
+            - Provide a rational, data-driven recommendation (bullish, bearish, or neutral)."""),
+            ("user", """Based on the following analysis, create an Ackman-style investment signal.
+
+            Current Position for {ticker}: {current_position}
+
+            Analysis Data for {ticker}:
+            {analysis_data}
+
+            Return the trading signal in this JSON format:
+            {{
+              "signal": "bullish/bearish/neutral",
+              "confidence": float (0-100),
+              "reasoning": "string"
+            }}
+            """),
+        ])
+        prompt = prompt.invoke({
+            "ticker": ticker,
+            "current_position": data["portfolio"]["positions"][ticker]["long"],
+            "analysis_data": bill_ackman_analysis[ticker],
+        })
+
+        model = get_model_by_name("anthropic/claude-3.5-sonnet")
+        analysis = model.invoke(prompt, temperature=0.0)
+        analysis = json.loads(analysis.content)
+        bill_ackman_analysis[ticker]["bill_ackman_analysis"] = analysis
+
+    agent_log.info("bill_ackman_agent", f"Done", {})
+    message = HumanMessage(
+        content=json.dumps(bill_ackman_analysis), user="bill_ackman_agent"
+    )
+    return {
+        "messages": [message],
+        "data": {"bill_ackman_analysis": bill_ackman_analysis},
+    }
+        
+        
+def technical_analysis_agent(state: AgentState) -> AgentState:
+    data = state["data"]
+    tickers = data["tickers"]
+    market = data["market"]
+
+    technical_analysis = {}
+
+    for ticker in tickers:
+        agent_log.info(
+            "technical_analysis_agent",
+            f"Beginning technical analysis",
+            {"ticker": ticker},
+        )
+
+        technical_analysis[ticker] = {"indicators": {}}
+        historical_data = get_historical_data(
+            ticker, market, TimeFrame.Day, "2024-01-01", "2025-02-16"
+        )
+
+        ema_8 = ta_ema(historical_data, 8)
+        ema_21 = ta_ema(historical_data, 21)
+        ema_55 = ta_ema(historical_data, 55)
+        adx = ta_adx(historical_data, 14)
+
+        short_trend = ema_8 > ema_21
+        medium_trend = ema_21 > ema_55
+        trend_strength = adx.iloc[-1] / 100.0
+
+        if short_trend.iloc[-1] and medium_trend.iloc[-1]:
+            signal = "buy"
+            confidence = trend_strength
+        elif not short_trend.iloc[-1] and not medium_trend.iloc[-1]:
+            signal = "sell"
+            confidence = trend_strength
+        else:
+            signal = "hold"
+            confidence = 0.5
+
+        technical_analysis[ticker]["trend_signals"] = {
+            "short_trend": bool(short_trend.iloc[-1]),
+            "medium_trend": bool(medium_trend.iloc[-1]),
+            "signal": signal,
+            "confidence": float(confidence),
+        }
+
+        ma_50 = historical_data["close"].rolling(window=50).mean()
+        std_50 = historical_data["close"].rolling(window=50).std()
+        z_score = (historical_data["close"] - ma_50) / std_50
+
+        bb_upper, bb_lower = ta_bollinger_bands(historical_data, 20, 2)
+        rsi_14 = ta_rsi(historical_data, 14)
+        rsi_28 = ta_rsi(historical_data, 28)
+
+        price_vs_bb = (historical_data["close"].iloc[-1] - bb_lower.iloc[-1]) / (bb_upper.iloc[-1] - bb_lower.iloc[-1])
+
+        if z_score.iloc[-1] < -2 and price_vs_bb < 0.2:
+            signal = "sell"
+            confidence = min(abs(z_score.iloc[-1]) / 4, 1,0)
+        elif z_score.iloc[-1] > 2 and price_vs_bb > 0.8:
+            signal = "buy"
+            confidence = min(abs(z_score.iloc[-1]) / 4, 1,0)
+        else:
+            signal = "hold"
+            confidence = 0.5
+
+        technical_analysis[ticker]["mean_reversion_signals"] = {
+            "z_score": float(z_score.iloc[-1]),
+            "price_vs_bb": float(price_vs_bb),
+            "bb_upper": float(bb_upper.iloc[-1]),
+            "bb_lower": float(bb_lower.iloc[-1]),
+            "rsi_14": float(rsi_14.iloc[-1]),
+            "rsi_28": float(rsi_28.iloc[-1]),
+            "signal": signal,
+            "confidence": float(confidence),
+        }
+
+        returns = historical_data["close"].pct_change()
+        mom_1m = returns.rolling(window=21).sum()
+        mom_3m = returns.rolling(window=63).sum()
+        mom_6m = returns.rolling(window=126).sum()
+
+        volume_ma = historical_data["volume"].rolling(window=20).mean()
+        volume_momentum = historical_data["volume"] / volume_ma
+        momentum_score = (0.4 * mom_1m + 0.3 * mom_3m + 0.3 * mom_6m).iloc[-1]
+        volume_confirmation = volume_momentum.iloc[-1] > 1.0
+
+        if momentum_score > 0.05 and volume_confirmation:
+            signal = "buy"
+            confidence = min(abs(momentum_score) * 5, 1.0)
+        elif momentum_score < -0.05 and volume_confirmation:
+            signal = "sell"
+            confidence = min(abs(momentum_score) * 5, 1.0)
+        else:
+            signal = "hold"
+            confidence = 0.5
+
+        technical_analysis[ticker]["momentum_signals"] = {
+            "mom_1m": float(mom_1m.iloc[-1]),
+            "mom_3m": float(mom_3m.iloc[-1]),
+            "mom_6m": float(mom_6m.iloc[-1]),
+            "volume_ma": float(volume_ma.iloc[-1]),
+            "volume_momentum": float(volume_momentum.iloc[-1]),
+            "momentum_score": float(momentum_score),
+            "volume_confirmation": bool(volume_confirmation),
+            "signal": signal,
+            "confidence": float(confidence),
+        }
+
+        hist_vol = returns.rolling(21).std() * math.sqrt(252)
+        vol_ma = hist_vol.rolling(window=63).mean()
+        vol_regime = hist_vol / vol_ma
+        vol_z_score = (hist_vol - vol_ma) / hist_vol.rolling(window=63).std()
+
+        atr = historical_data["high"].rolling(window=14).max() - historical_data["low"].rolling(window=14).min()
+        atr_ratio = atr / historical_data["close"]
+
+        current_vol_regime = vol_regime.iloc[-1]
+        vol_z = vol_z_score.iloc[-1]
+
+        if current_vol_regime < 0.8 and vol_z < -1.5:
+            signal = "sell"
+            confidence = min(abs(vol_z) / 3, 1.0)
+        elif current_vol_regime > 1.2 and vol_z > 1.5:
+            signal = "buy"
+            confidence = min(abs(vol_z) / 3, 1.0)
+        else:
+            signal = "hold"
+            confidence = 0.5
+
+        technical_analysis[ticker]["volatility_signals"] = {
+            "current_vol_regime": float(current_vol_regime),
+            "vol_z": float(vol_z),
+            "atr_ratio": float(atr_ratio.iloc[-1]),
+            "signal": signal,
+            "confidence": float(confidence),
+        }
+
+        skew = returns.rolling(window=63).skew()
+        kurt = returns.rolling(window=63).kurt()
+
+        lags = range(2, 20)
+        tau = [max(1e-8, np.sqrt(np.std(np.subtract(returns[i:], returns[:-i])))) for i in lags]
+
+        try:
+            reg = np.polyfit(np.log(lags), np.log(tau), 1)
+            hurst = reg[0]
+        except np.linalg.LinAlgError:
+            hurst = 0.5
+
+        if hurst < 0.4 and skew.iloc[-1] > 1:
+            signal = "buy"
+            confidence = (0.5 - hurst) * 2
+        elif hurst < 0.4 and skew.iloc[-1] < -1:
+            signal = "buy"
+            confidence = (0.5 - hurst) * 2
+        else:
+            signal = "hold"
+            confidence = 0.5
+
+        technical_analysis[ticker]["statistical_arbitrage_signals"] = {
+            "hurst": float(hurst),
+            "skew": float(skew.iloc[-1]),
+            "kurt": float(kurt.iloc[-1]),
+            "signal": signal,
+            "confidence": float(confidence),
+        }
+
+        # Generate AI analysis
+        agent_log.info(
+            "technical_analysis_agent", f"Performing AI analysis", {"ticker": ticker}
+        )
+        current_position = data["portfolio"]["positions"][ticker]["long"]
+        prompt = ChatPromptTemplate.from_messages(
+            [
+                ("system",
+                 """You are a technical analysis AI agent, making investment decisions using technical analysis:
+            1. Analyze trends and momentum
+            2. Evaluate volatility and risk
+            3. Consider statistical arbitrage opportunities
+            4. Make investment recommendations based on the analysis
+
+            Return a rational recommendation: bullish, bearish, or neutral, with a confidence level (0-100) and concise reasoning.
+            """),
+                ("user",
+                 """Based on the following data, create the investment signal as a technical analysis agent would:
+
+             Current Position for {ticker}: {current_position}
+
+             Analysis Data for {ticker}:
+             {indicators}
+
+             Respond only with the investment signal as a JSON object in the following format:
+             {{
+                "signal": "buy" | "sell" | "hold",
+                "confidence": float (0-100),
+                "reasoning": "string"
+             }}
+             """),
+            ]
+        )
+        prompt = prompt.invoke(
+            {
+                "ticker": ticker,
+                "indicators": json.dumps(technical_analysis[ticker], indent=2),
+                "current_position": current_position,
+            }
+        )
+
+        model = get_model_by_name("anthropic/claude-3.5-sonnet")
+        analysis = model.invoke(prompt, temperature=0.0)
+        analysis = json.loads(analysis.content)
+        technical_analysis[ticker]["technical_analysis"] = analysis
+
+    agent_log.info("technical_analysis_agent", f"Done", {})
+    message = HumanMessage(
+        content=json.dumps(technical_analysis), user="technical_analysis_agent"
+    )
+    return {
+        "messages": [message],
+        "data": {"technical_analysis": technical_analysis},
+    }
+
+
+def risk_assessment_agent(state: AgentState) -> AgentState:
+    data = state["data"]
+    tickers = data["tickers"]
+    market = data["market"]
+
+    risk_assessment = {}
+
+    for ticker in tickers:
+        agent_log.info(
+            "risk_assessment_agent",
+            f"Beginning risk assessment",
+            {"ticker": ticker},
+        )
+
+        risk_assessment[ticker] = {}
+        historical_data = get_historical_data(
+            ticker, market, TimeFrame.Day, "2024-01-01", "2025-02-16"
+        )
+
+        agent_log.info("risk_assessment_agent", f"Calculating position limits", {})
+        current_price = historical_data["close"].iloc[-1]
+        current_position_value = data["portfolio"]["positions"][ticker]["long"] * current_price
+        total_portfolio_value = data["portfolio"]["cash"] + sum(
+            position["long"] * get_ask_price(symbol, market)
+            for symbol, position in data["portfolio"]["positions"].items()
+        )
+        position_limit = total_portfolio_value * 0.2
+        remaining_position_size = position_limit - current_position_value
+        max_position_size = min(remaining_position_size, data["portfolio"]["cash"])
+
+        risk_assessment[ticker] = {
+            "remaining_position_size": float(remaining_position_size),
+            "current_price": float(current_price),
+            "reasoning": {
+                "portfolio_value": float(total_portfolio_value),
+                "current_position_value": float(current_position_value),
+                "position_limit": float(position_limit),
+                "remaining_limit": float(remaining_position_size),
+                "available_cash": float(data["portfolio"]["cash"]),
+            }
+        }
+
+    agent_log.info("risk_assessment_agent", f"Done", {})
+    message = HumanMessage(
+        content=json.dumps(risk_assessment), user="risk_assessment_agent"
+    )
+
+    return {
+        "messages": [message],
+        "data": {"risk_assessment": risk_assessment},
+    }
+
+
+def portfolio_decision_agent(state: AgentState) -> AgentState:
+    data = state["data"]
+    tickers = data["tickers"]
+    market = data["market"]
+    portfolio = data["portfolio"]
+    analyst_signals = data["risk_assessment"]
+    warren_buffett_analysis = data["warren_buffett_analysis"]
+    ben_graham_analysis = data["ben_graham_analysis"]
+    technical_analysis = data["technical_analysis"]
+    bill_ackman_analysis = data["bill_ackman_analysis"]
+
+    position_limits = {}
+    current_prices = {}
+    max_shares = {}
+    signals_by_ticker = {}
+
+    decisions = []
+
+    for ticker in tickers:
+        agent_log.info("portfolio_decision_agent", f"Processing {ticker}", {})
+
+        risk_data = analyst_signals[ticker]
+        position_limits[ticker] = risk_data["remaining_position_size"]
+        current_prices[ticker] = data["fundamental_analysis"][ticker]["market_info"]["current_price"]
+
+        if current_prices[ticker] > 0:
+            max_shares[ticker] = int(position_limits[ticker] / current_prices[ticker])
+        else:
+            max_shares[ticker] = 0
+
+        ticker_signals = {}
+        for agent, signals in [
+            ("warren_buffett_agent", warren_buffett_analysis),
+            ("ben_graham_agent", ben_graham_analysis),
+            ("bill_ackman_agent", bill_ackman_analysis),
+            ("technical_agent", technical_analysis),
+        ]:
+            ticker_signals[agent] = {
+                "signal": signals[ticker][agent.replace("_agent", "_analysis")]["signal"],
+                "confidence": signals[ticker][agent.replace("_agent", "_analysis")]["confidence"],
+                "reasoning": signals[ticker][agent.replace("_agent", "_analysis")].get("reasoning", ""),
+            }
+        signals_by_ticker[ticker] = ticker_signals
+
+        prompt = ChatPromptTemplate.from_messages(
+            [
+                ("system",
+                 """You are a portfolio manager making final trading decisions based on multiple tickers.
+
+              Trading Rules:
+              - For long positions:
+                * Only buy if you have available cash
+                * Only sell if you currently hold long shares of that ticker
+                * Sell quantity must be ≤ current long position shares
+                * Buy quantity must be ≤ max_shares for that ticker
+              
+              - The max_shares values are pre-calculated to respect position limits
+              - Consider both long and short opportunities based on signals
+              - Maintain appropriate risk management with both long and short exposure
+
+              Available Actions:
+              - "buy": Open or add to long position
+              - "sell": Close or reduce long position
+              - "hold": No action
+
+              Inputs:
+              - signals_by_ticker: dictionary of ticker → signals
+              - max_shares: maximum shares allowed per ticker
+              - portfolio_cash: current cash in portfolio
+              - portfolio_positions: current positions (both long and short)
+              - current_prices: current prices for each ticker
+              - margin_requirement: current margin requirement for short positions
+                 """),
+                ("user",
+                 """Based on the team's analysis, make your trading decisions for each ticker.
+
+              Here are the signals by ticker:
+              {signals_by_ticker}
+
+              Current Prices:
+              {current_prices}
+
+              Maximum Shares Allowed For Purchases:
+              {max_shares}
+
+              Portfolio Cash: {portfolio_cash}
+              Current Positions: {portfolio_positions}
+              Current Margin Requirement: {margin_requirement}
+
+              Output strictly in JSON with the following structure:
+              {{
+                "decisions": {{
+                  "TICKER1": {{
+                    "action": "buy/sell/short/cover/hold",
+                    "quantity": integer,
+                    "confidence": float,
+                    "reasoning": "string"
+                  }},
+                  "TICKER2": {{
+                    ...
+                  }},
+                  ...
+                }}
+              }}
+              """),
+            ]
+        )
+        prompt = prompt.invoke(
+            {
+                "signals_by_ticker": json.dumps(signals_by_ticker),
+                "max_shares": json.dumps(max_shares),
+                "portfolio_cash": portfolio["cash"],
+                "portfolio_positions": json.dumps(portfolio["positions"]),
+                "current_prices": json.dumps(current_prices),
+                "margin_requirement": portfolio["margin_requirement"],
+            }
+        )
+        model = get_model_by_name("anthropic/claude-3.5-sonnet")
+        analysis = model.invoke(prompt, temperature=0.0)
+        analysis = json.loads(analysis.content)
+
+        decisions.append(PortfolioDecision(**analysis["decisions"][ticker]))
+        agent_log.info("portfolio_decision_agent", f"Decisions for {ticker}", {"decisions": decisions})
+
+    final_decisions = {}
+    for ticker, decision in zip(tickers, decisions):
+        final_decisions[ticker] = decision.model_dump()
+
+    agent_log.info("portfolio_decision_agent", f"Done", {"final_decisions": final_decisions})
+    return {
+        "messages": [HumanMessage(content=json.dumps(final_decisions), user="portfolio_decision_agent")],
+        "data": {
+            "portfolio_decisions": final_decisions
+        },
+    }
+
+
+def run_graph(graph: StateGraph, initial_state: AgentState) -> AgentState:
+    agent = graph.compile()
+    return agent.invoke(initial_state)
+
+
+def main():
+    agent_log.start()
+    # tickers = ["TSLA", "MOS", "IPI", "CAT", "JTAI", "CSCO", "WMT", "AMZN", "MMM", "CMP", "SMCI", "COIN", "GME", "INFA"]
+    tickers = ["TSLA", "CAT"]
+    portfolio = {
+        "cash": 10000,
+        "margin_requirement": 0.0,
+        "positions": {
+            ticker: {"long": 0, "short": 0, "long_cost_basis": 0, "short_cost_basis": 0}
+            for ticker in tickers
+        },
+        "realised_gains": {
+            ticker: {
+                "long": 0,
+                "short": 0,
+            }
+            for ticker in tickers
+        },
+    }
+    graph = StateGraph(AgentState)
+    graph.add_node("start_node", initial_state)
+    graph.add_edge(START, "start_node")
+
+    graph.add_node("fundamental_analysis_agent", fundamental_analysis_agent)
+    graph.add_edge("start_node", "fundamental_analysis_agent")
+
+    graph.add_node("technical_analysis_agent", technical_analysis_agent)
+    graph.add_edge("fundamental_analysis_agent", "technical_analysis_agent")
+
+    graph.add_node("warren_buffett_agent", warren_buffett_agent)
+    graph.add_edge("fundamental_analysis_agent", "warren_buffett_agent")
+
+    graph.add_node("ben_graham_agent", ben_graham_agent)
+    graph.add_edge("fundamental_analysis_agent", "ben_graham_agent")
+
+    graph.add_node("bill_ackman_agent", bill_ackman_agent)
+    graph.add_edge("fundamental_analysis_agent", "bill_ackman_agent")
+
+    graph.add_node("risk_assessment_agent", risk_assessment_agent)
+    graph.add_edge("technical_analysis_agent", "risk_assessment_agent")
+    graph.add_edge("warren_buffett_agent", "risk_assessment_agent")
+    graph.add_edge("ben_graham_agent", "risk_assessment_agent")
+    graph.add_edge("bill_ackman_agent", "risk_assessment_agent")
+
+    graph.add_node("portfolio_decision_agent", portfolio_decision_agent)
+    graph.add_edge("risk_assessment_agent", "portfolio_decision_agent")
+    
+    graph.add_edge("portfolio_decision_agent", END)
+
+    result = run_graph(
+        graph,
+        {
+            "messages": [HumanMessage(content="Hello, world!")],
+            "data": {
+                "tickers": tickers,
+                "market": "stock",
+                "portfolio": portfolio,
+            },
+        },
+    )
+    agent_log.info("main", "Done", {"result": result})
+
+    for ticker in tickers:
+        symbol = "🗠"
+        action = result["data"]["portfolio_decisions"][ticker]["action"]
+        if action == "buy":
+            symbol = "📈"
+            portfolio["positions"][ticker]["long"] += result["data"]["portfolio_decisions"][ticker]["quantity"]
+            portfolio["positions"][ticker]["long_cost_basis"] = (portfolio["positions"][ticker].get("long_cost_basis", 0) * portfolio["positions"][ticker]["long"] + result["data"]["fundamental_analysis"][ticker]["market_info"]["current_price"] * result["data"]["portfolio_decisions"][ticker]["quantity"]) / (portfolio["positions"][ticker]["long"] + result["data"]["portfolio_decisions"][ticker]["quantity"])
+            portfolio["cash"] -= result["data"]["fundamental_analysis"][ticker]["market_info"]["current_price"] * result["data"]["portfolio_decisions"][ticker]["quantity"]
+        elif action == "sell":
+            symbol = "📉"
+            if portfolio["positions"][ticker]["long"] > 0:
+                portfolio["positions"][ticker]["long"] -= result["data"]["portfolio_decisions"][ticker]["quantity"]
+                portfolio["cash"] += result["data"]["fundamental_analysis"][ticker]["market_info"]["current_price"] * result["data"]["portfolio_decisions"][ticker]["quantity"]
+
+            if portfolio["positions"][ticker]["long"] <= 0:
+                portfolio["positions"][ticker]["long"] = 0
+                portfolio["positions"][ticker]["long_cost_basis"] = 0
+
+        current_price = result["data"]["fundamental_analysis"][ticker]["market_info"]["current_price"]
+        quantity = result["data"]["portfolio_decisions"][ticker]["quantity"]
+        confidence = result["data"]["portfolio_decisions"][ticker]["confidence"]
+        reasoning = result["data"]["portfolio_decisions"][ticker]["reasoning"]
+        realised_gains = current_price - portfolio["positions"][ticker]["long_cost_basis"]
+
+        if confidence < 1:
+            confidence = confidence * 100
+
+        if realised_gains > 0:
+            portfolio["realised_gains"][ticker]["long"] += realised_gains
+        else:
+            portfolio["realised_gains"][ticker]["short"] += realised_gains
+
+        agent_log.info(
+            ticker,
+            symbol + " " + str(action) + "\t" +
+            str(current_price) + "\t" +
+            str(quantity) + "\t" +
+            str(confidence) + "\t" +
+            reasoning[:100] + "...",
+            {
+                "ticker": ticker,
+                "action": action,
+                "current_price": current_price,
+                "quantity": quantity,
+                "confidence": confidence,
+                "reasoning": reasoning,
+                "realised_gains": realised_gains,
+            }
+        )
+
+    agent_log.close()
+    print(json.dumps({ symbol: portfolio["positions"][symbol] for symbol in portfolio["positions"] }, indent=4))
+
+
+if __name__ == "__main__":
+    main()

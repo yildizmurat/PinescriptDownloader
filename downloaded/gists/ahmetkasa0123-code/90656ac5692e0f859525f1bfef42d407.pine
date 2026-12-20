@@ -1,0 +1,570 @@
+import os
+import re
+import time
+import json
+import logging
+from tvDatafeed import TvDatafeed, Interval
+import pandas as pd
+import pandas_ta as ta
+import numpy as np
+import firebase_admin
+from firebase_admin import credentials, firestore, messaging
+from datetime import datetime, timezone
+
+# Veritabanı (Firestore) fonksiyonlarımızı içe aktarıyoruz
+from database import get_all_active_alerts, deactivate_alert
+
+# Logging yapılandırması
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+# TvDatafeed instance (anonymous login)
+tv = TvDatafeed()
+
+FIREBASE_KEY = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'serviceAccountKey2.json')
+
+# Firebase Admin SDK Başlatma (Bildirim göndermek için ayrı bir app)
+msg_app = None
+try:
+    if os.path.exists(FIREBASE_KEY):
+        cred = credentials.Certificate(FIREBASE_KEY)
+        try:
+            msg_app = firebase_admin.get_app('msg_app')
+        except ValueError:
+            msg_app = firebase_admin.initialize_app(cred, name='msg_app')
+        logging.info("Firebase Admin SDK (Messaging) başarıyla başlatıldı.")
+    else:
+        logging.error(f"Firebase key bulunamadı: {FIREBASE_KEY}")
+except Exception as e:
+    logging.error(f"Firebase başlatma hatası: {e}")
+
+def send_push_notification(token, title, body):
+    try:
+        message = messaging.Message(
+            notification=messaging.Notification(title=title, body=body),
+            apns=messaging.APNSConfig(
+                payload=messaging.APNSPayload(
+                    aps=messaging.Aps(sound="default", badge=1)
+                )
+            ),
+            android=messaging.AndroidConfig(
+                notification=messaging.AndroidNotification(sound="default"),
+                priority="high",
+            ),
+            token=token,
+        )
+        response = messaging.send(message, app=msg_app)
+        logging.info(f"Bildirim gönderildi. Yanıt: {response}")
+    except Exception as e:
+        logging.error(f"Bildirim gönderme hatası: {e}")
+
+
+# ─────────────────────────────────────────────────────────────
+#  DİNAMİK İNDİKATÖR HESAPLAMA
+#  Kural stringindeki EMA_7, SMA_33, RSI_21 gibi değişkenleri
+#  regex ile bulur ve sadece gerekli olanları hesaplar.
+# ─────────────────────────────────────────────────────────────
+
+def parse_required_indicators(rule_expression):
+    """
+    Kural stringini parse ederek hangi indikatör ve periyotların
+    hesaplanması gerektiğini belirler.
+    
+    Örnek: "EMA_7 > EMA_33 AND RSI_21 < 70"
+    Döndürür: {'EMA': [7, 33], 'RSI': [21]}
+    """
+    indicators = {}
+    
+    # İndikatör pattern'lerini bul (Periyot gerektirenler)
+    for match in re.finditer(r'(EMA|SMA|RSI|BBANDS_UPPER|BBANDS_LOWER|BBANDS_MID|ADX|SUPERTREND|STOCH_K|STOCH_D|STOCHRSI_K|STOCHRSI_D|CCI|MFI|ATR)_(\d+)', rule_expression):
+        ind_type = match.group(1)
+        period = int(match.group(2))
+        if ind_type not in indicators:
+            indicators[ind_type] = set()
+        indicators[ind_type].add(period)
+    
+    # MACD bileşenlerini kontrol et (sabit 12,26,9 periyotları)
+    if any(x in rule_expression for x in ['MACD_LINE', 'MACD_HIST', 'MACD_SIGNAL']):
+        indicators['MACD'] = {0}  # periyot irrelevant, sadece varlığını işaretle
+    
+    # Sabit İndikatörler (Periyotsuz)
+    for fixed_ind in ['PRICE', 'VOLUME', 'VWAP', 'PSAR']:
+        if fixed_ind in rule_expression:
+            indicators[fixed_ind] = {0}
+    
+    # CROSS_ABOVE / CROSS_BELOW kontrolü
+    has_cross = 'CROSS_ABOVE' in rule_expression or 'CROSS_BELOW' in rule_expression
+    
+    return indicators, has_cross
+
+
+def calculate_dynamic_indicators(df, rule_expression):
+    """
+    Kural stringine göre sadece gerekli indikatörleri dinamik olarak hesaplar.
+    Herhangi bir periyot desteklenir (EMA_7, EMA_33, RSI_21 vb.)
+    
+    Geriye context sözlüğü döndürür (hem son mum hem önceki mum değerleri).
+    """
+    if df is None or len(df) < 50:
+        return None
+    
+    indicators, has_cross = parse_required_indicators(rule_expression)
+    context = {}
+    
+    try:
+        last_row = df.iloc[-1]
+        prev_row = df.iloc[-2] if len(df) > 1 else last_row
+        
+        # Değerleri güvenli bir şekilde float'a çeviren ve yuvarlayan yardımcı fonksiyon
+        def safe_float(val):
+            if isinstance(val, pd.Series):
+                return round(float(val.iloc[0]), 4)
+            return round(float(val), 4)
+
+        # PRICE
+        context['PRICE'] = safe_float(last_row['Close'])
+        context['PREV_PRICE'] = safe_float(prev_row['Close'])
+        
+        # VOLUME
+        if 'VOLUME' in indicators:
+            context['VOLUME'] = safe_float(last_row.get('Volume', 0))
+        
+        # EMA - her istenilen periyot için hesapla
+        if 'EMA' in indicators:
+            for period in indicators['EMA']:
+                col_name = f'EMA_{period}'
+                df[col_name] = ta.ema(df['Close'], length=period)
+                context[col_name] = float(df[col_name].iloc[-1]) if pd.notna(df[col_name].iloc[-1]) else 0
+                if has_cross:
+                    context[f'PREV_{col_name}'] = float(df[col_name].iloc[-2]) if len(df) > 1 and pd.notna(df[col_name].iloc[-2]) else 0
+        
+        # SMA - her istenilen periyot için hesapla
+        if 'SMA' in indicators:
+            for period in indicators['SMA']:
+                col_name = f'SMA_{period}'
+                df[col_name] = ta.sma(df['Close'], length=period)
+                context[col_name] = float(df[col_name].iloc[-1]) if pd.notna(df[col_name].iloc[-1]) else 0
+                if has_cross:
+                    context[f'PREV_{col_name}'] = float(df[col_name].iloc[-2]) if len(df) > 1 and pd.notna(df[col_name].iloc[-2]) else 0
+        
+        # RSI - her istenilen periyot için hesapla
+        if 'RSI' in indicators:
+            for period in indicators['RSI']:
+                col_name = f'RSI_{period}'
+                df[col_name] = ta.rsi(df['Close'], length=period)
+                context[col_name] = float(df[col_name].iloc[-1]) if pd.notna(df[col_name].iloc[-1]) else 0
+                if has_cross:
+                    context[f'PREV_{col_name}'] = float(df[col_name].iloc[-2]) if len(df) > 1 and pd.notna(df[col_name].iloc[-2]) else 0
+        
+        # MACD (sabit 12, 26, 9)
+        if 'MACD' in indicators:
+            macd = ta.macd(df['Close'])
+            if macd is not None and not macd.empty:
+                context['MACD_LINE'] = float(macd.iloc[-1, 0]) if pd.notna(macd.iloc[-1, 0]) else 0
+                context['MACD_HIST'] = float(macd.iloc[-1, 1]) if pd.notna(macd.iloc[-1, 1]) else 0
+                context['MACD_SIGNAL'] = float(macd.iloc[-1, 2]) if pd.notna(macd.iloc[-1, 2]) else 0
+                if has_cross:
+                    context['PREV_MACD_LINE'] = float(macd.iloc[-2, 0]) if len(macd) > 1 and pd.notna(macd.iloc[-2, 0]) else 0
+                    context['PREV_MACD_SIGNAL'] = float(macd.iloc[-2, 2]) if len(macd) > 1 and pd.notna(macd.iloc[-2, 2]) else 0
+        
+        # Bollinger Bands - her istenilen periyot için hesapla
+        for bb_type in ['BBANDS_UPPER', 'BBANDS_LOWER', 'BBANDS_MID']:
+            if bb_type in indicators:
+                for period in indicators[bb_type]:
+                    bbands = ta.bbands(df['Close'], length=period)
+                    if bbands is not None and not bbands.empty:
+                        if 'UPPER' in bb_type:
+                            context[f'{bb_type}_{period}'] = float(bbands.iloc[-1, 2]) if pd.notna(bbands.iloc[-1, 2]) else 0
+                        elif 'LOWER' in bb_type:
+                            context[f'{bb_type}_{period}'] = float(bbands.iloc[-1, 0]) if pd.notna(bbands.iloc[-1, 0]) else 0
+                        elif 'MID' in bb_type:
+                            context[f'{bb_type}_{period}'] = float(bbands.iloc[-1, 1]) if pd.notna(bbands.iloc[-1, 1]) else 0
+        
+        # ADX
+        if 'ADX' in indicators:
+            for period in indicators['ADX']:
+                adx = ta.adx(df['High'], df['Low'], df['Close'], length=period)
+                if adx is not None and not adx.empty:
+                    col = f'ADX_{period}'
+                    context[col] = float(adx.iloc[-1, 0]) if pd.notna(adx.iloc[-1, 0]) else 0
+                    if has_cross and len(adx) > 1: context[f'PREV_{col}'] = float(adx.iloc[-2, 0]) if pd.notna(adx.iloc[-2, 0]) else 0
+
+        # STOCH
+        if 'STOCH_K' in indicators or 'STOCH_D' in indicators:
+            periods = indicators.get('STOCH_K', set()).union(indicators.get('STOCH_D', set()))
+            for period in periods:
+                stoch = ta.stoch(df['High'], df['Low'], df['Close'], k=period)
+                if stoch is not None and not stoch.empty:
+                    if period in indicators.get('STOCH_K', set()):
+                        col = f'STOCH_K_{period}'
+                        context[col] = float(stoch.iloc[-1, 0]) if pd.notna(stoch.iloc[-1, 0]) else 0
+                        if has_cross and len(stoch)>1: context[f'PREV_{col}'] = float(stoch.iloc[-2, 0]) if pd.notna(stoch.iloc[-2, 0]) else 0
+                    if period in indicators.get('STOCH_D', set()):
+                        col = f'STOCH_D_{period}'
+                        context[col] = float(stoch.iloc[-1, 1]) if pd.notna(stoch.iloc[-1, 1]) else 0
+                        if has_cross and len(stoch)>1: context[f'PREV_{col}'] = float(stoch.iloc[-2, 1]) if pd.notna(stoch.iloc[-2, 1]) else 0
+
+        # STOCHRSI
+        if 'STOCHRSI_K' in indicators or 'STOCHRSI_D' in indicators:
+            periods = indicators.get('STOCHRSI_K', set()).union(indicators.get('STOCHRSI_D', set()))
+            for period in periods:
+                stochrsi = ta.stochrsi(df['Close'], length=period)
+                if stochrsi is not None and not stochrsi.empty:
+                    if period in indicators.get('STOCHRSI_K', set()):
+                        col = f'STOCHRSI_K_{period}'
+                        context[col] = float(stochrsi.iloc[-1, 0]) if pd.notna(stochrsi.iloc[-1, 0]) else 0
+                        if has_cross and len(stochrsi)>1: context[f'PREV_{col}'] = float(stochrsi.iloc[-2, 0]) if pd.notna(stochrsi.iloc[-2, 0]) else 0
+                    if period in indicators.get('STOCHRSI_D', set()):
+                        col = f'STOCHRSI_D_{period}'
+                        context[col] = float(stochrsi.iloc[-1, 1]) if pd.notna(stochrsi.iloc[-1, 1]) else 0
+                        if has_cross and len(stochrsi)>1: context[f'PREV_{col}'] = float(stochrsi.iloc[-2, 1]) if pd.notna(stochrsi.iloc[-2, 1]) else 0
+
+        # CCI
+        if 'CCI' in indicators:
+            for period in indicators['CCI']:
+                cci = ta.cci(df['High'], df['Low'], df['Close'], length=period)
+                col = f'CCI_{period}'
+                context[col] = float(cci.iloc[-1]) if pd.notna(cci.iloc[-1]) else 0
+                if has_cross and len(cci)>1: context[f'PREV_{col}'] = float(cci.iloc[-2]) if pd.notna(cci.iloc[-2]) else 0
+
+        # MFI
+        if 'MFI' in indicators:
+            for period in indicators['MFI']:
+                mfi = ta.mfi(df['High'], df['Low'], df['Close'], df['Volume'], length=period)
+                if mfi is not None:
+                    col = f'MFI_{period}'
+                    context[col] = float(mfi.iloc[-1]) if pd.notna(mfi.iloc[-1]) else 0
+                    if has_cross and len(mfi)>1: context[f'PREV_{col}'] = float(mfi.iloc[-2]) if pd.notna(mfi.iloc[-2]) else 0
+
+        # ATR
+        if 'ATR' in indicators:
+            for period in indicators['ATR']:
+                atr = ta.atr(df['High'], df['Low'], df['Close'], length=period)
+                if atr is not None:
+                    col = f'ATR_{period}'
+                    context[col] = float(atr.iloc[-1]) if pd.notna(atr.iloc[-1]) else 0
+                    if has_cross and len(atr)>1: context[f'PREV_{col}'] = float(atr.iloc[-2]) if pd.notna(atr.iloc[-2]) else 0
+
+        # SUPERTREND
+        if 'SUPERTREND' in indicators:
+            for period in indicators['SUPERTREND']:
+                st = ta.supertrend(df['High'], df['Low'], df['Close'], length=period)
+                if st is not None and not st.empty:
+                    col = f'SUPERTREND_{period}'
+                    context[col] = float(st.iloc[-1, 0]) if pd.notna(st.iloc[-1, 0]) else 0
+                    if has_cross and len(st)>1: context[f'PREV_{col}'] = float(st.iloc[-2, 0]) if pd.notna(st.iloc[-2, 0]) else 0
+
+        # VWAP
+        if 'VWAP' in indicators:
+            vwap = ta.vwap(df['High'], df['Low'], df['Close'], df['Volume'])
+            if vwap is not None:
+                context['VWAP'] = float(vwap.iloc[-1]) if pd.notna(vwap.iloc[-1]) else 0
+                if has_cross and len(vwap)>1: context['PREV_VWAP'] = float(vwap.iloc[-2]) if pd.notna(vwap.iloc[-2]) else 0
+
+        # PSAR
+        if 'PSAR' in indicators:
+            psar = ta.psar(df['High'], df['Low'], df['Close'])
+            if psar is not None and not psar.empty:
+                # PSAR serisi long ve short olmak üzere genelde 4 kolon döner. İlk iki kolondan null olmayanı seçeriz.
+                psar_val = psar.iloc[:, 0].fillna(psar.iloc[:, 1])
+                context['PSAR'] = float(psar_val.iloc[-1]) if pd.notna(psar_val.iloc[-1]) else 0
+                if has_cross and len(psar_val)>1: context['PREV_PSAR'] = float(psar_val.iloc[-2]) if pd.notna(psar_val.iloc[-2]) else 0
+        
+        return context
+        
+    except Exception as e:
+        logging.error(f"Dinamik indikatör hesaplama hatası: {e}")
+        return None
+
+
+def resolve_cross_expression(rule_expression, context):
+    """
+    CROSS_ABOVE(A, B) ve CROSS_BELOW(A, B) ifadelerini çözümler.
+    
+    CROSS_ABOVE(EMA_7, EMA_33) → önceki mumda EMA_7 <= EMA_33 VE şimdiki mumda EMA_7 > EMA_33
+    CROSS_BELOW(EMA_7, EMA_33) → önceki mumda EMA_7 >= EMA_33 VE şimdiki mumda EMA_7 < EMA_33
+    """
+    resolved = rule_expression
+    
+    # CROSS_ABOVE(X, Y) pattern'ini bul ve çözümle
+    for match in re.finditer(r'CROSS_ABOVE\(\s*(\w+)\s*,\s*(\w+)\s*\)', rule_expression):
+        left, right = match.group(1), match.group(2)
+        prev_left = context.get(f'PREV_{left}', context.get(left, 0))
+        prev_right = context.get(f'PREV_{right}', context.get(right, 0))
+        curr_left = context.get(left, 0)
+        curr_right = context.get(right, 0)
+        
+        # Sayısal değeri doğrudan hesapla
+        result = (prev_left <= prev_right) and (curr_left > curr_right)
+        resolved = resolved.replace(match.group(0), str(result))
+    
+    # CROSS_BELOW(X, Y) pattern'ini bul ve çözümle
+    for match in re.finditer(r'CROSS_BELOW\(\s*(\w+)\s*,\s*(\w+)\s*\)', rule_expression):
+        left, right = match.group(1), match.group(2)
+        prev_left = context.get(f'PREV_{left}', context.get(left, 0))
+        prev_right = context.get(f'PREV_{right}', context.get(right, 0))
+        curr_left = context.get(left, 0)
+        curr_right = context.get(right, 0)
+        
+        result = (prev_left >= prev_right) and (curr_left < curr_right)
+        resolved = resolved.replace(match.group(0), str(result))
+    
+    return resolved
+
+
+def evaluate_strategy_rule(df, python_code):
+    """
+    STRATEGY: prefix'li kuralları çalıştırır.
+    PineScript'ten dönüştürülmüş Python kodunu exec ile çalıştırır.
+    
+    python_code formatı: "def check_1(df):\n    ..."
+    """
+    try:
+        # DataFrame sütunlarını küçük harfe çevir (strategy kodları lowercase bekler)
+        df_lower = df.copy()
+        df_lower.columns = [c.lower() for c in df_lower.columns]
+        
+        # Güvenli çalışma ortamı
+        safe_globals = {
+            "__builtins__": {},
+            "pd": pd,
+            "np": np,
+            "abs": abs,
+            "max": max,
+            "min": min,
+            "sum": sum,
+            "len": len,
+            "range": range,
+            "bool": bool,
+            "float": float,
+            "int": int,
+            "list": list,
+            "True": True,
+            "False": False,
+        }
+        safe_locals = {}
+        
+        exec(python_code, safe_globals, safe_locals)
+        
+        # check_1, check_2 gibi fonksiyonları bul
+        check_fn = None
+        for name, obj in safe_locals.items():
+            if callable(obj) and name.startswith('check'):
+                check_fn = obj
+                break
+        
+        if check_fn is None:
+            logging.error("Strategy kodunda check fonksiyonu bulunamadı.")
+            return False
+        
+        result = check_fn(df_lower)
+        return bool(result)
+        
+    except Exception as e:
+        logging.error(f"Strategy kodu çalıştırma hatası: {e}")
+        return False
+
+
+# ─────────────────────────────────────────────────────────────
+#  KURAL → TEMİZ TÜRKÇE ÇEVİRİCİ
+# ─────────────────────────────────────────────────────────────
+
+def _ind_tr(name):
+    """Tek bir indikatör/değişken adını okunabilir Türkçe'ye çevirir."""
+    tr_map = {
+        'PRICE'       : 'Fiyat',
+        'VOLUME'      : 'Hacim',
+        'VWAP'        : 'VWAP',
+        'PSAR'        : 'Parabolic SAR',
+        'MACD_LINE'   : 'MACD çizgisi',
+        'MACD_SIGNAL' : 'Sinyal çizgisi',
+        'MACD_HIST'   : 'MACD histogrami',
+    }
+    if name in tr_map:
+        return tr_map[name]
+    
+    m = re.match(r'(EMA|SMA|RSI|BBANDS_UPPER|BBANDS_LOWER|BBANDS_MID|ADX|SUPERTREND|STOCH_K|STOCH_D|STOCHRSI_K|STOCHRSI_D|CCI|MFI|ATR)_(\d+)$', name)
+    if m:
+        ind, period = m.group(1), m.group(2)
+        ind_tr = {
+            'EMA'         : 'EMA',
+            'SMA'         : 'SMA',
+            'RSI'         : 'RSI',
+            'BBANDS_UPPER': 'Bollinger Üst Band',
+            'BBANDS_LOWER': 'Bollinger Alt Band',
+            'BBANDS_MID'  : 'Bollinger Orta Band',
+            'ADX'         : 'ADX',
+            'SUPERTREND'  : 'SuperTrend',
+            'STOCH_K'     : 'Stochastic %K',
+            'STOCH_D'     : 'Stochastic %D',
+            'STOCHRSI_K'  : 'StochRSI %K',
+            'STOCHRSI_D'  : 'StochRSI %D',
+            'CCI'         : 'CCI',
+            'MFI'         : 'MFI (Para Akışı)',
+            'ATR'         : 'ATR',
+        }.get(ind, ind)
+        return f"{ind_tr}({period})"
+    return name
+
+
+def rule_to_turkish(rule_expr):
+    """
+    Teknik kural ifadesini temiz, anlaşılır Türkçeye çevirir.
+    Örn: CROSS_ABOVE(MACD_LINE, MACD_SIGNAL) → MACD çizgisi, Sinyal çizgisini yukarı kesti
+    """
+    r = rule_expr.strip()
+
+    # CROSS_ABOVE / CROSS_BELOW
+    m = re.match(r'CROSS_ABOVE\(\s*(\w+)\s*,\s*(\w+)\s*\)$', r)
+    if m:
+        return f"{_ind_tr(m.group(1))}, {_ind_tr(m.group(2))}'yi yukarı kesti"
+
+    m = re.match(r'CROSS_BELOW\(\s*(\w+)\s*,\s*(\w+)\s*\)$', r)
+    if m:
+        return f"{_ind_tr(m.group(1))}, {_ind_tr(m.group(2))}'yi aşağı kesti"
+
+    # Tek karşılaştırma: A > B, A < B, A >= B, A <= B
+    m = re.match(r'(\w+)\s*(>=|<=|>|<|==)\s*([\w.]+)$', r)
+    if m:
+        left, op, right = m.group(1), m.group(2), m.group(3)
+        right_tr = right if re.match(r'^[\d.]+$', right) else _ind_tr(right)
+        op_tr = {'>': 'üzerinde', '<': 'altında', '>=': 've üzerinde',
+                 '<=': 've altında', '==': 'eşit'}.get(op, op)
+        return f"{_ind_tr(left)}, {right_tr} seviyesinin {op_tr}"
+
+    # AND / OR bağlantılı ifadeler
+    if ' AND ' in r or ' OR ' in r:
+        parts = re.split(r'\s+AND\s+|\s+OR\s+', r)
+        connector = 've' if ' AND ' in r else 'veya'
+        return f" {connector} ".join(rule_to_turkish(p.strip()) for p in parts)
+
+    return "Belirlediğiniz koşul gerçekleşti"
+
+
+# ─────────────────────────────────────────────────────────────
+#  ANA İŞLEM FONKSİYONU
+# ─────────────────────────────────────────────────────────────
+
+def process_alerts():
+    logging.info("Alarm kontrolü başlatılıyor...")
+    alerts = get_all_active_alerts()
+    if not alerts:
+        logging.info("Aktif alarm bulunamadı.")
+        return
+
+    # Alarmları Symbol ve Timeframe'e göre grupla (Gereksiz veri çekimini önlemek için)
+    grouped_alerts = {}
+    for alert in alerts:
+        key = (alert['symbol'], alert['timeframe'])
+        if key not in grouped_alerts:
+            grouped_alerts[key] = []
+        grouped_alerts[key].append(alert)
+
+    # Her bir grup için veriyi çek ve alarmları test et
+    for (symbol, timeframe), group in grouped_alerts.items():
+        logging.info(f"Veri çekiliyor: {symbol} - {timeframe}")
+        
+        # TradingView uyumlu interval çevirisi
+        tv_interval = Interval.in_1_minute
+        if timeframe == '1G': tv_interval = Interval.in_daily
+        elif timeframe == '1H': tv_interval = Interval.in_1_hour
+        elif timeframe == '15m': tv_interval = Interval.in_15_minute
+        elif timeframe == '5m': tv_interval = Interval.in_5_minute
+        
+        # Sembol düzeltme ve Exchange belirleme
+        tv_symbol = symbol.strip().upper()
+        tv_exchange = "BIST"
+        
+        if tv_symbol.endswith('.IS'):
+            tv_symbol = tv_symbol.replace('.IS', '')
+        elif '-' in tv_symbol:
+            tv_symbol = tv_symbol.replace('-', '')
+            tv_exchange = "BINANCE"
+        elif '=' in tv_symbol:
+            if tv_symbol == 'GC=F':
+                tv_symbol = 'XAUUSD'
+                tv_exchange = 'OANDA'
+            else:
+                tv_symbol = tv_symbol.replace('=', '')
+        elif tv_symbol == 'GC=F':
+            tv_symbol = 'XAUUSD'
+            tv_exchange = 'OANDA'
+        elif not tv_symbol.endswith('.IS') and tv_exchange == 'BIST':
+            # Eski BIST formatı desteği (eğer sadece THYAO yazılmışsa)
+            if not ('-' in symbol or '=' in symbol):
+                pass # BIST olarak bırak, ama suffix ekleme. tvDatafeed'de THYAO BIST olarak geçer.
+        
+        try:
+            # En az 100 mum çekelim indikatörlerin doğru hesaplanması için
+            df = tv.get_hist(symbol=tv_symbol, exchange=tv_exchange, interval=tv_interval, n_bars=100)
+            
+            if df is None or df.empty:
+                logging.warning(f"Veri bulunamadı: {symbol} ({tv_exchange}:{tv_symbol})")
+                continue
+            
+            # Kolon isimlerini yfinance uyumlu hale getir (Open, High, Low, Close, Volume)
+            df.rename(columns={
+                'open': 'Open',
+                'high': 'High',
+                'low': 'Low',
+                'close': 'Close',
+                'volume': 'Volume'
+            }, inplace=True)
+            
+            # Bu grubun altındaki tüm alarmları test et
+            for alert in group:
+                rule_expr = alert['rule_expression']
+                
+                try:
+                    is_triggered = False
+                    
+                    # ── MOD 3: STRATEGY kuralı ──
+                    if rule_expr.startswith("STRATEGY:"):
+                        python_code = rule_expr[len("STRATEGY:"):]
+                        is_triggered = evaluate_strategy_rule(df, python_code)
+                    
+                    # ── MOD 1 & 2: Fiyat / İndikatör kuralı ──
+                    else:
+                        context = calculate_dynamic_indicators(df, rule_expr)
+                        if context is None:
+                            logging.warning(f"İndikatör hesaplanamadı: {symbol}")
+                            continue
+                        
+                        # CROSS ifadelerini çözümle
+                        resolved_rule = resolve_cross_expression(rule_expr, context)
+                        
+                        # AND / OR Python'da geçerli, doğrudan eval
+                        safe_dict = {"__builtins__": None}
+                        safe_dict.update(context)
+                        is_triggered = eval(resolved_rule, safe_dict)
+                    
+                    if is_triggered:
+                        logging.info(f"ALARM TETİKLENDİ: {symbol} için kural tetiklendi")
+                        
+                        # Bildirim mesajını oluştur
+                        raw_price = df.iloc[-1]['Close']
+                        price = float(raw_price.iloc[0]) if isinstance(raw_price, pd.Series) else float(raw_price)
+                        
+                        # Kısa ve okunabilir Türkçe bildirim mesajı
+                        clean_symbol = symbol.replace('.IS', '').replace('-USD', '/USD')
+                        if rule_expr.startswith("STRATEGY:"):
+                            title = f"🔔 {clean_symbol} — ProBorsa"
+                            body  = f"Strateji alarminiz tetiklendi!\nSon fiyat: {price:.2f} ₺"
+                        else:
+                            tr_condition = rule_to_turkish(rule_expr)
+                            title = f"🔔 {clean_symbol} — ProBorsa"
+                            body  = f"{tr_condition.capitalize()}.\nSon fiyat: {price:.2f} ₺"
+                        send_push_notification(alert['device_token'], title, body)
+                        # Sadece > < == gibi sürekli sağlanabilecek koşullarda alarmı kapat (Spam önleme)
+                        # Kesişim (CROSS) ve Strateji (STRATEGY) alarmları olay anlık olduğu için kapatılmaz.
+                        if not (rule_expr.startswith("STRATEGY:") or "CROSS_" in rule_expr):
+                            deactivate_alert(alert['id'])
+                        
+                except Exception as e:
+                    logging.error(f"Kural çözümlenemedi (Alarm ID: {alert.get('id', '?')}): {e}")
+
+        except Exception as e:
+            logging.error(f"Yahoo Finance hatası {symbol}: {e}")
+
+if __name__ == "__main__":
+    process_alerts()
+    logging.info("Alarm kontrol işlemi tamamlandı.")

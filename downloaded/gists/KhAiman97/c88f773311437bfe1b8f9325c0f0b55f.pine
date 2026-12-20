@@ -1,0 +1,1960 @@
+#LIS.py
+import customtkinter as ctk
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import threading
+import logging
+import datetime
+import sys
+import os
+import json
+import requests
+import urllib.parse
+import socket
+
+
+# Configure logging
+logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+
+# Default Webhook Configuration
+DEFAULT_WEBHOOK_URL = "https://n8n.yottatech.cloud/webhook/haematology"  # POST request with JSON body
+HEADLESS_MODE = False  # Set to True to run in background mode without GUI
+DEFAULT_MODE = "sniffer"  # Default mode: "sniffer" or "server"
+
+
+# Check for Scapy
+try:
+    from scapy.all import sniff, TCP, Raw, get_if_list, conf, IP
+except ImportError as e:
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror("Dependency Error", f"Failed to import Scapy: {e}\n\nRunning from executable might require hidden imports.")
+    except:
+        print("Scapy is not installed. Please run: pip install scapy")
+    sys.exit(1)
+
+
+class TCPStreamReassembler:
+    """
+    Reassembles fragmented TCP streams into complete MLLP-framed HL7 messages.
+    """
+    def __init__(self):
+        # Dictionary to store buffers per connection (src_ip:src_port -> dst_ip:dst_port)
+        self.streams = {}
+        # MLLP (HL7) Markers
+        self.MLLP_START = b'\x0b'
+        self.MLLP_END = b'\x1c\r'
+       
+        # ASTM Markers
+        self.ASTM_STX = b'\x02'
+        self.ASTM_ETX = b'\x03'
+        self.ASTM_ETB = b'\x17'
+        self.ASTM_EOT = b'\x04'
+        self.ASTM_ENQ = b'\x05'
+        self.ASTM_ACK = b'\x06'
+        self.ASTM_LF  = b'\x0A'
+        self.ASTM_CR  = b'\x0D'
+
+
+    def get_stream_key(self, src_ip, src_port, dst_ip, dst_port):
+        """Create a unique key for a TCP stream."""
+        return f"{src_ip}:{src_port}->{dst_ip}:{dst_port}"
+
+
+    def add_packet(self, src_ip, src_port, dst_ip, dst_port, payload, protocol="Auto-Detect"):
+        """
+        Add a TCP payload to the stream buffer.
+        Returns a list of complete messages if any are found.
+        Attempts to detect framing based on protocol.
+        """
+        stream_key = self.get_stream_key(src_ip, src_port, dst_ip, dst_port)
+
+
+        if stream_key not in self.streams:
+            self.streams[stream_key] = b''
+
+
+        self.streams[stream_key] += payload
+        buffer = self.streams[stream_key]
+        messages = []
+
+
+        # PROTOCOL DETECTION / HANDLING
+        is_astm = False
+        is_mllp = False
+
+
+        if protocol == "ASTM (E1381)" or (protocol == "Auto-Detect" and self.ASTM_STX in buffer):
+            is_astm = True
+        elif protocol == "HL7 (MLLP)" or (protocol == "Auto-Detect" and self.MLLP_START in buffer):
+            is_mllp = True
+       
+        # Default to whatever we found first or just try MLLP if unclear
+        if not is_astm and not is_mllp:
+             # Just wait for more data?
+             return []
+
+
+        if is_mllp:
+            while True:
+                start_idx = buffer.find(self.MLLP_START)
+                if start_idx == -1:
+                    # Keep last bytes just in case
+                    self.streams[stream_key] = buffer[-10:] if len(buffer) > 10 else buffer
+                    break
+
+
+                # Look for MLLP end marker after the start
+                end_idx = buffer.find(self.MLLP_END, start_idx)
+                if end_idx == -1:
+                    # Start found but no end yet, keep buffer from start marker
+                    self.streams[stream_key] = buffer[start_idx:]
+                    break
+
+
+                # Complete message found
+                message_end = end_idx + len(self.MLLP_END)
+                complete_message = buffer[start_idx:message_end]
+                messages.append(complete_message)
+
+
+                # Remove processed message from buffer
+                buffer = buffer[message_end:]
+
+
+        elif is_astm:
+            # ASTM Framing: <STX>...<ETX> or <ETB>
+            # Note: A real 'message' might be multiple frames, but for a sniffer, we often want to see each frame.
+            # However, for parsing, we might want to accumulate.
+            # For simplicity in this tool: treat each <STX>...<ETX/ETB><Chk><CR><LF> as a displayable "Packet/Message"
+           
+            while True:
+                start_idx = buffer.find(self.ASTM_STX)
+                if start_idx == -1:
+                    self.streams[stream_key] = buffer[-10:] if len(buffer) > 10 else buffer
+                    break
+               
+                # Check for ETX or ETB
+                etx_idx = buffer.find(self.ASTM_ETX, start_idx)
+                etb_idx = buffer.find(self.ASTM_ETB, start_idx)
+               
+                # Find the earliest terminator
+                end_marker_idx = -1
+                if etx_idx != -1 and etb_idx != -1:
+                    end_marker_idx = min(etx_idx, etb_idx)
+                elif etx_idx != -1:
+                    end_marker_idx = etx_idx
+                elif etb_idx != -1:
+                    end_marker_idx = etb_idx
+               
+                if end_marker_idx == -1:
+                    self.streams[stream_key] = buffer[start_idx:]
+                    break
+               
+                # Length of frame logic: STX...ETX + Checksum(2) + CR + LF
+                # This equals terminator index + 1 (len of ETX) + 2 (chk) + 2 (CRLF) = +5
+                # But let's be safe and look for CRLF after terminator
+               
+                crlf_idx = buffer.find(self.ASTM_CR + self.ASTM_LF, end_marker_idx)
+               
+                if crlf_idx == -1:
+                     # Maybe incomplete checkusm/crlf? Wait.
+                     self.streams[stream_key] = buffer[start_idx:]
+                     break
+
+
+                message_end = crlf_idx + 2
+                complete_message = buffer[start_idx:message_end]
+                messages.append(complete_message)
+               
+                buffer = buffer[message_end:]
+       
+        self.streams[stream_key] = buffer
+        return messages
+
+
+    def clear_stream(self, src_ip, src_port, dst_ip, dst_port):
+        """Clear buffer for a specific stream (e.g., when connection closes)."""
+        stream_key = self.get_stream_key(src_ip, src_port, dst_ip, dst_port)
+        if stream_key in self.streams:
+            del self.streams[stream_key]
+
+
+class HL7Parser:
+    """
+    HL7 Parser tailored for LabXpert (Mindray) Protocol V15.0.
+    """
+    def __init__(self):
+        self.FIELD_SEPARATOR = '|'
+        self.COMPONENT_SEPARATOR = '^'
+       
+    def remove_mllp(self, data):
+        """Removes MLLP framing characters."""
+        if isinstance(data, str):
+            return data.strip('\x0b\x1c\r\n')
+        return data
+
+
+    def parse_components(self, field):
+        """Splits a field into components (e.g., Code^Name^System)."""
+        return field.split(self.COMPONENT_SEPARATOR)
+
+
+    def parse(self, raw_data):
+        try:
+            clean_data = self.remove_mllp(raw_data)
+            segments = [s for s in clean_data.split('\r') if s.strip()]
+           
+            parsed_msg = {
+                "header": None,
+                "patient": None,
+                "orders": [],
+                "results": [],
+                "raw_segments": segments
+            }
+
+
+            current_order = None
+
+
+            for segment in segments:
+                fields = segment.split(self.FIELD_SEPARATOR)
+                seg_type = fields[0]
+
+
+                if seg_type == "MSH":
+                    # MSH-3: Sending App, MSH-4: Sending Fac, MSH-9: Msg Type, MSH-10: Ctrl ID
+                    parsed_msg["header"] = {
+                        "app": fields[2] if len(fields) > 2 else "",
+                        "facility": fields[3] if len(fields) > 3 else "",
+                        "type": fields[8] if len(fields) > 8 else "", # e.g. ORU^R01
+                        "control_id": fields[9] if len(fields) > 9 else "",
+                        "time": fields[6] if len(fields) > 6 else ""
+                    }
+                elif seg_type == "PID":
+                    # PID-3: Patient ID, PID-5: Name (Last^First^Middle)
+                    name_components = self.parse_components(fields[5]) if len(fields) > 5 else []
+                    patient_name = " ".join([n for n in name_components if n])
+                   
+                    parsed_msg["patient"] = {
+                        "id": fields[3] if len(fields) > 3 else "",
+                        "name": patient_name,
+                        "sex": fields[8] if len(fields) > 8 else "",
+                        "dob": fields[7] if len(fields) > 7 else ""
+                    }
+                elif seg_type == "OBR":
+                    # OBR-2: Placer # (LIS), OBR-3: Filler # (Analyzer/Sample ID)
+                    # OBR-4: Service ID (Code^Name^System)
+                    service_id_comps = self.parse_components(fields[4]) if len(fields) > 4 else []
+                    test_mode = service_id_comps[1] if len(service_id_comps) > 1 else (fields[4] if len(fields) > 4 else "")
+
+
+                    current_order = {
+                        "placer_num": fields[2] if len(fields) > 2 else "",
+                        "filler_num": fields[3] if len(fields) > 3 else "", # Usually Barcode/Sample ID
+                        "test_mode": test_mode,
+                        "time": fields[7] if len(fields) > 7 else "",
+                        "results": []
+                    }
+                    parsed_msg["orders"].append(current_order)
+                elif seg_type == "OBX":
+                    # OBX-3: Obs ID (Code^Name^System)
+                    # OBX-5: Value, OBX-6: Units, OBX-7: Range, OBX-8: Flag
+                    obs_id_comps = self.parse_components(fields[3]) if len(fields) > 3 else []
+                    test_name = obs_id_comps[1] if len(obs_id_comps) > 1 else (fields[3] if len(fields) > 3 else "")
+                    test_code = obs_id_comps[0] if len(obs_id_comps) > 0 else ""
+
+
+                    result = {
+                        "code": test_code,
+                        "test": test_name,
+                        "value": fields[5] if len(fields) > 5 else "",
+                        "units": fields[6] if len(fields) > 6 else "",
+                        "range": fields[7] if len(fields) > 7 else "",
+                        "flags": fields[8] if len(fields) > 8 else ""
+                    }
+                    # Attach to current order if exists, else add to generic results
+                    if current_order:
+                        current_order["results"].append(result)
+                    else:
+                        parsed_msg["results"].append(result)
+           
+            return parsed_msg
+        except Exception as e:
+            logger.error(f"Parsing error: {e}")
+            return {"error": str(e)}
+
+
+class PacketColumn:
+    def __init__(self, col_id, title, width, anchor="center"):
+        self.col_id = col_id
+        self.title = title
+        self.width = width
+        self.anchor = anchor
+
+
+class HL7Server:
+    """HL7 Server for receiving HL7 messages via TCP connection"""
+    def __init__(self, host='127.0.0.1', port=5100):
+        self.host = host
+        self.port = port
+        self.server_socket = None
+        self.running = False
+        self.callback = None
+        self.on_message_received = None
+
+    def start(self, callback, on_message_received=None):
+        """Start the HL7 server"""
+        self.callback = callback
+        self.on_message_received = on_message_received
+        self.running = True
+
+        try:
+            self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.server_socket.bind((self.host, self.port))
+            self.server_socket.listen(5)
+
+            self.callback(f"Server started on {self.host}:{self.port}")
+
+            # Start accepting connections in a separate thread
+            accept_thread = threading.Thread(target=self._accept_connections, daemon=True)
+            accept_thread.start()
+
+            return True
+        except Exception as e:
+            self.callback(f"Failed to start server: {str(e)}")
+            return False
+
+    def _accept_connections(self):
+        """Accept incoming connections"""
+        while self.running:
+            try:
+                self.server_socket.settimeout(1.0)
+                try:
+                    client_socket, address = self.server_socket.accept()
+                    self.callback(f"Connection from {address}")
+
+                    # Handle client in a separate thread
+                    client_thread = threading.Thread(
+                        target=self._handle_client,
+                        args=(client_socket, address),
+                        daemon=True
+                    )
+                    client_thread.start()
+                except socket.timeout:
+                    continue
+
+            except Exception as e:
+                if self.running:
+                    self.callback(f"Accept error: {str(e)}")
+
+    def _handle_client(self, client_socket, address):
+        """Handle client connection"""
+        try:
+            while self.running:
+                # Receive HL7 message (messages typically wrapped with <VT> and <FS><CR>)
+                data = client_socket.recv(4096)
+
+                if not data:
+                    break
+
+                # Decode the message
+                message = data.decode('utf-8', errors='ignore')
+
+                # Remove HL7 wrappers if present
+                message = message.strip('\x0b\x1c\x0d')
+
+                if message:
+                    self.callback(f"Message received from {address}")
+
+                    # Process message through callback
+                    if self.on_message_received:
+                        self.on_message_received(message, str(address))
+
+                    # Generate and send ACK
+                    ack_message = self._generate_ack(message)
+
+                    if ack_message:
+                        # Wrap ACK with HL7 delimiters
+                        wrapped_ack = f"\x0b{ack_message}\x1c\x0d"
+                        client_socket.send(wrapped_ack.encode('utf-8'))
+                        self.callback(f"ACK sent to {address}")
+
+        except Exception as e:
+            self.callback(f"Client handler error: {str(e)}")
+        finally:
+            client_socket.close()
+            self.callback(f"Connection closed: {address}")
+
+    def _generate_ack(self, message):
+        """Generate ACK message from received HL7 message"""
+        try:
+            # Extract MSH segment
+            lines = message.split('\r')
+            msh_line = None
+
+            for line in lines:
+                if line.startswith('MSH'):
+                    msh_line = line
+                    break
+
+            if not msh_line:
+                return None
+
+            # Parse MSH fields
+            fields = msh_line.split('|')
+
+            if len(fields) < 10:
+                return None
+
+            # Extract message control ID (field 10)
+            message_control_id = fields[9] if len(fields) > 9 else "000000"
+
+            # Extract sending/receiving applications and facilities
+            sending_app = fields[2] if len(fields) > 2 else ""
+            sending_facility = fields[3] if len(fields) > 3 else ""
+            receiving_app = fields[4] if len(fields) > 4 else ""
+            receiving_facility = fields[5] if len(fields) > 5 else ""
+
+            # Generate timestamp
+            timestamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+
+            # Build ACK message (swap sender/receiver)
+            ack = f"MSH|^~\\&|{receiving_app}|{receiving_facility}|{sending_app}|{sending_facility}|{timestamp}||ACK^R01|ACK{timestamp}|P|2.3.1\r"
+            ack += f"MSA|AA|{message_control_id}\r"
+
+            return ack
+
+        except Exception as e:
+            self.callback(f"ACK generation error: {str(e)}")
+            return None
+
+    def stop(self):
+        """Stop the server"""
+        self.running = False
+        if self.server_socket:
+            try:
+                self.server_socket.close()
+            except:
+                pass
+        self.callback("Server stopped")
+
+
+class ASTMParser:
+    """
+    Parser for ASTM E1381/E1394 Protocol (Common in Mindray BS-Series).
+    """
+    def __init__(self):
+        self.SEP_FIELD = '|'
+        self.SEP_REPEAT = '\\'
+        self.SEP_COMP = '^'
+        self.SEP_ESC = '&'
+
+
+    def parse(self, raw_data):
+        """Parse raw ASTM data (simulating a full message parsing from accumulated frames)."""
+        # Note: In a real stream, we'd need to strip framing (<STX>, <ETX>, Checksums).
+        # We assume the reassembler hands us a 'clean' string of records separated by \r or \n
+        try:
+            lines = [l.strip() for l in raw_data.split('\n') if l.strip()]
+            parsed_msg = {
+                "header": None,
+                "patient": None,
+                "orders": [],
+                "results": [],
+                "type": "ASTM",
+                "raw_segments": lines
+            }
+
+
+            current_order = None
+
+
+            for line in lines:
+                if not line: continue
+                # Basic ASTM record parsing (RecordType|Data|Data...)
+                # Mindray BS usually: H|\^&|||...
+                fields = line.split(self.SEP_FIELD)
+                rec_type = fields[0]
+
+
+                if rec_type == 'H':
+                    # H|\^&|||Host|||||Mindray||P|1|20231010101010
+                    parsed_msg["header"] = {
+                        "type": "ASTM Info",
+                        "app": fields[4] if len(fields) > 4 else "Unknown",
+                        "time": fields[13] if len(fields) > 13 else ""
+                    }
+                elif rec_type == 'P':
+                    # P|1||PatID||Name^Last||Birth||Sex
+                    parsed_msg["patient"] = {
+                        "id": fields[3] if len(fields) > 3 else "",
+                        "name": fields[5].replace('^', ' ') if len(fields) > 5 else "",
+                        "sex": fields[8] if len(fields) > 8 else "",
+                        "dob": fields[7] if len(fields) > 7 else ""
+                    }
+                elif rec_type == 'O':
+                    # O|1|SampleID||^^^TestID||...
+                    current_order = {
+                        "filler_num": fields[2] if len(fields) > 2 else "",
+                        "test_mode": fields[4].replace('^', ' ') if len(fields) > 4 else "",
+                        "results": []
+                    }
+                    parsed_msg["orders"].append(current_order)
+                elif rec_type == 'R':
+                    # R|1|^^^TestID|Value|Unit|Range|Flag
+                    test_id = fields[2].replace('^', ' ') if len(fields) > 2 else ""
+                    result = {
+                        "code": test_id,
+                        "test": test_id,
+                        "value": fields[3] if len(fields) > 3 else "",
+                        "units": fields[4] if len(fields) > 4 else "",
+                        "flags": fields[6] if len(fields) > 6 else ""
+                    }
+                    if current_order:
+                        current_order["results"].append(result)
+                    else:
+                        parsed_msg["results"].append(result)
+
+
+            return parsed_msg
+        except Exception as e:
+            return {"error": f"ASTM Parse Error: {str(e)}"}
+
+
+class SnifferGUI:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("YottaLIS - Multi-Protocol Analyzer")
+        self.root.geometry("1400x900")
+
+
+        # Set Window Icon
+        # No custom icon - using default basic image as requested
+        # try:
+        #     base_path = sys._MEIPASS if hasattr(sys, '_MEIPASS') else os.path.abspath(".")
+        #     icon_path = os.path.join(base_path, "yottalis.ico")
+        #     self.root.iconbitmap(icon_path)
+        # except Exception as e:
+        #     print(f"Failed to load icon: {e}")
+
+
+        # Basic CTk setup
+        ctk.set_appearance_mode("Dark")
+        ctk.set_default_color_theme("blue")
+
+
+        self.hl7_parser = HL7Parser()
+        self.astm_parser = ASTMParser()
+        self.reassembler = TCPStreamReassembler()
+
+        # Mode and connection state
+        self.current_mode = DEFAULT_MODE  # "sniffer" or "server"
+        self.sniffing = False
+        self.server_running = False
+        self.sniffer_thread = None
+        self.server_instance = None
+        self.stop_event = threading.Event()
+        self.packet_count = 0
+        self.hl7_count = 0
+        self.fragment_count = 0
+
+        # Webhook configuration
+        self.webhook_url = DEFAULT_WEBHOOK_URL
+
+        # Supported Protocols
+        self.protocols = ["Auto-Detect", "HL7 (MLLP)", "ASTM (E1381)"]
+        self.current_protocol = "Auto-Detect"
+
+
+        # Define columns dynamically
+        self.columns = [
+            PacketColumn("time", "Time", 80),
+            PacketColumn("ip", "Source", 110),
+            PacketColumn("info", "Type", 100),
+            PacketColumn("sample", "Sample/Pat ID", 180, anchor="w")
+        ]
+
+
+        self.setup_ui()
+
+
+    def setup_ui(self):
+        # Configure Grid
+        self.root.grid_columnconfigure(0, weight=1)
+        self.root.grid_rowconfigure(0, weight=0) # Header
+        self.root.grid_rowconfigure(1, weight=0) # Controls Row 1
+        self.root.grid_rowconfigure(2, weight=0) # Controls Row 2
+        self.root.grid_rowconfigure(3, weight=1) # Main Area
+        self.root.grid_rowconfigure(4, weight=0) # Status
+
+
+        # --- Header ---
+        self.header_frame = ctk.CTkFrame(self.root, corner_radius=0, fg_color="#1a1a1a") # Dark background for header
+        self.header_frame.grid(row=0, column=0, sticky="ew")
+       
+        # Header Title
+        title_label = ctk.CTkLabel(self.header_frame, text="YottaLIS", font=("Roboto", 28, "bold"), text_color="#3B8ED0")
+        title_label.pack(side=tk.LEFT, padx=(20, 10), pady=15)
+
+
+        # Header Subtitle
+        subtitle_label = ctk.CTkLabel(self.header_frame, text="|   Laboratory Interface System", font=("Roboto", 16), text_color="#a0a0a0")
+        subtitle_label.pack(side=tk.LEFT, padx=0, pady=15)
+
+
+        # --- Top Control Bar (Row 1) ---
+        self.control_frame = ctk.CTkFrame(self.root, corner_radius=8)
+        self.control_frame.grid(row=1, column=0, sticky="ew", padx=15, pady=(15, 5))
+
+        # Mode Selector
+        ctk.CTkLabel(self.control_frame, text="Mode:", font=("Roboto", 14, "bold")).pack(side=tk.LEFT, padx=(15, 5), pady=10)
+        self.mode_var = tk.StringVar(value=self.current_mode)
+        self.mode_sniffer_radio = ctk.CTkRadioButton(self.control_frame, text="Sniffer", variable=self.mode_var, value="sniffer", command=self.on_mode_change)
+        self.mode_sniffer_radio.pack(side=tk.LEFT, padx=5, pady=10)
+        self.mode_server_radio = ctk.CTkRadioButton(self.control_frame, text="Server", variable=self.mode_var, value="server", command=self.on_mode_change)
+        self.mode_server_radio.pack(side=tk.LEFT, padx=5, pady=10)
+
+        # Interface/Host (dynamic based on mode)
+        self.interface_host_label = ctk.CTkLabel(self.control_frame, text="Interface:", font=("Roboto", 14, "bold"))
+        self.interface_host_label.pack(side=tk.LEFT, padx=(15, 5), pady=10)
+
+        # Interface ComboBox (for sniffer mode)
+        self.interface_var = tk.StringVar()
+        self.interface_combo = ctk.CTkComboBox(self.control_frame, variable=self.interface_var, width=280, state="readonly")
+        self.populate_interfaces()
+        self.interface_combo.pack(side=tk.LEFT, padx=5, pady=10)
+
+        # Host Entry (for server mode) - initially hidden
+        self.host_var = tk.StringVar(value="127.0.0.1")
+        self.host_entry = ctk.CTkEntry(self.control_frame, textvariable=self.host_var, width=280)
+
+        # Port Select
+        ctk.CTkLabel(self.control_frame, text="Port:", font=("Roboto", 14, "bold")).pack(side=tk.LEFT, padx=(15, 5), pady=10)
+        self.port_var = tk.StringVar(value="5100")
+        self.port_entry = ctk.CTkEntry(self.control_frame, textvariable=self.port_var, width=80)
+        self.port_entry.pack(side=tk.LEFT, padx=5, pady=10)
+
+        # Protocol Select (only for sniffer mode)
+        self.protocol_label = ctk.CTkLabel(self.control_frame, text="Protocol:", font=("Roboto", 14, "bold"))
+        self.protocol_label.pack(side=tk.LEFT, padx=(15, 5), pady=10)
+        self.protocol_var = tk.StringVar(value=self.protocols[0])
+        self.protocol_combo = ctk.CTkComboBox(self.control_frame, variable=self.protocol_var, values=self.protocols, width=130, state="readonly")
+        self.protocol_combo.pack(side=tk.LEFT, padx=5, pady=10)
+
+        # Status
+        self.status_var = tk.StringVar(value="Status: Idle")
+        self.status_lbl = ctk.CTkLabel(self.control_frame, textvariable=self.status_var, text_color="gray", font=("Roboto", 12))
+        self.status_lbl.pack(side=tk.RIGHT, padx=15)
+
+        # --- Control Bar Row 2 (Webhook and Buttons) ---
+        self.control_frame2 = ctk.CTkFrame(self.root, corner_radius=8)
+        self.control_frame2.grid(row=2, column=0, sticky="ew", padx=15, pady=(5, 15))
+
+        # Webhook URL Configuration
+        ctk.CTkLabel(self.control_frame2, text="Webhook:", font=("Roboto", 13, "bold")).pack(side=tk.LEFT, padx=(15, 5), pady=10)
+        self.webhook_var = tk.StringVar(value=self.webhook_url)
+        self.webhook_entry = ctk.CTkEntry(self.control_frame2, textvariable=self.webhook_var, width=450)
+        self.webhook_entry.pack(side=tk.LEFT, padx=5, pady=10)
+
+        # Action Buttons
+        self.btn_test = ctk.CTkButton(self.control_frame2, text="Test Capture", command=self.test_capture, fg_color="#E0a800", text_color="black", hover_color="#c29100", width=110)
+        self.btn_test.pack(side=tk.LEFT, padx=(20, 5), pady=10)
+
+        self.btn_start = ctk.CTkButton(self.control_frame2, text="Start Sniffing", command=self.start_operation, fg_color="#2CC985", text_color="white", hover_color="#24a86f", width=120)
+        self.btn_start.pack(side=tk.LEFT, padx=5, pady=10)
+
+        self.btn_stop = ctk.CTkButton(self.control_frame2, text="Stop", command=self.stop_operation, state="disabled", fg_color="#FF4757", hover_color="#d63030", width=80)
+        self.btn_stop.pack(side=tk.LEFT, padx=5, pady=10)
+
+
+        # --- Main Content Area ---
+        self.main_content = ctk.CTkFrame(self.root, fg_color="transparent")
+        self.main_content.grid(row=3, column=0, sticky="nsew", padx=15, pady=(0, 15))
+        self.main_content.grid_columnconfigure(0, weight=0, minsize=650) # Left Panel (Tree) - fixed 650px
+        self.main_content.grid_columnconfigure(1, weight=0, minsize=700) # Right Panel (Details) - fixed 700px
+        self.main_content.grid_rowconfigure(0, weight=1)
+
+
+        # --- LEFT PANEL: Treeview ---
+        self.left_panel = ctk.CTkFrame(self.main_content, corner_radius=8, width=650)
+        self.left_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        self.left_panel.grid_propagate(False)
+        self.left_panel.grid_rowconfigure(1, weight=1)
+        self.left_panel.grid_columnconfigure(0, weight=1)
+
+
+        ctk.CTkLabel(self.left_panel, text="Captured Messages", font=("Roboto", 16, "bold")).grid(row=0, column=0, sticky="w", padx=15, pady=10)
+
+
+        # Customizing Treeview Style for Dark Mode
+        style = ttk.Style()
+        style.theme_use("default")
+        style.configure("Treeview",
+                        background="#2b2b2b",
+                        foreground="white",
+                        fieldbackground="#2b2b2b",
+                        rowheight=30,
+                        borderwidth=0,
+                        font=("Roboto", 11))
+        style.configure("Treeview.Heading",
+                        background="#3a3a3a",
+                        foreground="white",
+                        font=("Roboto", 12, "bold"),
+                        relief="flat")
+        style.map("Treeview", background=[("selected", "#1f538d")])
+        style.map("Treeview.Heading", background=[("active", "#565b5e")])
+
+
+        # Treeview Scrollbar
+        self.tree_frame = ctk.CTkFrame(self.left_panel, fg_color="transparent")
+        self.tree_frame.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
+        self.tree_frame.grid_columnconfigure(0, weight=1)
+        self.tree_frame.grid_rowconfigure(0, weight=1)
+
+
+        # Dynamic Columns
+        col_ids = tuple(c.col_id for c in self.columns)
+        self.tree = ttk.Treeview(self.tree_frame, columns=col_ids, show="headings", selectmode="browse")
+       
+        for col in self.columns:
+            self.tree.heading(col.col_id, text=col.title)
+            self.tree.column(col.col_id, width=col.width, anchor=col.anchor)
+       
+        # Scrollbar
+        self.vsb = ttk.Scrollbar(self.tree_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=self.vsb.set)
+       
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        self.vsb.grid(row=0, column=1, sticky="ns")
+
+
+        self.tree.bind('<<TreeviewSelect>>', self.on_packet_select)
+
+
+        # --- RIGHT PANEL: Tabview ---
+        self.right_panel = ctk.CTkFrame(self.main_content, fg_color="transparent", width=700)
+        self.right_panel.grid(row=0, column=1, sticky="nsew")
+        self.right_panel.grid_propagate(False)
+
+
+        self.tabview = ctk.CTkTabview(self.right_panel, corner_radius=8)
+        self.tabview.pack(fill="both", expand=True)
+
+
+        self.tab_formatted = self.tabview.add("Formatted Report")
+        self.tab_raw = self.tabview.add("Raw HL7 Data")
+        self.tab_debug = self.tabview.add("Debug Log")
+
+
+        # Formatted Text
+        self.parsed_text = ctk.CTkTextbox(self.tab_formatted, font=("Consolas", 12))
+        self.parsed_text.pack(fill="both", expand=True, padx=5, pady=5)
+        self.parsed_text.configure(state="disabled")
+
+
+        # Save Button Frame
+        self.formatted_actions = ctk.CTkFrame(self.tab_formatted, fg_color="transparent")
+        self.formatted_actions.pack(fill="x", padx=5, pady=(0, 5))
+       
+        self.btn_save_json = ctk.CTkButton(self.formatted_actions, text="Save as JSON (.txt)", command=self.save_as_json, height=28, fg_color="#3B8ED0", hover_color="#36719f")
+        self.btn_save_json.pack(side="right")
+
+
+        # Raw Text
+        self.raw_text = ctk.CTkTextbox(self.tab_raw, font=("Consolas", 12), fg_color="#1e1e1e")
+        self.raw_text.pack(fill="both", expand=True, padx=5, pady=5)
+        self.raw_text.configure(state="disabled")
+
+
+        # Debug Text
+        self.debug_text = ctk.CTkTextbox(self.tab_debug, font=("Consolas", 11), text_color="#a0a0a0")
+        self.debug_text.pack(fill="both", expand=True, padx=5, pady=5)
+        self.debug_text.configure(state="disabled")
+
+
+        # --- Bottom Info Bar ---
+        self.info_bar = ctk.CTkFrame(self.root, height=30, corner_radius=0, fg_color="#232323")
+        self.info_bar.grid(row=4, column=0, sticky="ew")
+       
+        self.debug_stats_var = tk.StringVar(value="Packets: 0 | Fragments: 0 | HL7 Messages: 0")
+        self.debug_lbl = ctk.CTkLabel(self.info_bar, textvariable=self.debug_stats_var, font=("Arial", 11), text_color="gray")
+        self.debug_lbl.pack(side=tk.LEFT, padx=15)
+
+
+        # Store packet data
+        self.packet_data = {}
+
+
+    def populate_interfaces(self):
+        """Get available network interfaces from Scapy with human-readable names."""
+        # Store mapping of display name to actual interface name
+        self.interface_map = {}
+        display_names = []
+
+        try:
+            # Get the actual Scapy interface list (with \Device\NPF_ format)
+            scapy_interfaces = get_if_list()
+            logger.debug(f"Scapy interfaces: {scapy_interfaces}")
+
+            # Try to get friendly names from Windows API
+            try:
+                from scapy.arch.windows import get_windows_if_list
+                win_interfaces = get_windows_if_list()
+
+                # Create a mapping from GUID to Scapy interface name
+                guid_to_scapy = {}
+                for scapy_iface in scapy_interfaces:
+                    # Extract GUID from \Device\NPF_{GUID} format
+                    if '\\Device\\NPF_' in scapy_iface:
+                        guid = scapy_iface.replace('\\Device\\NPF_', '')
+                        guid_to_scapy[guid] = scapy_iface
+                        guid_to_scapy[guid.lower()] = scapy_iface  # Also store lowercase version
+                    elif 'Loopback' in scapy_iface or 'loopback' in scapy_iface.lower():
+                        guid_to_scapy['Loopback'] = scapy_iface
+
+                logger.debug(f"GUID to Scapy mapping has {len(guid_to_scapy)} entries")
+
+                # Match Windows interfaces with Scapy interfaces
+                for iface in win_interfaces:
+                    description = iface.get('description', '')
+                    guid = iface.get('guid', '')
+                    name = iface.get('name', '')
+
+                    # Find matching Scapy interface
+                    scapy_name = None
+                    if guid:
+                        # Try exact match and lowercase match
+                        scapy_name = guid_to_scapy.get(guid) or guid_to_scapy.get(guid.lower())
+
+                    # Try matching by name for loopback
+                    if not scapy_name and ('loopback' in name.lower() or 'loopback' in description.lower()):
+                        scapy_name = guid_to_scapy.get('Loopback')
+
+                    if not scapy_name:
+                        continue  # Skip if we can't match to a Scapy interface
+
+                    # Create human-readable display name
+                    if description:
+                        display_name = description
+                    else:
+                        display_name = f"Network Adapter ({guid[:8]}...)" if guid else name
+
+                    # Add IP if available
+                    ips = iface.get('ips', [])
+                    if ips and len(ips) > 0:
+                        # Filter out IPv6 addresses, prefer IPv4
+                        ipv4_ips = [ip for ip in ips if ':' not in ip]
+                        if ipv4_ips:
+                            display_name += f" - {ipv4_ips[0]}"
+                        else:
+                            display_name += f" - {ips[0]}"
+
+                    # Store mapping
+                    self.interface_map[display_name] = scapy_name
+                    display_names.append(display_name)
+
+                logger.info(f"Loaded {len(display_names)} interfaces using Windows API")
+                # Log all mappings for debugging
+                for display, actual in self.interface_map.items():
+                    logger.debug(f"  Interface mapping: '{display}' -> '{actual}'")
+
+            except (ImportError, AttributeError) as e:
+                # Fallback to basic interface list
+                logger.info(f"Windows interface API not available, using basic list: {e}")
+                interfaces = get_if_list()
+
+                for iface in interfaces:
+                    # Clean up interface names for display
+                    if 'loopback' in iface.lower():
+                        display_name = "Loopback Adapter"
+                    elif '\\Device\\NPF_' in iface:
+                        # Extract device name after NPF_ prefix
+                        clean_name = iface.replace('\\Device\\NPF_', '')
+                        # Try to make it more readable - take first part if it's a GUID
+                        if len(clean_name) > 40:
+                            display_name = f"Network Adapter ({clean_name[:8]}...)"
+                        else:
+                            display_name = f"Network Adapter ({clean_name})"
+                    else:
+                        display_name = iface
+
+                    self.interface_map[display_name] = iface
+                    display_names.append(display_name)
+
+                logger.info(f"Loaded {len(display_names)} interfaces using basic list")
+                # Log all mappings for debugging
+                for display, actual in self.interface_map.items():
+                    logger.debug(f"  Interface mapping: '{display}' -> '{actual}'")
+
+            if display_names:
+                self.interface_combo.configure(values=display_names)
+
+                # Try to find and set loopback adapter as default
+                default_set = False
+                for display_name in display_names:
+                    if 'loopback' in display_name.lower():
+                        self.interface_var.set(display_name)
+                        default_set = True
+                        break
+
+                # If no loopback, set first interface
+                if not default_set:
+                    self.interface_var.set(display_names[0])
+
+                logger.info(f"Successfully loaded {len(display_names)} network interfaces")
+            else:
+                self.interface_combo.configure(values=["No interfaces found"])
+                logger.warning("No network interfaces detected")
+
+        except Exception as e:
+            logger.error(f"Error getting interfaces: {e}", exc_info=True)
+            # Provide a fallback value
+            self.interface_combo.configure(values=["Error - Check Debug Log"])
+            self.interface_map["Error - Check Debug Log"] = None
+
+
+    def on_mode_change(self):
+        """Handle mode switching between Sniffer and Server"""
+        new_mode = self.mode_var.get()
+
+        # Prevent mode change while operation is active
+        if self.sniffing or self.server_running:
+            messagebox.showwarning("Operation Active", "Please stop the current operation before changing modes.")
+            self.mode_var.set(self.current_mode)  # Revert to previous mode
+            return
+
+        self.current_mode = new_mode
+        self.log_debug(f"Mode changed to: {new_mode}")
+
+        # Update UI based on mode
+        if new_mode == "sniffer":
+            # Show interface combo, hide host entry
+            self.host_entry.pack_forget()
+            self.interface_combo.pack(side=tk.LEFT, padx=5, pady=10, after=self.interface_host_label)
+            self.interface_host_label.configure(text="Interface:")
+
+            # Show protocol selector and test button
+            self.protocol_label.pack(side=tk.LEFT, padx=(15, 5), pady=10, after=self.port_entry)
+            self.protocol_combo.pack(side=tk.LEFT, padx=5, pady=10, after=self.protocol_label)
+            self.btn_test.configure(state="normal")
+
+            # Update start button text
+            self.btn_start.configure(text="Start Sniffing")
+
+        elif new_mode == "server":
+            # Show host entry, hide interface combo
+            self.interface_combo.pack_forget()
+            self.host_entry.pack(side=tk.LEFT, padx=5, pady=10, after=self.interface_host_label)
+            self.interface_host_label.configure(text="Host:")
+
+            # Hide protocol selector and test button
+            self.protocol_label.pack_forget()
+            self.protocol_combo.pack_forget()
+            self.btn_test.configure(state="disabled")
+
+            # Update start button text
+            self.btn_start.configure(text="Start Server")
+
+
+    def start_operation(self):
+        """Unified start method for both sniffer and server modes"""
+        # Update webhook URL from entry field
+        self.webhook_url = self.webhook_var.get()
+
+        if self.current_mode == "sniffer":
+            self.start_sniffing()
+        elif self.current_mode == "server":
+            self.start_server()
+
+
+    def stop_operation(self):
+        """Unified stop method for both sniffer and server modes"""
+        if self.sniffing:
+            self.stop_sniffing()
+        if self.server_running:
+            self.stop_server()
+
+
+    def start_server(self):
+        """Start the HL7 server in server mode"""
+        try:
+            port = int(self.port_var.get())
+        except ValueError:
+            messagebox.showerror("Error", "Port must be a number.")
+            return
+
+        host = self.host_var.get()
+        if not host:
+            messagebox.showerror("Error", "Please enter a host address.")
+            return
+
+        self.server_instance = HL7Server(host, port)
+
+        if self.server_instance.start(self.log_debug, self.process_server_message):
+            self.server_running = True
+            self.btn_start.configure(state="disabled", fg_color="gray")
+            self.btn_stop.configure(state="normal", fg_color="#FF4757")
+            self.mode_sniffer_radio.configure(state="disabled")
+            self.mode_server_radio.configure(state="disabled")
+            self.port_entry.configure(state="disabled")
+            self.host_entry.configure(state="disabled")
+            self.webhook_entry.configure(state="disabled")
+
+            self.status_var.set(f"Status: Server running on {host}:{port}")
+            self.status_lbl.configure(text_color="#2CC985")
+
+            self.log_debug(f"Server started successfully on {host}:{port}")
+        else:
+            messagebox.showerror("Server Error", "Failed to start server. Check if port is already in use.")
+
+
+    def stop_server(self):
+        """Stop the HL7 server"""
+        if self.server_instance:
+            self.server_instance.stop()
+            self.server_instance = None
+
+        self.server_running = False
+        self.btn_start.configure(state="normal", fg_color="#2CC985")
+        self.btn_stop.configure(state="disabled", fg_color="gray")
+        self.mode_sniffer_radio.configure(state="normal")
+        self.mode_server_radio.configure(state="normal")
+        self.port_entry.configure(state="normal")
+        self.host_entry.configure(state="normal")
+        self.webhook_entry.configure(state="normal")
+
+        self.status_var.set("Status: Stopped")
+        self.status_lbl.configure(text_color="#FF4757")
+
+        self.log_debug(f"Server stopped. Total messages received: {self.hl7_count}")
+
+
+    def process_server_message(self, raw_message, source):
+        """Process HL7 messages received by the server"""
+        try:
+            self.hl7_count += 1
+            self.log_debug(f"Processing message #{self.hl7_count} from {source}")
+
+            # Parse message (detect HL7 or ASTM)
+            parsed = None
+            if raw_message.startswith('H|') or raw_message.startswith('\x02H|'):
+                # ASTM message
+                parsed = self.astm_parser.parse(raw_message)
+                self.log_debug("Protocol detected: ASTM")
+            else:
+                # HL7 message
+                parsed = self.hl7_parser.parse(raw_message)
+                self.log_debug("Protocol detected: HL7")
+
+            # Add mode and source info to parsed data
+            if parsed and not parsed.get("error"):
+                parsed["mode"] = "server"
+                parsed["source"] = source
+
+            # Send to webhook in background thread
+            if parsed:
+                threading.Thread(target=self.send_to_webhook, args=(parsed,), daemon=True).start()
+
+            # Add to UI
+            self.root.after(0, self.add_message_to_ui, raw_message, parsed, source)
+
+        except Exception as e:
+            self.log_debug(f"Error processing server message: {str(e)}")
+
+
+    def add_message_to_ui(self, raw_message, parsed, source):
+        """Add received message to UI (unified for both modes)"""
+        # Create a fake packet object for compatibility with existing UI code
+        class FakePacket:
+            pass
+
+        fake_packet = FakePacket()
+        # Add to UI using existing method (modified to work with server messages too)
+        self.add_packet_to_ui(fake_packet, parsed, raw_message, is_hl7=True)
+
+        # Update statistics
+        self.debug_stats_var.set(f"Packets: {self.packet_count} | Fragments: {self.fragment_count} | Messages: {self.hl7_count}")
+
+
+    def log_debug(self, message):
+        """Add a message to the debug log."""
+        timestamp = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        log_msg = f"[{timestamp}] {message}\n"
+
+
+        self.debug_text.configure(state="normal")
+        self.debug_text.insert(tk.END, log_msg)
+        self.debug_text.see(tk.END)
+        self.debug_text.configure(state="disabled")
+
+
+        logger.info(message)
+
+
+    def send_to_webhook(self, parsed_data):
+        """Send parsed data to webhook URL using POST request with JSON body."""
+        try:
+            # Remove raw_segments to reduce payload size and avoid serialization issues
+            if 'raw_segments' in parsed_data:
+                del parsed_data['raw_segments']
+
+
+            # Send POST request with JSON body
+            headers = {
+                'Content-Type': 'application/json',
+                'User-Agent': 'YottaLIS/1.0'
+            }
+
+
+            response = requests.post(
+                self.webhook_url,  # Use configurable webhook URL
+                json=parsed_data,  # Send as JSON body
+                headers=headers,
+                timeout=10
+            )
+
+
+            if response.status_code in [200, 201, 202]:
+                self.log_debug(f"✓ Webhook sent successfully (Status: {response.status_code})")
+            else:
+                self.log_debug(f"✗ Webhook failed (Status: {response.status_code}) - {response.text[:100]}")
+
+
+        except requests.exceptions.Timeout:
+            self.log_debug(f"✗ Webhook timeout after 10 seconds")
+        except requests.exceptions.RequestException as e:
+            self.log_debug(f"✗ Webhook error: {str(e)}")
+        except Exception as e:
+            self.log_debug(f"✗ Webhook unexpected error: {str(e)}")
+
+
+    def test_capture(self):
+        if self.sniffing:
+            messagebox.showwarning("Already Running", "Please stop sniffing first.")
+            return
+
+
+        interface_display = self.interface_var.get()
+        if not interface_display:
+            messagebox.showerror("Error", "Please select a network interface.")
+            return
+
+        # Get actual interface name from mapping
+        interface = self.interface_map.get(interface_display, interface_display)
+
+        self.log_debug(f"Starting capture test on interface: {interface_display}")
+        self.log_debug(f"Mapped to actual interface: {interface}")
+        self.log_debug("Attempting to capture 5 packets (any protocol)...")
+
+
+        def test_thread():
+            try:
+                packets = sniff(iface=interface, count=5, timeout=10)
+                self.root.after(0, lambda: self.log_debug(f"SUCCESS: Captured {len(packets)} packets"))
+
+
+                for i, pkt in enumerate(packets):
+                    proto = "Unknown"
+                    if pkt.haslayer(TCP):
+                        proto = f"TCP {pkt[TCP].sport}->{pkt[TCP].dport}"
+                    elif pkt.haslayer('UDP'):
+                        proto = f"UDP {pkt['UDP'].sport}->{pkt['UDP'].dport}"
+                    elif pkt.haslayer(IP):
+                        proto = f"IP {pkt[IP].src}->{pkt[IP].dst}"
+
+
+                    self.root.after(0, lambda p=proto: self.log_debug(f"  Packet {i+1}: {p}"))
+
+
+                if len(packets) == 0:
+                    self.root.after(0, lambda: self.log_debug("WARNING: No packets captured. Check permissions."))
+                    self.root.after(0, lambda: messagebox.showwarning(
+                        "No Packets",
+                        "No packets captured!\n\nPossible issues:\n- Run as Administrator\n- Check if Npcap is installed\n- Verify network activity on selected interface"
+                    ))
+                else:
+                    self.root.after(0, lambda: messagebox.showinfo("Test Success", f"Captured {len(packets)} packets!\n\nCheck Debug Log tab for details."))
+
+
+            except Exception as e:
+                error_msg = str(e)
+                self.root.after(0, lambda err=error_msg: self.log_debug(f"ERROR during test: {err}"))
+                self.root.after(0, lambda err=error_msg: messagebox.showerror("Test Failed", f"Capture test failed:\n{err}\n\nTry:\n- Run as Administrator\n- Install Npcap\n- Select different interface"))
+
+
+        threading.Thread(target=test_thread, daemon=True).start()
+
+
+    def start_sniffing(self):
+        try:
+            port = int(self.port_var.get())
+        except ValueError:
+            messagebox.showerror("Error", "Port must be a number.")
+            return
+
+
+        interface_display = self.interface_var.get()
+        if not interface_display:
+            messagebox.showerror("Error", "Please select a network interface.")
+            return
+
+        # Get actual interface name from mapping
+        interface = self.interface_map.get(interface_display, interface_display)
+
+        self.sniffing = True
+        self.packet_count = 0
+        self.hl7_count = 0
+        self.fragment_count = 0
+        self.reassembler = TCPStreamReassembler()  # Reset reassembler
+
+        self.btn_start.configure(state="disabled", fg_color="gray")
+        self.btn_stop.configure(state="normal", fg_color="#FF4757")
+        self.btn_test.configure(state="disabled")
+        self.port_entry.configure(state="disabled")
+        self.interface_combo.configure(state="disabled")
+        self.mode_sniffer_radio.configure(state="disabled")
+        self.mode_server_radio.configure(state="disabled")
+        self.webhook_entry.configure(state="disabled")
+
+        self.status_var.set(f"Status: Listening on {interface}:{port}...")
+        self.status_lbl.configure(text_color="#2CC985") # Greenish
+
+
+        self.log_debug(f"Started sniffing on interface: {interface}, port: {port}")
+
+
+        self.stop_event.clear()
+        self.sniffer_thread = threading.Thread(target=self.sniff_loop, args=(port, interface), daemon=True)
+        self.sniffer_thread.start()
+
+
+    def stop_sniffing(self):
+        self.sniffing = False
+        self.stop_event.set()
+
+        self.btn_start.configure(state="normal", fg_color="#2CC985")
+        self.btn_stop.configure(state="disabled", fg_color="gray")
+        self.btn_test.configure(state="normal")
+        self.port_entry.configure(state="normal")
+        self.interface_combo.configure(state="readonly")
+        self.mode_sniffer_radio.configure(state="normal")
+        self.mode_server_radio.configure(state="normal")
+        self.webhook_entry.configure(state="normal")
+
+        self.status_var.set("Status: Stopped")
+        self.status_lbl.configure(text_color="#FF4757") # Reddish
+
+        self.log_debug(f"Stopped sniffing. Total packets: {self.packet_count}, Fragments: {self.fragment_count}, HL7 messages: {self.hl7_count}")
+
+
+    def sniff_loop(self, port, interface):
+        bpf_filter = f"tcp port {port}"
+        try:
+            self.log_debug(f"Starting packet capture with filter: {bpf_filter}")
+            sniff(
+                iface=interface,
+                filter=bpf_filter,
+                prn=self.process_packet,
+                store=False,
+                stop_filter=lambda x: self.stop_event.is_set()
+            )
+        except PermissionError as e:
+            self.root.after(0, lambda: self.log_debug(f"PERMISSION ERROR: {e}"))
+            self.root.after(0, lambda: messagebox.showerror("Permission Error", f"Permission denied!\n\nPlease run this program as Administrator.\n\nError: {e}"))
+            self.root.after(0, self.stop_sniffing)
+        except Exception as e:
+            self.root.after(0, lambda: self.log_debug(f"SNIFFER ERROR: {e}"))
+            self.root.after(0, lambda: messagebox.showerror("Sniffer Error", f"Error: {e}\n\nCheck:\n- Administrator rights\n- Npcap installed\n- Correct interface selected"))
+            self.root.after(0, self.stop_sniffing)
+
+
+    def process_packet(self, packet):
+        if not self.sniffing:
+            return
+
+
+        self.packet_count += 1
+
+
+        # Log ALL TCP packets on the port
+        if packet.haslayer(TCP):
+            tcp_layer = packet[TCP]
+            src_ip = packet[IP].src if packet.haslayer(IP) else "Unknown"
+            dst_ip = packet[IP].dst if packet.haslayer(IP) else "Unknown"
+            flags = tcp_layer.flags
+
+
+            # Update debug counter
+            self.root.after(0, lambda: self.debug_stats_var.set(f"Packets: {self.packet_count} | Fragments: {self.fragment_count} | HL7 Messages: {self.hl7_count}"))
+
+
+            # Log packet details
+            self.root.after(0, lambda s=src_ip, d=dst_ip, sp=tcp_layer.sport, dp=tcp_layer.dport, f=flags:
+                           self.log_debug(f"TCP Packet: {s}:{sp} -> {d}:{dp} [Flags: {f}]"))
+
+
+            # Check for connection teardown
+            if 'F' in str(flags) or 'R' in str(flags):
+                self.reassembler.clear_stream(src_ip, tcp_layer.sport, dst_ip, tcp_layer.dport)
+                self.root.after(0, lambda: self.log_debug(f"  Connection closed, buffer cleared"))
+
+
+            # Check if packet has payload
+            if packet.haslayer(Raw):
+                payload = packet[Raw].load
+                payload_len = len(payload)
+                self.root.after(0, lambda l=payload_len: self.log_debug(f"  Payload size: {l} bytes"))
+
+
+                if payload:
+                    self.fragment_count += 1
+
+
+                    # Add to stream reassembler
+                    current_prot = self.protocol_var.get()
+                    complete_messages = self.reassembler.add_packet(src_ip, tcp_layer.sport, dst_ip, tcp_layer.dport, payload, protocol=current_prot)
+
+
+                    if complete_messages:
+                        self.root.after(0, lambda count=len(complete_messages):
+                                      self.log_debug(f"  Reassembled {count} complete message(s)!"))
+
+
+                        for msg_bytes in complete_messages:
+                            try:
+                                # Decode
+                                try:
+                                    msg_text = msg_bytes.decode('utf-8')
+                                except:
+                                    msg_text = msg_bytes.decode('latin-1', errors='ignore')
+
+
+                                self.hl7_count += 1
+                                self.root.after(0, lambda: self.log_debug(f"  MESSAGE #{self.hl7_count} COMPLETE!"))
+
+
+                                # PARSE BASED ON DETECTED/SELECTED PROTOCOL
+                                parsed = None
+                                is_hl7 = True # Default for display
+
+
+                                # Heuristic Detection for Parsing
+                                if msg_text.startswith('H|') or msg_text.startswith('\x02H|'):
+                                    # It's likely ASTM
+                                    parsed = self.astm_parser.parse(msg_text)
+                                    is_hl7 = False # It is ASTM
+                                else:
+                                    # Assimue HL7
+                                    parsed = self.hl7_parser.parse(msg_text)
+
+                                # Add mode and source info to parsed data
+                                if parsed and not parsed.get("error"):
+                                    parsed["mode"] = "sniffer"
+                                    parsed["source"] = f"{src_ip}:{tcp_layer.sport}"
+
+                                # Send to webhook in background thread
+                                if parsed:
+                                    threading.Thread(target=self.send_to_webhook, args=(parsed,), daemon=True).start()
+
+
+                                self.root.after(0, self.add_packet_to_ui, packet, parsed, msg_text, True)
+
+
+                            except Exception as e:
+                                self.root.after(0, lambda err=str(e): self.log_debug(f"  Error processing complete message: {err}"))
+                    else:
+                        # Fragment added to buffer, waiting for more
+                        try:
+                            preview = payload.decode('utf-8', errors='ignore')[:50]
+                        except:
+                            preview = str(payload[:50])
+                        self.root.after(0, lambda p=preview: self.log_debug(f"  Fragment buffered: {p}..."))
+            else:
+                self.root.after(0, lambda: self.log_debug(f"  No payload (control packet)"))
+
+
+    def extract_packet_data(self, packet, parsed, raw_text, is_hl7):
+        """Extract a flattened dictionary of data from the packet/HL7."""
+        data = {}
+       
+        # 1. Base Network Data
+        data["time"] = datetime.datetime.now().strftime("%H:%M:%S")
+        if packet.haslayer('IP'):
+            data["ip"] = f"{packet['IP'].src}"
+        else:
+            data["ip"] = "Unknown"
+
+
+        if not is_hl7:
+            if packet.haslayer(TCP):
+                data["type"] = "TCP Data"
+                data["info"] = f"Port {packet[TCP].sport}->{packet[TCP].dport} ({len(raw_text)} bytes)"
+            return data
+
+
+        # 2. Extract HL7 Fields
+        if parsed:
+            # Header
+            if parsed.get("header"):
+                h = parsed["header"]
+                if h.get("type"): data["type"] = h["type"].replace("^", " ")
+                if h.get("app"): data["app"] = h["app"]
+                if h.get("facility"): data["facility"] = h["facility"]
+                if h.get("time"): data["msg_time"] = h["time"]
+
+
+            # Patient
+            if parsed.get("patient"):
+                p = parsed["patient"]
+                if p.get("name"): data["patient_name"] = p["name"]
+                if p.get("id"): data["patient_id"] = p["id"]
+                if p.get("sex"): data["sex"] = p["sex"]
+
+
+            # Order/Sample
+            if parsed.get("orders") and len(parsed["orders"]) > 0:
+                o = parsed["orders"][0] # Just grab the first order for the summary column
+                if o.get("filler_num"): data["sample_id"] = o["filler_num"]
+                if o.get("test_mode"): data["test"] = o["test_mode"]
+
+
+        return data
+
+
+    def ensure_columns_exist(self, data_keys):
+        """Check if we need to add new columns based on the data keys."""
+        existing_ids = [c.col_id for c in self.columns]
+        new_cols_added = False
+       
+        # Define field -> Column Title mapping
+        known_fields = {
+            "time": ("Time", 80),
+            "ip": ("Source", 110),
+            "type": ("Msg Type", 100),
+            "app": ("Sending App", 100),
+            "facility": ("Facility", 100),
+            "msg_time": ("Msg Time", 100),
+            "patient_name": ("Patient Name", 150),
+            "patient_id": ("Pat ID", 100),
+            "sex": ("Sex", 50),
+            "sample_id": ("Sample ID", 120),
+            "test": ("Test", 100),
+            "info": ("Info", 150)
+        }
+
+
+        # Scan for new keys that match known fields
+        for key in data_keys:
+            if key in known_fields and key not in existing_ids:
+                title, width = known_fields[key]
+                self.columns.append(PacketColumn(key, title, width, anchor="w"))
+                new_cols_added = True
+       
+        return new_cols_added
+
+
+    def refresh_tree(self):
+        """Re-build the tree columns and re-insert all data."""
+        # Update Columns
+        col_ids = tuple(c.col_id for c in self.columns)
+        self.tree.configure(columns=col_ids, displaycolumns=col_ids)
+       
+        for col in self.columns:
+            self.tree.heading(col.col_id, text=col.title)
+            self.tree.column(col.col_id, width=col.width, anchor=col.anchor)
+
+
+        # Clear and Re-insert Data
+        self.tree.delete(*self.tree.get_children())
+        self.packet_data = {} # Rebuild mapping
+
+
+        # Re-insert all packets from history (newest first usually, but check logic)
+        # Note: insert_row adds to top (pos 0), so we should insert oldest to newest to keep newest on top?
+        # Actually, if we insert at 0, inserting oldest first -> oldest on top.
+        # We want newest on top. So insert Oldest...Newest -> Newest will be at 0.
+        # packet_history is append (new at end).
+        for packet_wrapper in self.packet_history:
+            self.insert_row(packet_wrapper)
+
+
+    def insert_row(self, packet_wrapper):
+        """Insert a single row into the tree."""
+        flat_data = packet_wrapper["flat_data"]
+       
+        values = []
+        for col in self.columns:
+            values.append(flat_data.get(col.col_id, ""))
+           
+        item_id = self.tree.insert("", 0, values=tuple(values))
+       
+        # Maintain the map for selection events
+        self.packet_data[item_id] = packet_wrapper
+
+
+        # Limit size
+        if len(self.tree.get_children()) > 100:
+            # delete last child (oldest)
+            last_item = self.tree.get_children()[-1]
+            self.tree.delete(last_item)
+            if last_item in self.packet_data:
+                del self.packet_data[last_item]
+
+
+    def add_packet_to_ui(self, packet, parsed, raw_text, is_hl7=True):
+        # 1. Flatten Data
+        flat_data = self.extract_packet_data(packet, parsed, raw_text, is_hl7)
+       
+        packet_wrapper = {
+            "packet": packet,
+            "parsed": parsed,
+            "raw": raw_text,
+            "is_hl7": is_hl7,
+            "flat_data": flat_data
+        }
+       
+        # 2. Add to History
+        if not hasattr(self, 'packet_history'):
+            self.packet_history = []
+        self.packet_history.append(packet_wrapper)
+        if len(self.packet_history) > 100:
+            self.packet_history.pop(0)
+
+
+        # 3. Check for Dynamic Columns
+        cols_changed = self.ensure_columns_exist(flat_data.keys())
+       
+        if cols_changed:
+            self.refresh_tree()
+        else:
+            self.insert_row(packet_wrapper)
+
+
+    def save_as_json(self):
+        selected_items = self.tree.selection()
+        if not selected_items:
+            messagebox.showwarning("No Selection", "Please select a packet first.")
+            return
+
+
+        item_id = selected_items[0]
+        data = self.packet_data.get(item_id)
+       
+        if not data or not data.get("parsed"):
+             messagebox.showwarning("No Data", "Selected packet has no parsed HL7 data.")
+             return
+
+
+        # Prepare JSON content
+        try:
+            json_content = json.dumps(data["parsed"], indent=4)
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to serialize data to JSON: {e}")
+            return
+       
+        # Default filename
+        try:
+            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        except:
+            timestamp = "report"
+           
+        initial_file = f"hl7_report_{timestamp}.txt"
+       
+        file_path = filedialog.asksaveasfilename(
+            defaultextension=".txt",
+            filetypes=[("Text files", "*.txt"), ("JSON files", "*.json"), ("All files", "*.*")],
+            initialfile=initial_file,
+            title="Save Report as JSON"
+        )
+       
+        if file_path:
+            try:
+                with open(file_path, 'w') as f:
+                    f.write(json_content)
+                messagebox.showinfo("Success", f"File saved successfully:\n{file_path}")
+                self.log_debug(f"Saved JSON report to: {file_path}")
+            except Exception as e:
+                messagebox.showerror("Error", f"Could not save file:\n{e}")
+                self.log_debug(f"ERROR saving file: {e}")
+
+
+    def on_packet_select(self, event):
+        selected_items = self.tree.selection()
+        if not selected_items:
+            return
+
+
+        item_id = selected_items[0]
+        data = self.packet_data.get(item_id)
+
+
+        if data:
+            self.raw_text.configure(state="normal")
+            self.raw_text.delete("1.0", tk.END)
+            self.raw_text.insert(tk.END, data["raw"])
+            self.raw_text.configure(state="disabled")
+
+
+            self.parsed_text.configure(state="normal")
+            self.parsed_text.delete("1.0", tk.END)
+            if data.get("is_hl7", True) and data["parsed"]:
+                self.parsed_text.insert(tk.END, self.format_parsed_data(data["parsed"]))
+            else:
+                self.parsed_text.insert(tk.END, "Non-HL7 Data\n\n")
+                self.parsed_text.insert(tk.END, "This packet does not contain HL7 formatted data.\n")
+                self.parsed_text.insert(tk.END, "See 'Raw HL7 Data' tab for packet contents.")
+            self.parsed_text.configure(state="disabled")
+
+
+    def format_parsed_data(self, parsed):
+        output = []
+       
+        if parsed.get("header"):
+            h = parsed["header"]
+            output.append("--------------------------------------------------")
+            output.append(f"HEADER")
+            output.append(f"  App:      {h['app']}")
+            output.append(f"  Facility: {h['facility']}")
+            output.append(f"  Type:     {h['type']}")
+            output.append(f"  Time:     {h['time']}")
+            output.append("--------------------------------------------------")
+           
+        if parsed.get("patient"):
+            p = parsed["patient"]
+            output.append(f"PATIENT INFO")
+            output.append(f"  Name:     {p['name']}")
+            output.append(f"  ID:       {p['id']}")
+            output.append(f"  Sex:      {p['sex']}")
+            output.append(f"  DOB:      {p['dob']}")
+            output.append("--------------------------------------------------")
+           
+        if parsed.get("orders"):
+            for i, order in enumerate(parsed["orders"]):
+                output.append(f"ORDER #{i+1}")
+                output.append(f"  Sample ID (Filler): {order['filler_num']}")
+                output.append(f"  LIS ID (Placer):    {order['placer_num']}")
+                output.append(f"  Test Mode:          {order['test_mode']}")
+                output.append("")
+                output.append(f"  RESULTS:")
+                # Simple table header with reference range
+                output.append(f"  {'TEST':<20} | {'VALUE':<10} | {'UNIT':<8} | {'RANGE':<15} | {'FLAG':<5}")
+                output.append(f"  {'-'*20} | {'-'*10} | {'-'*8} | {'-'*15} | {'-'*5}")
+
+
+                if order["results"]:
+                    for res in order["results"]:
+                        # Truncate test name if too long
+                        t_name = (res['test'][:18] + '..') if len(res['test']) > 20 else res['test']
+                        # If test name is empty/missing, use code
+                        if not t_name.strip():
+                            t_name = res['code']
+
+
+                        # Truncate range if too long
+                        ref_range = (res['range'][:13] + '..') if len(res['range']) > 15 else res['range']
+
+
+                        output.append(f"  {t_name:<20} | {res['value']:<10} | {res['units']:<8} | {ref_range:<15} | {res['flags']:<5}")
+                else:
+                    output.append("  (No results available)")
+                output.append("--------------------------------------------------")
+       
+        return "\n".join(output)
+
+
+class HeadlessLISSniffer:
+    """Headless version that runs in background without GUI."""
+    def __init__(self, interface=None, port=5100, protocol="Auto-Detect", webhook_url=None, mode="sniffer", host="127.0.0.1"):
+        # Mode configuration
+        self.mode = mode  # "sniffer" or "server"
+        self.host = host  # For server mode
+
+        # Default to loopback adapter for local traffic
+        if interface is None:
+            try:
+                # Try to find loopback interface
+                interfaces = get_if_list()
+                loopback = None
+                for iface in interfaces:
+                    if 'loopback' in iface.lower() or '127.0.0.1' in iface.lower():
+                        loopback = iface
+                        break
+                self.interface = loopback or conf.iface
+            except:
+                self.interface = conf.iface
+        else:
+            self.interface = interface
+
+
+        self.port = port
+        self.protocol = protocol
+        self.webhook_url = webhook_url or DEFAULT_WEBHOOK_URL
+
+
+        self.hl7_parser = HL7Parser()
+        self.astm_parser = ASTMParser()
+        self.reassembler = TCPStreamReassembler()
+        self.sniffing = False
+        self.server_running = False
+        self.server_instance = None
+        self.packet_count = 0
+        self.hl7_count = 0
+        self.fragment_count = 0
+
+
+        logger.info(f"Headless LIS initialized")
+        logger.info(f"Mode: {self.mode}")
+        if self.mode == "sniffer":
+            logger.info(f"Interface: {self.interface}")
+        else:
+            logger.info(f"Host: {self.host}")
+        logger.info(f"Port: {self.port}")
+        logger.info(f"Webhook: {self.webhook_url}")
+
+
+    def send_to_webhook(self, parsed_data):
+        """Send parsed data to webhook URL using POST request with JSON body."""
+        try:
+            # Remove raw_segments to reduce payload size and avoid serialization issues
+            if 'raw_segments' in parsed_data:
+                del parsed_data['raw_segments']
+
+
+            # Send POST request with JSON body
+            headers = {
+                'Content-Type': 'application/json',
+                'User-Agent': 'YottaLIS/1.0'
+            }
+
+
+            response = requests.post(
+                self.webhook_url,  # Use configurable webhook URL
+                json=parsed_data,  # Send as JSON body
+                headers=headers,
+                timeout=10
+            )
+
+
+            if response.status_code in [200, 201, 202]:
+                logger.info(f"✓ Webhook sent successfully (Status: {response.status_code})")
+            else:
+                logger.warning(f"✗ Webhook failed (Status: {response.status_code}) - {response.text[:100]}")
+
+
+        except requests.exceptions.Timeout:
+            logger.error(f"✗ Webhook timeout after 10 seconds")
+        except requests.exceptions.RequestException as e:
+            logger.error(f"✗ Webhook error: {str(e)}")
+        except Exception as e:
+            logger.error(f"✗ Webhook unexpected error: {str(e)}")
+
+
+    def process_packet(self, packet):
+        """Process captured packets."""
+        if not self.sniffing:
+            return
+
+
+        self.packet_count += 1
+
+
+        if packet.haslayer(TCP):
+            tcp_layer = packet[TCP]
+            src_ip = packet[IP].src if packet.haslayer(IP) else "Unknown"
+            dst_ip = packet[IP].dst if packet.haslayer(IP) else "Unknown"
+            flags = tcp_layer.flags
+
+
+            logger.debug(f"TCP Packet #{self.packet_count}: {src_ip}:{tcp_layer.sport} -> {dst_ip}:{tcp_layer.dport} [Flags: {flags}]")
+
+
+            # Check for connection teardown
+            if 'F' in str(flags) or 'R' in str(flags):
+                self.reassembler.clear_stream(src_ip, tcp_layer.sport, dst_ip, tcp_layer.dport)
+                logger.debug(f"Connection closed, buffer cleared")
+
+
+            # Check if packet has payload
+            if packet.haslayer(Raw):
+                payload = packet[Raw].load
+                payload_len = len(payload)
+                logger.debug(f"Payload size: {payload_len} bytes")
+
+
+                if payload:
+                    self.fragment_count += 1
+
+
+                    # Add to stream reassembler
+                    complete_messages = self.reassembler.add_packet(
+                        src_ip, tcp_layer.sport, dst_ip, tcp_layer.dport,
+                        payload, protocol=self.protocol
+                    )
+
+
+                    if complete_messages:
+                        logger.info(f"Reassembled {len(complete_messages)} complete message(s)!")
+
+
+                        for msg_bytes in complete_messages:
+                            try:
+                                # Decode
+                                try:
+                                    msg_text = msg_bytes.decode('utf-8')
+                                except:
+                                    msg_text = msg_bytes.decode('latin-1', errors='ignore')
+
+
+                                self.hl7_count += 1
+                                logger.info(f"MESSAGE #{self.hl7_count} COMPLETE!")
+
+
+                                # Parse based on detected protocol
+                                parsed = None
+
+
+                                if msg_text.startswith('H|') or msg_text.startswith('\x02H|'):
+                                    # It's likely ASTM
+                                    parsed = self.astm_parser.parse(msg_text)
+                                    logger.info("Protocol detected: ASTM")
+                                else:
+                                    # Assume HL7
+                                    parsed = self.hl7_parser.parse(msg_text)
+                                    logger.info("Protocol detected: HL7")
+
+
+                                # Add mode and source info
+                                if parsed and not parsed.get("error"):
+                                    parsed["mode"] = "sniffer"
+                                    parsed["source"] = f"{src_ip}:{tcp_layer.sport}"
+
+                                # Send to webhook
+                                if parsed:
+                                    logger.info(f"Sending data to webhook...")
+                                    self.send_to_webhook(parsed)
+
+
+                            except Exception as e:
+                                logger.error(f"Error processing complete message: {e}")
+                    else:
+                        # Fragment buffered
+                        try:
+                            preview = payload.decode('utf-8', errors='ignore')[:50]
+                        except:
+                            preview = str(payload[:50])
+                        logger.debug(f"Fragment buffered: {preview}...")
+
+
+    def process_server_message(self, raw_message, source):
+        """Process HL7 messages received by the server"""
+        try:
+            self.hl7_count += 1
+            logger.info(f"Processing message #{self.hl7_count} from {source}")
+
+            # Parse message (detect HL7 or ASTM)
+            parsed = None
+            if raw_message.startswith('H|') or raw_message.startswith('\x02H|'):
+                # ASTM message
+                parsed = self.astm_parser.parse(raw_message)
+                logger.info("Protocol detected: ASTM")
+            else:
+                # HL7 message
+                parsed = self.hl7_parser.parse(raw_message)
+                logger.info("Protocol detected: HL7")
+
+            # Add mode and source info to parsed data
+            if parsed and not parsed.get("error"):
+                parsed["mode"] = "server"
+                parsed["source"] = source
+
+            # Send to webhook
+            if parsed:
+                logger.info(f"Sending data to webhook...")
+                self.send_to_webhook(parsed)
+
+        except Exception as e:
+            logger.error(f"Error processing server message: {str(e)}")
+
+
+    def start(self):
+        """Start operation in blocking mode (sniffer or server)."""
+        if self.mode == "sniffer":
+            self._start_sniffer()
+        elif self.mode == "server":
+            self._start_server()
+
+
+    def _start_sniffer(self):
+        """Start sniffing in blocking mode."""
+        self.sniffing = True
+        bpf_filter = f"tcp port {self.port}"
+
+
+        logger.info(f"=" * 60)
+        logger.info(f"Starting LIS Sniffer in HEADLESS mode")
+        logger.info(f"Filter: {bpf_filter}")
+        logger.info(f"Press Ctrl+C to stop")
+        logger.info(f"=" * 60)
+
+
+        try:
+            sniff(
+                iface=self.interface,
+                filter=bpf_filter,
+                prn=self.process_packet,
+                store=False
+            )
+        except KeyboardInterrupt:
+            logger.info("\nStopping sniffer...")
+            self.sniffing = False
+            logger.info(f"Total packets: {self.packet_count}, Fragments: {self.fragment_count}, Messages: {self.hl7_count}")
+        except PermissionError as e:
+            logger.error(f"PERMISSION ERROR: {e}")
+            logger.error("Please run this program as Administrator")
+        except Exception as e:
+            logger.error(f"SNIFFER ERROR: {e}")
+
+
+    def _start_server(self):
+        """Start server in blocking mode."""
+        logger.info(f"=" * 60)
+        logger.info(f"Starting LIS Server in HEADLESS mode")
+        logger.info(f"Listening on {self.host}:{self.port}")
+        logger.info(f"Press Ctrl+C to stop")
+        logger.info(f"=" * 60)
+
+        self.server_instance = HL7Server(self.host, self.port)
+
+        def log_callback(message):
+            logger.info(message)
+
+        if self.server_instance.start(log_callback, self.process_server_message):
+            self.server_running = True
+            try:
+                # Keep the main thread alive
+                while self.server_running:
+                    threading.Event().wait(1)
+            except KeyboardInterrupt:
+                logger.info("\nStopping server...")
+                self.server_instance.stop()
+                self.server_running = False
+                logger.info(f"Total messages received: {self.hl7_count}")
+        else:
+            logger.error("Failed to start server")
+
+
+if __name__ == "__main__":
+    if HEADLESS_MODE:
+        # Run in headless mode
+        sniffer = HeadlessLISSniffer(port=5100)
+        sniffer.start()
+    else:
+        # Run with GUI
+        app = ctk.CTk()
+        gui = SnifferGUI(app)
+        app.mainloop()

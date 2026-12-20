@@ -1,0 +1,970 @@
+import os
+import csv
+import json
+import time
+import logging
+import asyncio
+import aiohttp
+import websockets
+import pandas as pd
+import pandas_ta as ta
+import ccxt.async_support as ccxt
+from collections import defaultdict
+from datetime import datetime, UTC, timedelta
+
+# =========================================================
+# 0. НАСТРОЙКА ЛОГИРОВАНИЯ (В ФАЙЛ bot_debug.log И КОНСОЛЬ)
+# =========================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler("bot_debug.log", encoding="utf-8"),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger("MR_Sniper")
+
+# =========================================================
+# 1. КОНФИГУРАЦИЯ И ЛИМИТЫ СЛОТОВ
+# =========================================================
+API_KEY = os.getenv('BINANCE_API_KEY', '')
+SECRET_KEY = os.getenv('BINANCE_SECRET_KEY', '')
+TELEGRAM_TOKEN = os.getenv('TG_TOKEN', '')
+TELEGRAM_CHAT_ID = os.getenv('TG_CHAT_ID', '7731706008')
+
+BOT_ID = 'MR_DUAL_SNIPER_V2'
+ENABLE_DEMO_EXECUTION = True      # Отправлять ордера на демо-счет Binance
+ENABLE_REAL_PAPER = True          # Вести виртуальную торговлю по реальным ценам Mainnet
+
+LEVERAGE = 10
+MIN_VOLUME_24H = 10_000_000.0
+TAKER_FEE_RATE = 0.0005
+
+# Риск-менеджмент и слоты
+FIXED_RISK_USD = 18.0
+MAX_POSITION_USD = 600.0
+MAX_AT_RISK_POSITIONS = 3         # Максимум сделок БЕЗ безубытка
+MAX_TOTAL_POSITIONS = 8           # Общий лимит позиций с учетом БУ
+
+STOP_BUFFER_ATR = 0.25
+PARTIAL_TP_ATR = 1.2
+TRAILING_STOP_ATR = 1.5
+
+# Параметры радара и сессий
+RADAR_TF = '15m'
+STRETCH_MIN_ATR = 2.0
+EXTREME_STRETCH_ATR = 2.8
+SWEEP_LOOKBACK_CANDLES = 20       # 5 часов (20 * 15m)
+WS_WATCH_TIMEOUT_SEC = 300        # 5 минут слежки за кандидатом по WS
+WS_CANDIDATE_COOLDOWN_SEC = 900   # 15 минут анти-спам кулдаун на повторный WS по той же монете
+
+DEMO_TRACKER_FILE = "mr_demo_active_trades.json"
+PAPER_TRACKER_FILE = "mr_real_paper_active.json"
+PAPER_HISTORY_CSV = "real_paper_history.csv"
+STREAK_FILE = "mr_dual_streak.json"
+
+
+# =========================================================
+# 2. WEBSOCKET СНАЙПЕР КЛАСТЕРОВ (С ПРЕДЗАГРУЗКОЙ ШПИЛЯ)
+# =========================================================
+class RealtimeFootprintSniper:
+    def __init__(self, setup: dict, exchange_market_id: str):
+        self.setup = setup
+        self.symbol = setup['symbol']
+        self.raw_symbol = exchange_market_id.lower()  # Точный биржевой ID (например '1000pepeusdt')
+        self.side = setup['side']
+        self.atr = setup['atr']
+        self.candle_extreme = setup['extreme']        # Экстремум 15m свечи
+        self.ws_extreme = None                        # Локальный экстремум внутри окна слежки
+        self.ema20 = setup['ema20']
+        self.poc = setup['poc']
+        
+        self.cluster_step = max(self.atr * 0.05, 1e-6)
+        self.clusters = defaultdict(lambda: [0.0, 0.0])  # {price_bin: [buy_usd, sell_usd]}
+        self.total_buy_usd = 0.0
+        self.total_sell_usd = 0.0
+        self.trades_count = 0
+        self.start_ts = time.time()
+
+    def _quantize(self, price: float) -> float:
+        return round(round(price / self.cluster_step) * self.cluster_step, 8)
+
+    def on_trade(self, price: float, qty: float, is_buyer_maker: bool):
+        usd_vol = price * qty
+        c_price = self._quantize(price)
+        self.trades_count += 1
+        
+        if self.ws_extreme is None:
+            self.ws_extreme = price
+        elif self.side == 'SHORT':
+            self.ws_extreme = max(self.ws_extreme, price)
+            self.candle_extreme = max(self.candle_extreme, price)
+        else:
+            self.ws_extreme = min(self.ws_extreme, price)
+            self.candle_extreme = min(self.candle_extreme, price)
+
+        if is_buyer_maker:
+            self.clusters[c_price][1] += usd_vol
+            self.total_sell_usd += usd_vol
+        else:
+            self.clusters[c_price][0] += usd_vol
+            self.total_buy_usd += usd_vol
+
+    def check_trapped_volume_trigger(self, current_price: float) -> tuple[bool, dict]:
+        total_vol = self.total_buy_usd + self.total_sell_usd
+        wait_sec = int(time.time() - self.start_ts)
+        
+        # Достаточно 5 секунд + предзагруженных сделок шпиля и минимум $5,000 объема
+        if wait_sec < 5 or total_vol < 5_000 or not self.clusters or self.ws_extreme is None:
+            return False, {}
+
+        poc_bin = max(self.clusters.keys(), key=lambda k: self.clusters[k][0] + self.clusters[k][1])
+        max_buy_bin = max(self.clusters.keys(), key=lambda k: self.clusters[k][0])
+        max_sell_bin = max(self.clusters.keys(), key=lambda k: self.clusters[k][1])
+        
+        ws_delta = self.total_buy_usd - self.total_sell_usd
+        ws_delta_ratio = ws_delta / total_vol if total_vol > 0 else 0.0
+
+        if self.side == 'SHORT':
+            trap_level = max(poc_bin, max_buy_bin)
+            # Проверяем близость узла к локальному экстремуму окна (до 0.50 ATR)
+            near_top = (self.ws_extreme - trap_level) <= (self.atr * 0.50)
+            # Цена должна откатить вниз от запертого кластера минимум на 0.12 ATR
+            price_dropped_below = (trap_level - current_price) >= (self.atr * 0.12)
+            
+            if near_top and price_dropped_below:
+                trapped_usd = self.clusters[max_buy_bin][0]
+                trapped_pct = (trapped_usd / self.total_buy_usd * 100.0) if self.total_buy_usd > 0 else 0.0
+                return True, {
+                    'trap_level': trap_level,
+                    'extreme_wick': max(self.candle_extreme, self.ws_extreme),
+                    'trapped_usd': round(trapped_usd, 1),
+                    'trapped_pct': round(trapped_pct, 1),
+                    'poc_bin': poc_bin,
+                    'total_ws_vol': round(total_vol, 1),
+                    'ws_delta_ratio': round(ws_delta_ratio, 3),
+                    'ws_wait_sec': wait_sec
+                }
+
+        elif self.side == 'LONG':
+            trap_level = min(poc_bin, max_sell_bin)
+            near_bottom = (trap_level - self.ws_extreme) <= (self.atr * 0.50)
+            price_bounced_above = (current_price - trap_level) >= (self.atr * 0.12)
+            
+            if near_bottom and price_bounced_above:
+                trapped_usd = self.clusters[max_sell_bin][1]
+                trapped_pct = (trapped_usd / self.total_sell_usd * 100.0) if self.total_sell_usd > 0 else 0.0
+                return True, {
+                    'trap_level': trap_level,
+                    'extreme_wick': min(self.candle_extreme, self.ws_extreme),
+                    'trapped_usd': round(trapped_usd, 1),
+                    'trapped_pct': round(trapped_pct, 1),
+                    'poc_bin': poc_bin,
+                    'total_ws_vol': round(total_vol, 1),
+                    'ws_delta_ratio': round(ws_delta_ratio, 3),
+                    'ws_wait_sec': wait_sec
+                }
+
+        return False, {}
+
+
+# =========================================================
+# 3. ДВОЙНОЙ БОТ С АНТИ-СПАМОМ И ЛОГИРОВАНИЕМ
+# =========================================================
+class DualMeanReversionBot:
+    def __init__(self):
+        self.data_exchange = ccxt.binance({
+            'enableRateLimit': True,
+            'options': {'defaultType': 'future'}
+        })
+
+        self.exec_exchange = ccxt.binance({
+            'apiKey': API_KEY,
+            'secret': SECRET_KEY,
+            'enableRateLimit': True,
+            'options': {
+                'defaultType': 'future',
+                'hedgeMode': True,
+                'adjustForTimeDifference': True,
+                'recvWindow': 25000,
+            }
+        })
+        self.exec_exchange.enable_demo_trading(True)
+
+        self.manual_pause = False
+        self.active_ws_watchers = {}
+        self.ws_cooldowns = {}        # {symbol: timestamp_until} — защита от повторного спама!
+        self.top_symbols = []
+        self.last_top_update = 0
+        self.entry_lock = asyncio.Lock()
+        self._init_csv()
+
+    def _init_csv(self):
+        if not os.path.exists(PAPER_HISTORY_CSV):
+            with open(PAPER_HISTORY_CSV, mode='w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerow([
+                    'open_time', 'close_time', 'duration_min', 'session_name',
+                    'symbol', 'side', 'entry_price', 'exit_price', 'atr', 'stop_dist_atr',
+                    'stretch_atr', 'rvol_15m', 'priority_score', 'is_level_sweep', 'candle_delta_ratio_15m',
+                    'trapped_usd', 'trapped_pct', 'ws_total_vol_usd', 'ws_delta_ratio', 'ws_wait_sec',
+                    'oi_15m_pct', 'oi_5m_pct', 'tp1_taken', 'mfe_atr', 'mae_atr',
+                    'exit_reason', 'pnl_atr', 'net_pnl_usd'
+                ])
+
+    async def send_tg(self, text: str):
+        logger.info(f"TG -> {text.replace(chr(10), ' | ')}")
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        payload = {'chat_id': TELEGRAM_CHAT_ID, 'text': f"🛡️ [{BOT_ID}]:\n{text}"}
+        try:
+            async with aiohttp.ClientSession() as session:
+                await session.post(url, data=payload, timeout=8)
+        except Exception as e:
+            logger.error(f"Ошибка отправки TG: {e}")
+
+    async def tg_command_loop(self):
+        last_update_id = 0
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
+        async with aiohttp.ClientSession() as session:
+            while True:
+                try:
+                    params = {'offset': last_update_id + 1, 'timeout': 15}
+                    async with session.get(url, params=params, timeout=20) as resp:
+                        data = await resp.json()
+                        for upd in data.get("result", []):
+                            last_update_id = upd["update_id"]
+                            cmd = upd.get("message", {}).get("text", "").strip().lower()
+                            if cmd == "/pause":
+                                self.manual_pause = True
+                                await self.send_tg("⏸️ Поиск новых входов на ПАУЗЕ.")
+                            elif cmd == "/resume":
+                                self.manual_pause = False
+                                await self.send_tg("▶️ Поиск новых входов ВОЗОБНОВЛЕН.")
+                            elif cmd == "/stats":
+                                await self.send_paper_stats()
+                except Exception:
+                    await asyncio.sleep(5)
+
+    async def send_paper_stats(self):
+        can_open, risk_cnt, tot_cnt = self.get_slot_status(PAPER_TRACKER_FILE)
+        slot_line = f"Слоты в риске: {risk_cnt}/{MAX_AT_RISK_POSITIONS} | Всего открыто: {tot_cnt}/{MAX_TOTAL_POSITIONS} | Активных WS: {len(self.active_ws_watchers)}\n"
+
+        if not os.path.exists(PAPER_HISTORY_CSV):
+            await self.send_tg(f"📊 {slot_line}Пока нет закрытых сделок на Реал-симуляторе.")
+            return
+        df = pd.read_csv(PAPER_HISTORY_CSV)
+        if df.empty:
+            await self.send_tg(f"📊 {slot_line}Пока нет закрытых сделок на Реал-симуляторе.")
+            return
+            
+        total = len(df)
+        wins = (df['net_pnl_usd'] > 0).sum()
+        losses = (df['net_pnl_usd'] <= 0).sum()
+        sum_usd = df['net_pnl_usd'].sum()
+        sum_atr = df['pnl_atr'].sum()
+        avg_stretch = df['stretch_atr'].mean()
+        avg_mfe = df['mfe_atr'].mean()
+        
+        ny_open_df = df[df['session_name'] == 'NY_OPEN']
+        ny_late_df = df[df['session_name'] == 'NY_LATE']
+        open_pnl = ny_open_df['net_pnl_usd'].sum() if not ny_open_df.empty else 0.0
+        late_pnl = ny_late_df['net_pnl_usd'].sum() if not ny_late_df.empty else 0.0
+
+        await self.send_tg(
+            f"📊 [СТАТИСТИКА РЕАЛ-СИМУЛЯТОРА]:\n"
+            f"{slot_line}"
+            f"Закрыто сделок: {total} | Побед: {wins} ({wins/total*100:.1f}%) | Стопов: {losses}\n"
+            f"Итог: {sum_atr:+.2f} ATR ({sum_usd:+.2f}$ чистыми)\n"
+            f"Средний Stretch: {avg_stretch:.2f} ATR | Средний MFE: {avg_mfe:.2f} ATR\n"
+            f"🇺🇸 NY Open: {open_pnl:+.2f}$ ({len(ny_open_df)} сд.) | 🌙 NY Late: {late_pnl:+.2f}$ ({len(ny_late_df)} сд.)"
+        )
+
+    @staticmethod
+    def is_killzone_active() -> tuple[bool, str]:
+        now_utc = datetime.now(UTC)
+        hm = now_utc.hour + now_utc.minute / 60.0
+        if 13.5 <= hm <= 16.5:
+            return True, "NY_OPEN"
+        if 19.0 <= hm <= 21.0:
+            return True, "NY_LATE"
+        return False, "OUT_OF_SESSION"
+
+    @staticmethod
+    def _load_json(filepath: str) -> dict:
+        if not os.path.exists(filepath):
+            return {}
+        try:
+            with open(filepath, "r") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _save_json(filepath: str, data: dict):
+        with open(filepath, "w") as f:
+            json.dump(data, f, indent=4)
+
+    def get_slot_status(self, tracker_file: str) -> tuple[bool, int, int]:
+        trades = self._load_json(tracker_file)
+        total_open = len(trades)
+        at_risk_count = sum(1 for t in trades.values() if int(t.get("is_be", 0)) == 0)
+        can_open = (at_risk_count < MAX_AT_RISK_POSITIONS) and (total_open < MAX_TOTAL_POSITIONS)
+        return can_open, at_risk_count, total_open
+
+    def is_cooldown(self, symbol: str) -> bool:
+        # 1. Проверяем анти-спам кулдаун WebSocket (15 минут)
+        if symbol in self.ws_cooldowns:
+            if time.time() < self.ws_cooldowns[symbol]:
+                return True
+            else:
+                del self.ws_cooldowns[symbol]
+
+        # 2. Проверяем кулдаун после закрытых сделок
+        data = self._load_json(STREAK_FILE)
+        cd = data.get(symbol, {}).get("cooldown_until")
+        if cd and datetime.now(UTC) < datetime.fromisoformat(cd):
+            return True
+        return False
+
+    async def record_cooldown(self, symbol: str, win: bool, source: str = "REAL_PAPER"):
+        data = self._load_json(STREAK_FILE)
+        rec = data.get(symbol, {"losses": 0, "cooldown_until": None})
+        if not win:
+            rec["losses"] += 1
+            hours = 24 if rec["losses"] >= 2 else 1
+            rec["cooldown_until"] = (datetime.now(UTC) + timedelta(hours=hours)).isoformat()
+            await self.send_tg(f"⛔️ [{source}] {symbol}: Стоп #{rec['losses']}. Кулдаун {hours} ч.")
+        else:
+            rec["losses"] = 0
+            rec["cooldown_until"] = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+        data[symbol] = rec
+        self._save_json(STREAK_FILE, data)
+
+    async def check_oi_exhaustion(self, symbol: str) -> tuple[bool, float, float, str]:
+        market = self.data_exchange.market(symbol)
+        raw_sym = market['id']
+        url = f"https://fapi.binance.com/futures/data/openInterestHist?symbol={raw_sym}&period=5m&limit=4"
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, timeout=5) as resp:
+                    data = await resp.json()
+                    if not isinstance(data, list) or len(data) < 3:
+                        return True, 0.0, 0.0, "OI N/A"
+                    oi_start = float(data[0]['sumOpenInterestValue'])
+                    oi_prev = float(data[-2]['sumOpenInterestValue'])
+                    oi_last = float(data[-1]['sumOpenInterestValue'])
+                    
+                    oi_15m = round(((oi_last - oi_start) / oi_start) * 100.0, 3) if oi_start > 0 else 0.0
+                    oi_5m = round(((oi_last - oi_prev) / oi_prev) * 100.0, 3) if oi_prev > 0 else 0.0
+                    if oi_5m <= -0.10:
+                        return True, oi_15m, oi_5m, f"Сброс стопов (ОИ 5m: {oi_5m:+.2f}%)"
+                    return True, oi_15m, oi_5m, f"ОИ 15m: {oi_15m:+.2f}% (5m: {oi_5m:+.2f}%)"
+        except Exception as e:
+            logger.warning(f"Ошибка OI {symbol}: {e}")
+            return True, 0.0, 0.0, "OI fallback"
+
+    # --- ПРЕДЗАГРУЗКА ПОСЛЕДНИХ СДЕЛОК ШПИЛЯ ПЕРЕД СТАРТОМ WS ---
+    async def preload_recent_agg_trades(self, symbol: str, sniper: RealtimeFootprintSniper):
+        """
+        Загружает последние 500 агрегированных сделок (за последние ~30-90 секунд),
+        чтобы снайпер сразу видел кластерный объем, прошедший на самой макушке шпиля!
+        """
+        try:
+            market = self.data_exchange.market(symbol)
+            raw_trades = await self.data_exchange.fapiPublicGetAggTrades({
+                'symbol': market['id'],
+                'limit': 500
+            })
+            # Берем сделки только за последние 3 минуты
+            cutoff_ms = int((time.time() - 180) * 1000)
+            loaded = 0
+            for t in raw_trades:
+                if int(t['T']) >= cutoff_ms:
+                    sniper.on_trade(float(t['p']), float(t['q']), bool(t['m']))
+                    loaded += 1
+            logger.info(
+                f"[{symbol}] Предзагружено {loaded} сделок шпиля | "
+                f"Vol: ${(sniper.total_buy_usd + sniper.total_sell_usd):,.0f} | Экстремум: {sniper.ws_extreme}"
+            )
+        except Exception as e:
+            logger.warning(f"[{symbol}] Не удалось предзагрузить aggTrades: {e}")
+
+    async def scan_symbol_for_setup(self, symbol: str, session_name: str):
+        try:
+            market = self.data_exchange.market(symbol)
+            raw = await self.data_exchange.fapiPublicGetKlines({
+                'symbol': market['id'], 'interval': RADAR_TF, 'limit': 80
+            })
+            if not raw or len(raw) < 40:
+                return None
+
+            df = pd.DataFrame(raw, columns=[
+                'ts', 'open', 'high', 'low', 'close', 'volume',
+                'close_ts', 'quote_vol', 'trades', 'taker_buy_vol', 'taker_buy_quote_vol', 'ignore'
+            ])
+            for col in ['open', 'high', 'low', 'close', 'volume', 'taker_buy_vol']:
+                df[col] = df[col].astype(float)
+
+            df['sell_vol'] = df['volume'] - df['taker_buy_vol']
+            df['delta'] = df['taker_buy_vol'] - df['sell_vol']
+            df['delta_ratio'] = df['delta'] / df['volume'].replace(0, 1)
+            df['atr'] = ta.atr(df['high'], df['low'], df['close'], length=14)
+            df['ema20'] = ta.ema(df['close'], length=20)
+            df['vol_ma'] = df['volume'].rolling(20).mean()
+            df.dropna(inplace=True)
+            if len(df) < 25:
+                return None
+
+            curr, prev = df.iloc[-1], df.iloc[-2]
+            lookback_df = df.iloc[-(SWEEP_LOOKBACK_CANDLES + 2):-2]
+            session_high = float(lookback_df['high'].max())
+            session_low = float(lookback_df['low'].min())
+            poc_price = float(df.iloc[-60:]['close'].median())
+
+            atr = float(prev['atr'])
+            ema20 = float(curr['ema20'])
+            c_curr = float(curr['close'])
+            h = max(float(curr['high']), float(prev['high']))
+            l = min(float(curr['low']), float(prev['low']))
+            rvol = round(max(float(curr['volume']), float(prev['volume'])) / max(float(prev['vol_ma']), 1e-8), 2)
+            c_delta_ratio = round(float(curr['delta_ratio']), 3)
+
+            # ВАЖНО: проверяем, что ТЕКУЩАЯ цена (c_curr) сейчас действительно находится в зоне растяжки (>= 1.6 ATR),
+            # а не откатила к EMA20 еще 10 минут назад!
+            curr_stretch_up = (c_curr - ema20) / atr
+            stretch_up = round((h - ema20) / atr, 2)
+            is_sweep_high = h >= session_high
+            if curr_stretch_up >= 1.5 and ((is_sweep_high and stretch_up >= STRETCH_MIN_ATR) or stretch_up >= EXTREME_STRETCH_ATR) and rvol >= 1.25:
+                sweep_bonus = 1.25 if is_sweep_high else 1.0
+                score = round(stretch_up * min(rvol, 5.0) * sweep_bonus, 2)
+                return {
+                    'symbol': symbol, 'side': 'SHORT', 'session_name': session_name,
+                    'atr': atr, 'extreme': h, 'ema20': ema20, 'poc': poc_price,
+                    'stretch': stretch_up, 'rvol': rvol, 'score': score,
+                    'is_level_sweep': is_sweep_high, 'candle_delta_ratio': c_delta_ratio,
+                    'session_lvl': session_high
+                }
+
+            curr_stretch_down = (ema20 - c_curr) / atr
+            stretch_down = round((ema20 - l) / atr, 2)
+            is_sweep_low = l <= session_low
+            if curr_stretch_down >= 1.5 and ((is_sweep_low and stretch_down >= STRETCH_MIN_ATR) or stretch_down >= EXTREME_STRETCH_ATR) and rvol >= 1.25:
+                sweep_bonus = 1.25 if is_sweep_low else 1.0
+                score = round(stretch_down * min(rvol, 5.0) * sweep_bonus, 2)
+                return {
+                    'symbol': symbol, 'side': 'LONG', 'session_name': session_name,
+                    'atr': atr, 'extreme': l, 'ema20': ema20, 'poc': poc_price,
+                    'stretch': stretch_down, 'rvol': rvol, 'score': score,
+                    'is_level_sweep': is_sweep_low, 'candle_delta_ratio': c_delta_ratio,
+                    'session_lvl': session_low
+                }
+        except Exception:
+            return None
+        return None
+
+    # --- WEBSOCKET ОХОТА С ЛОГИРОВАНИЕМ И БЕЗ ОБРЫВОВ ПО ТАЙМАУТУ ---
+    async def run_ws_sniper_for_symbol(self, setup: dict):
+        symbol = setup['symbol']
+        side = setup['side']
+        
+        self.ws_cooldowns[symbol] = time.time() + WS_CANDIDATE_COOLDOWN_SEC
+        
+        market = self.data_exchange.market(symbol)
+        sniper = RealtimeFootprintSniper(setup, market['id'])
+        
+        await self.preload_recent_agg_trades(symbol, sniper)
+        
+        # Подключаемся к базовому эндпоинту и шлем явную подписку SUBSCRIBE
+        ws_url = "wss://fstream.binance.com/ws"
+        stream_name = f"{sniper.raw_symbol}@aggTrade"
+
+        await self.send_tg(
+            f"📡 [ТОП КАНДИДАТ -> WS]: {symbol} ({side}) | Score: {setup['score']}\n"
+            f"Stretch: {setup['stretch']:.2f} ATR | RVOL: {setup['rvol']:.1f}x | Sweep: {setup['is_level_sweep']}"
+        )
+
+        last_log_ts = time.time()
+        ws_ticks_received = 0
+        last_price = sniper.ws_extreme
+
+        try:
+            async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20) as ws:
+                # 1. Явная подписка с проверкой ответа биржи
+                sub_msg = {"method": "SUBSCRIBE", "params": [stream_name], "id": 1}
+                await ws.send(json.dumps(sub_msg))
+                logger.info(f"[WS {symbol}] Отправлена подписка на {stream_name}")
+
+                while time.time() - sniper.start_ts < WS_WATCH_TIMEOUT_SEC:
+                    if self.manual_pause:
+                        break
+                    if symbol in self._load_json(PAPER_TRACKER_FILE) or symbol in self._load_json(DEMO_TRACKER_FILE):
+                        break
+
+                    can_open, _, _ = self.get_slot_status(PAPER_TRACKER_FILE)
+                    if not can_open:
+                        logger.info(f"[WS {symbol}] Остановлен: все риск-слоты заняты.")
+                        break
+
+                    try:
+                        msg = await asyncio.wait_for(ws.recv(), timeout=20.0)
+                    except asyncio.TimeoutError:
+                        logger.warning(f"[WS {symbol}] 20 сек без тиков по {stream_name} (всего WS тиков: {ws_ticks_received})")
+                        continue
+
+                    data = json.loads(msg)
+                    
+                    # Обработка ответа на подписку или сервисных сообщений Binance
+                    if 'p' not in data:
+                        logger.info(f"[WS {symbol}] Сервисный ответ биржи: {data}")
+                        continue
+
+                    ws_ticks_received += 1
+                    price, qty, is_bm = float(data['p']), float(data['q']), bool(data['m'])
+                    last_price = price
+
+                    sniper.on_trade(price, qty, is_bm)
+                    triggered, trap_info = sniper.check_trapped_volume_trigger(price)
+
+                    if time.time() - last_log_ts >= 30:
+                        tot_v = sniper.total_buy_usd + sniper.total_sell_usd
+                        logger.info(
+                            f"[WS ДИАГНОСТИКА {symbol} ({side})] Цена: {price} | WS Экстр: {sniper.ws_extreme} | "
+                            f"Живых WS-тиков: {ws_ticks_received} | Объем: ${tot_v:,.0f} | ATR: {sniper.atr:.5f}"
+                        )
+                        last_log_ts = time.time()
+
+                    if triggered:
+                        logger.info(f"🔥 [ТРИГГЕР КЛАСТЕРА СРАБОТАЛ] {symbol} ({side}) @ {price} | Trap: {trap_info}")
+                        oi_ok, oi_15m, oi_5m, oi_desc = await self.check_oi_exhaustion(symbol)
+                        if oi_ok:
+                            async with self.entry_lock:
+                                if ENABLE_REAL_PAPER:
+                                    await self.open_paper_trade(symbol, side, price, sniper, trap_info, oi_15m, oi_5m, oi_desc)
+                                if ENABLE_DEMO_EXECUTION:
+                                    await self.execute_demo_trade(symbol, side, price, sniper, trap_info, oi_desc)
+                            break
+                else:
+                    logger.info(
+                        f"[WS {symbol}] Таймаут ({WS_WATCH_TIMEOUT_SEC}с). Получено WS-тиков: {ws_ticks_received} | "
+                        f"Посл. цена: {last_price} | WS Экстр: {sniper.ws_extreme}"
+                    )
+        except Exception as e:
+            logger.error(f"[WS ОШИБКА {symbol}]: {type(e).__name__} - {e}")
+        finally:
+            self.active_ws_watchers.pop(symbol, None)
+
+    # =========================================================
+    # КОНТУР А: ВИРТУАЛЬНАЯ ТОРГОВЛЯ С ПОЛНОЙ ТЕЛЕМЕТРИЕЙ
+    # =========================================================
+    async def open_paper_trade(
+        self, symbol: str, side: str, real_price: float,
+        sniper: RealtimeFootprintSniper, trap_info: dict,
+        oi_15m: float, oi_5m: float, oi_desc: str
+    ):
+        can_open, risk_cnt, tot_cnt = self.get_slot_status(PAPER_TRACKER_FILE)
+        if not can_open:
+            logger.info(f"Пропуск {symbol}: слоты риска заняты ({risk_cnt}/{MAX_AT_RISK_POSITIONS})")
+            return
+
+        atr = sniper.atr
+        wick = trap_info['extreme_wick']
+        trap_lvl = trap_info['trap_level']
+        setup = sniper.setup
+
+        if side == 'LONG':
+            sl_price = min(wick, trap_lvl) - (atr * STOP_BUFFER_ATR)
+            stop_dist = real_price - sl_price
+            tp1_price = max(real_price + atr * PARTIAL_TP_ATR, sniper.ema20)
+        else:
+            sl_price = max(wick, trap_lvl) + (atr * STOP_BUFFER_ATR)
+            stop_dist = sl_price - real_price
+            tp1_price = min(real_price - atr * PARTIAL_TP_ATR, sniper.ema20)
+
+        if stop_dist <= atr * 0.05:
+            logger.warning(f"Отмена входа {symbol}: слишком маленький stop_dist ({stop_dist})")
+            return
+
+        qty = min(FIXED_RISK_USD / stop_dist, MAX_POSITION_USD / real_price)
+        notional_usd = qty * real_price
+        entry_fee = notional_usd * TAKER_FEE_RATE
+
+        paper_trades = self._load_json(PAPER_TRACKER_FILE)
+        paper_trades[symbol] = {
+            "symbol": symbol,
+            "side": side,
+            "session_name": setup['session_name'],
+            "open_time": datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"),
+            "open_ts": time.time(),
+            "entry": real_price,
+            "atr": atr,
+            "stop_dist_atr": round(stop_dist / atr, 2),
+            "stretch_atr": setup['stretch'],
+            "rvol_15m": setup['rvol'],
+            "priority_score": setup['score'],
+            "is_level_sweep": setup['is_level_sweep'],
+            "candle_delta_ratio_15m": setup['candle_delta_ratio'],
+            "trapped_usd": trap_info['trapped_usd'],
+            "trapped_pct": trap_info['trapped_pct'],
+            "ws_total_vol_usd": trap_info['total_ws_vol'],
+            "ws_delta_ratio": trap_info['ws_delta_ratio'],
+            "ws_wait_sec": trap_info['ws_wait_sec'],
+            "oi_15m_pct": oi_15m,
+            "oi_5m_pct": oi_5m,
+            "initial_qty": qty,
+            "rem_qty": qty,
+            "sl": sl_price,
+            "tp1": tp1_price,
+            "is_be": 0,
+            "mfe_atr": 0.0,
+            "mae_atr": 0.0,
+            "realized_pnl_usd": -entry_fee
+        }
+        self._save_json(PAPER_TRACKER_FILE, paper_trades)
+
+        await self.send_tg(
+            f"🧪 [REAL PAPER ВХОД {side}]: {symbol} (Риск-слот {risk_cnt + 1}/{MAX_AT_RISK_POSITIONS})\n"
+            f"Цена Mainnet: {real_price:.5f} | Стоп: {round(stop_dist/atr, 2)} ATR\n"
+            f"Score: {setup['score']} (Stretch: {setup['stretch']} ATR, RVOL: {setup['rvol']}x)\n"
+            f"Заперто в хвосте: ${trap_info['trapped_usd']:,.0f} ({trap_info['trapped_pct']}%)\n"
+            f"{oi_desc}\n"
+            f"SL: {sl_price:.5f} | TP1: {tp1_price:.5f}"
+        )
+
+    async def manage_paper_positions(self):
+        paper_trades = self._load_json(PAPER_TRACKER_FILE)
+        if not paper_trades:
+            return
+
+        for symbol, t in list(paper_trades.items()):
+            try:
+                market = self.data_exchange.market(symbol)
+                klines = await self.data_exchange.fapiPublicGetKlines({'symbol': market['id'], 'interval': '1m', 'limit': 1})
+                if not klines:
+                    continue
+                k_high = float(klines[0][2])
+                k_low = float(klines[0][3])
+                k_close = float(klines[0][4])
+            except Exception:
+                continue
+
+            side = t["side"]
+            entry = t["entry"]
+            atr = t["atr"]
+            sl = t["sl"]
+            tp1 = t["tp1"]
+            is_be = t["is_be"]
+            rem_qty = t["rem_qty"]
+
+            if side == 'LONG':
+                cur_mfe = (k_high - entry) / atr
+                cur_mae = max(0.0, (entry - k_low) / atr)
+            else:
+                cur_mfe = (entry - k_low) / atr
+                cur_mae = max(0.0, (k_high - entry) / atr)
+
+            t["mfe_atr"] = round(max(t.get("mfe_atr", 0.0), cur_mfe), 2)
+            t["mae_atr"] = round(max(t.get("mae_atr", 0.0), cur_mae), 2)
+
+            sl_hit = (side == 'LONG' and k_low <= sl) or (side == 'SHORT' and k_high >= sl)
+            if sl_hit:
+                exit_price = sl
+                raw_diff = (exit_price - entry) if side == 'LONG' else (entry - exit_price)
+                exit_fee = (rem_qty * exit_price) * TAKER_FEE_RATE
+                final_pnl_usd = t["realized_pnl_usd"] + (raw_diff * rem_qty) - exit_fee
+                
+                total_pnl_atr = (final_pnl_usd / (t["initial_qty"] * atr)) if (t["initial_qty"] * atr) > 0 else 0.0
+                reason = "SL" if is_be == 0 else ("BE_STOP" if is_be == 1 else "TRAIL_STOP")
+                duration_min = round((time.time() - t.get("open_ts", time.time())) / 60.0, 1)
+
+                with open(PAPER_HISTORY_CSV, mode='a', newline='', encoding='utf-8') as f:
+                    csv.writer(f).writerow([
+                        t["open_time"], datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"),
+                        duration_min, t["session_name"], symbol, side,
+                        f"{entry:.6f}", f"{exit_price:.6f}", f"{atr:.6f}", t["stop_dist_atr"],
+                        t["stretch_atr"], t["rvol_15m"], t.get("priority_score", 0.0), t["is_level_sweep"], t["candle_delta_ratio_15m"],
+                        t["trapped_usd"], t["trapped_pct"], t["ws_total_vol_usd"], t["ws_delta_ratio"], t["ws_wait_sec"],
+                        t["oi_15m_pct"], t["oi_5m_pct"], is_be > 0, t["mfe_atr"], t["mae_atr"],
+                        reason, f"{total_pnl_atr:.2f}", f"{final_pnl_usd:.2f}"
+                    ])
+
+                del paper_trades[symbol]
+                self._save_json(PAPER_TRACKER_FILE, paper_trades)
+                await self.send_tg(
+                    f"🧾 [REAL PAPER ЗАКРЫТА — {reason}]: {symbol} ({side})\n"
+                    f"Время: {duration_min} мин | MFE: +{t['mfe_atr']} ATR | MAE: -{t['mae_atr']} ATR\n"
+                    f"Итог: {total_pnl_atr:+.2f} ATR ({final_pnl_usd:+.2f}$ чистыми)"
+                )
+                await self.record_cooldown(symbol, win=(final_pnl_usd > 0), source="REAL_PAPER")
+                continue
+
+            tp1_hit = is_be == 0 and ((side == 'LONG' and k_high >= tp1) or (side == 'SHORT' and k_low <= tp1))
+            if tp1_hit:
+                closed_qty = rem_qty * 0.5
+                t["rem_qty"] = rem_qty - closed_qty
+                raw_diff = (tp1 - entry) if side == 'LONG' else (entry - tp1)
+                tp_fee = (closed_qty * tp1) * TAKER_FEE_RATE
+                t["realized_pnl_usd"] += (raw_diff * closed_qty) - tp_fee
+
+                t["is_be"] = 1
+                t["sl"] = entry * 1.0012 if side == 'LONG' else entry * 0.9988
+                self._save_json(PAPER_TRACKER_FILE, paper_trades)
+                
+                _, risk_cnt, tot_cnt = self.get_slot_status(PAPER_TRACKER_FILE)
+                await self.send_tg(
+                    f"🎯 [REAL PAPER TP1 50%]: {symbol} переведена в БУ ({t['sl']:.5f})!\n"
+                    f"Зафиксировано: +{raw_diff * closed_qty - tp_fee:.2f}$\n"
+                    f"🔓 Риск-слот освобожден! (В риске: {risk_cnt}/{MAX_AT_RISK_POSITIONS}, всего: {tot_cnt})"
+                )
+                continue
+
+            if is_be >= 1:
+                trail_dist = atr * TRAILING_STOP_ATR
+                if side == 'LONG':
+                    new_sl = k_close - trail_dist
+                    if new_sl > sl + (atr * 0.25):
+                        t["sl"] = new_sl
+                        t["is_be"] = 2
+                else:
+                    new_sl = k_close + trail_dist
+                    if new_sl < sl - (atr * 0.25):
+                        t["sl"] = new_sl
+                        t["is_be"] = 2
+            self._save_json(PAPER_TRACKER_FILE, paper_trades)
+
+    # =========================================================
+    # КОНТУР Б: ДЕМО-СЧЕТ BINANCE
+    # =========================================================
+    async def execute_demo_trade(self, symbol: str, side: str, real_live_price: float, sniper: RealtimeFootprintSniper, trap_info: dict, oi_desc: str):
+        can_open, risk_cnt, _ = self.get_slot_status(DEMO_TRACKER_FILE)
+        if not can_open:
+            return
+
+        atr = sniper.atr
+        wick = trap_info['extreme_wick']
+        trap_lvl = trap_info['trap_level']
+
+        if side == 'LONG':
+            real_sl = min(wick, trap_lvl) - (atr * STOP_BUFFER_ATR)
+            stop_dist = real_live_price - real_sl
+            tp_dist = max(atr * PARTIAL_TP_ATR, sniper.ema20 - real_live_price)
+            order_side, close_side = 'buy', 'sell'
+        else:
+            real_sl = max(wick, trap_lvl) + (atr * STOP_BUFFER_ATR)
+            stop_dist = real_sl - real_live_price
+            tp_dist = max(atr * PARTIAL_TP_ATR, real_live_price - sniper.ema20)
+            order_side, close_side = 'sell', 'buy'
+
+        if stop_dist <= atr * 0.05:
+            return
+
+        try:
+            demo_ticker = await self.exec_exchange.fetch_ticker(symbol)
+            demo_price = float(demo_ticker.get('last') or demo_ticker.get('markPrice'))
+
+            if abs(demo_price - real_live_price) / real_live_price * 100.0 > 0.8:
+                await self.send_tg(f"⚠️ [DEMO SKIP] {symbol}: Рассинхрон Демо ({demo_price}) и Реала ({real_live_price}).")
+                return
+
+            raw_qty = min(FIXED_RISK_USD / stop_dist, MAX_POSITION_USD / demo_price)
+            amount = float(self.exec_exchange.amount_to_precision(symbol, raw_qty))
+            if amount * demo_price < 10.0:
+                return
+
+            await self.exec_exchange.set_leverage(LEVERAGE, symbol)
+            await self.exec_exchange.cancel_all_orders(symbol, params={'positionSide': side})
+            await self.exec_exchange.create_order(symbol, 'market', order_side, amount, None, {'positionSide': side})
+            await asyncio.sleep(0.8)
+
+            positions = await self.exec_exchange.fetch_positions([symbol])
+            active_pos = [
+                p for p in positions
+                if str(p.get('info', {}).get('positionSide', '')).upper() == side and float(p.get('contracts', 0)) != 0
+            ]
+            if not active_pos:
+                return
+
+            demo_entry = float(active_pos[0]['entryPrice'])
+            actual_qty = abs(float(active_pos[0]['contracts']))
+            final_sl = demo_entry - stop_dist if side == 'LONG' else demo_entry + stop_dist
+            final_tp = demo_entry + tp_dist if side == 'LONG' else demo_entry - tp_dist
+
+            await self.exec_exchange.create_order(
+                symbol, 'STOP_MARKET', close_side, actual_qty, None,
+                {'stopPrice': self.exec_exchange.price_to_precision(symbol, final_sl), 'positionSide': side, 'workingType': 'CONTRACT_PRICE'}
+            )
+            tp_qty = float(self.exec_exchange.amount_to_precision(symbol, actual_qty * 0.5))
+            if tp_qty * final_tp < 5.5:
+                tp_qty = actual_qty
+            await self.exec_exchange.create_order(
+                symbol, 'TAKE_PROFIT_MARKET', close_side, tp_qty, None,
+                {'stopPrice': self.exec_exchange.price_to_precision(symbol, final_tp), 'positionSide': side, 'workingType': 'CONTRACT_PRICE'}
+            )
+
+            demo_trades = self._load_json(DEMO_TRACKER_FILE)
+            demo_trades[symbol] = {
+                "symbol": symbol, "side": side, "entry": demo_entry,
+                "atr": atr, "initial_qty": actual_qty, "is_be": 0, "last_stop": final_sl
+            }
+            self._save_json(DEMO_TRACKER_FILE, demo_trades)
+            await self.send_tg(f"🎮 [DEMO ОРДЕР ОТКРЫТ]: {symbol} ({side}) @ {demo_entry:.5f} (Слот {risk_cnt + 1}/{MAX_AT_RISK_POSITIONS})")
+        except Exception as e:
+            logger.error(f"[Demo Exec Error {symbol}]: {e}")
+
+    async def manage_demo_positions(self):
+        if not ENABLE_DEMO_EXECUTION:
+            return
+        demo_trades = self._load_json(DEMO_TRACKER_FILE)
+        if not demo_trades:
+            return
+
+        for symbol, data in list(demo_trades.items()):
+            side, entry, atr = data["side"], data["entry"], data["atr"]
+            initial_qty, is_be, last_stop = data["initial_qty"], data["is_be"], data["last_stop"]
+            try:
+                positions = await self.exec_exchange.fetch_positions([symbol])
+                active_pos = [
+                    p for p in positions
+                    if str(p.get('info', {}).get('positionSide', '')).upper() == side and float(p.get('contracts', 0)) != 0
+                ]
+            except Exception:
+                continue
+
+            if not active_pos:
+                try:
+                    await self.exec_exchange.cancel_all_orders(symbol, params={'positionSide': side})
+                except Exception:
+                    pass
+                del demo_trades[symbol]
+                self._save_json(DEMO_TRACKER_FILE, demo_trades)
+                continue
+
+            actual_qty = abs(float(active_pos[0]['contracts']))
+            ticker = await self.exec_exchange.fetch_ticker(symbol)
+            curr_price = float(ticker.get('last') or ticker.get('markPrice'))
+            close_side = 'sell' if side == 'LONG' else 'buy'
+
+            if is_be == 0 and actual_qty < (initial_qty * 0.9):
+                try:
+                    await self.exec_exchange.cancel_all_orders(symbol, params={'positionSide': side})
+                    be_price = entry * 1.0012 if side == 'LONG' else entry * 0.9988
+                    await self.exec_exchange.create_order(
+                        symbol, 'STOP_MARKET', close_side, actual_qty, None,
+                        {'stopPrice': self.exec_exchange.price_to_precision(symbol, be_price), 'positionSide': side, 'workingType': 'CONTRACT_PRICE'}
+                    )
+                    data["is_be"], data["last_stop"] = 1, be_price
+                    self._save_json(DEMO_TRACKER_FILE, demo_trades)
+                except Exception:
+                    pass
+                continue
+
+            if is_be >= 1:
+                trail_dist = atr * TRAILING_STOP_ATR
+                if side == 'LONG':
+                    new_sl = curr_price - trail_dist
+                    if new_sl > last_stop + (atr * 0.25):
+                        try:
+                            await self.exec_exchange.cancel_all_orders(symbol, params={'positionSide': side})
+                            await self.exec_exchange.create_order(
+                                symbol, 'STOP_MARKET', close_side, actual_qty, None,
+                                {'stopPrice': self.exec_exchange.price_to_precision(symbol, new_sl), 'positionSide': side, 'workingType': 'CONTRACT_PRICE'}
+                            )
+                            data["is_be"], data["last_stop"] = 2, new_sl
+                            self._save_json(DEMO_TRACKER_FILE, demo_trades)
+                        except Exception:
+                            pass
+                else:
+                    new_sl = curr_price + trail_dist
+                    if new_sl < last_stop - (atr * 0.25):
+                        try:
+                            await self.exec_exchange.cancel_all_orders(symbol, params={'positionSide': side})
+                            await self.exec_exchange.create_order(
+                                symbol, 'STOP_MARKET', close_side, actual_qty, None,
+                                {'stopPrice': self.exec_exchange.price_to_precision(symbol, new_sl), 'positionSide': side, 'workingType': 'CONTRACT_PRICE'}
+                            )
+                            data["is_be"], data["last_stop"] = 2, new_sl
+                            self._save_json(DEMO_TRACKER_FILE, demo_trades)
+                        except Exception:
+                            pass
+
+    async def update_top_symbols(self):
+        if time.time() - self.last_top_update < 1800 and self.top_symbols:
+            return
+        try:
+            markets = await self.data_exchange.load_markets()
+            tickers = await self.data_exchange.fetch_tickers()
+            valid = []
+            for sym, t in tickers.items():
+                if sym.endswith(':USDT') and '/USDT' in sym:
+                    m = markets.get(sym, {})
+                    if 'TRADFI' in str(m.get('info', {}).get('subType', '')).upper():
+                        continue
+                    vol = float(t.get('quoteVolume') or 0)
+                    if vol >= MIN_VOLUME_24H:
+                        valid.append((sym, vol))
+            valid.sort(key=lambda x: x[1], reverse=True)
+            self.top_symbols = [x[0] for x in valid[:100]]
+            self.last_top_update = time.time()
+            logger.info(f"Загружено {len(self.top_symbols)} ликвидных пар.")
+        except Exception as e:
+            logger.error(f"Ошибка загрузки топ-100: {e}")
+
+    async def run(self):
+        asyncio.create_task(self.tg_command_loop())
+        await self.send_tg(
+            f"🚀 Запущен {BOT_ID} (Фикс WS + Логгер bot_debug.log)!\n"
+            f"Риск-слотов: {MAX_AT_RISK_POSITIONS} (общий лимит с БУ: {MAX_TOTAL_POSITIONS})\n"
+            f"Команды: /stats, /pause, /resume"
+        )
+        try:
+            while True:
+                await self.manage_paper_positions()
+                await self.manage_demo_positions()
+
+                in_session, session_name = self.is_killzone_active()
+                if not in_session or self.manual_pause:
+                    await asyncio.sleep(5)
+                    continue
+
+                can_open, risk_cnt, tot_cnt = self.get_slot_status(PAPER_TRACKER_FILE)
+                free_risk_slots = MAX_AT_RISK_POSITIONS - risk_cnt
+                free_total_slots = MAX_TOTAL_POSITIONS - tot_cnt
+                allowed_new = min(free_risk_slots, free_total_slots)
+
+                if not can_open or allowed_new <= 0:
+                    await asyncio.sleep(5)
+                    continue
+
+                await self.update_top_symbols()
+                paper_active = self._load_json(PAPER_TRACKER_FILE)
+                demo_active = self._load_json(DEMO_TRACKER_FILE)
+
+                candidates = [
+                    s for s in self.top_symbols
+                    if s not in paper_active and s not in demo_active
+                    and s not in self.active_ws_watchers and not self.is_cooldown(s)
+                ]
+
+                found_setups = []
+                for i in range(0, len(candidates), 10):
+                    batch = candidates[i:i + 10]
+                    results = await asyncio.gather(*(self.scan_symbol_for_setup(sym, session_name) for sym in batch))
+                    for setup in results:
+                        if setup:
+                            found_setups.append(setup)
+
+                if found_setups:
+                    found_setups.sort(key=lambda x: x['score'], reverse=True)
+                    max_ws_to_launch = max(0, (allowed_new + 2) - len(self.active_ws_watchers))
+                    for best_setup in found_setups[:max_ws_to_launch]:
+                        sym = best_setup['symbol']
+                        self.active_ws_watchers[sym] = asyncio.create_task(self.run_ws_sniper_for_symbol(best_setup))
+
+                await asyncio.sleep(5)
+        finally:
+            await self.data_exchange.close()
+            await self.exec_exchange.close()
+
+if __name__ == "__main__":
+    bot = DualMeanReversionBot()
+    asyncio.run(bot.run())

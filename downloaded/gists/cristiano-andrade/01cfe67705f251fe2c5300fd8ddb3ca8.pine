@@ -1,0 +1,665 @@
+"""
+=============================================================================
+BINANCE AI TRADER V12.0 (QUANTUM LEAP - COMPLETE SUITE)
+=============================================================================
+ESTRATÉGIA:
+1) SMART EXIT: Sai se RSI > 75 (Euforia).
+2) BTC SENTINEL: Bloqueia se BTC estiver fraco/morto.
+3) DRAWDOWN BRAKE: Reduz mão em caso de perdas.
+4) SCANNER LIVE: Treina a IA em tempo real e gera sinais.
+=============================================================================
+"""
+
+import os
+import sys
+import time
+import argparse
+import warnings
+from datetime import datetime, timedelta, timezone
+
+import requests
+import numpy as np
+import pandas as pd
+import pandas_ta as ta
+import joblib
+from xgboost import XGBRegressor, XGBClassifier
+
+warnings.filterwarnings("ignore")
+
+# =========================================================
+# 0) LOGS
+# =========================================================
+def log_info(msg): print(f"[{datetime.now().strftime('%H:%M:%S')}] ℹ️  {msg}")
+def log_process(msg): print(f"[{datetime.now().strftime('%H:%M:%S')}] ⚙️  {msg}")
+def log_success(msg): print(f"[{datetime.now().strftime('%H:%M:%S')}] ✅ {msg}")
+def log_warning(msg): print(f"[{datetime.now().strftime('%H:%M:%S')}] ⚠️  {msg}")
+
+# =========================================================
+# 1) CONFIGURAÇÃO (V12.0)
+# =========================================================
+class CFG:
+    DATA_DIR = "market_master_data"
+    
+    TOP_COINS = 50             
+    LOOKBACK_DAYS = 365
+
+    # Execution defaults
+    TARGET_ATR_MULT = 1.2
+    STOP_ATR_MULT = 1.5
+    ENTRY_HORIZON_HOURS = 6
+
+    # SMART EXIT CONFIG
+    RSI_EXIT_THRESHOLD = 75    
+    
+    # Horizons
+    HORIZONS = [24, 48, 72]
+    HORIZON_WEIGHTS = {24: 0.40, 48: 0.40, 72: 0.20}
+
+    # Costs
+    SLIPPAGE_BPS = 5
+    FEE_BPS = 10
+
+    # Risk Management
+    MIN_UTILITY = 0.10      
+    LAMBDA_RISK = 1.5       
+    GAMMA_DD = 1.0          
+
+    # Sizing
+    TARGET_ATR_PCT = 0.010  
+    MIN_SIZE = 0.10
+    MAX_SIZE = 2.00
+
+    BTC_SYMBOL = "BTCUSDT"
+
+    FEATURES = [
+        "bb_width", "bb_width_pctl", "bb_pctl",
+        "vol_ratio", "rsi", "adx",
+        "atr_pct", "atr_pct_ma24",
+        "dist_ema_200", "dist_vwap",
+        "trend_score",
+        "regime_code", "radar_code", "regime_ml_code",
+    ]
+
+for d in ["raw", "models", "predictions", "watchlist"]:
+    os.makedirs(os.path.join(CFG.DATA_DIR, d), exist_ok=True)
+
+BASE_SPOT = "https://api.binance.com"
+
+# =========================================================
+# 2) HELPERS
+# =========================================================
+def _bps_cost():
+    return (CFG.SLIPPAGE_BPS + CFG.FEE_BPS) / 10000.0
+
+def month_start(ts: pd.Timestamp) -> pd.Timestamp:
+    return pd.Timestamp(year=ts.year, month=ts.month, day=1, tz="UTC")
+
+def regime_from_adx(adx: float) -> str:
+    if adx >= 35: return "TREND_STRONG"
+    if adx >= 20: return "TREND_WEAK"
+    return "RANGE"
+
+def encode_regime(regime: str) -> int:
+    return {"RANGE": 0, "TREND_WEAK": 1, "TREND_STRONG": 2}.get(regime, 0)
+
+def encode_radar(radar: str) -> int:
+    return {"NONE": 0, "PRE_BREAKOUT": 1, "BREAKOUT": 2}.get(radar, 0)
+
+def entry_pullback(regime: str, radar: str) -> float:
+    if radar == "BREAKOUT":
+        return 0.02 if regime == "TREND_STRONG" else 0.05
+    if regime == "TREND_STRONG": return 0.05
+    if regime == "TREND_WEAK": return 0.15
+    return 0.25
+
+def position_size(atr_pct: float) -> float:
+    if not np.isfinite(atr_pct) or atr_pct <= 0: return CFG.MIN_SIZE
+    s = CFG.TARGET_ATR_PCT / float(atr_pct)
+    return float(np.clip(s, CFG.MIN_SIZE, CFG.MAX_SIZE))
+
+def compute_metrics(trades: pd.DataFrame) -> dict:
+    if trades.empty: return {"trades": 0}
+    pnl = trades["pnl_atr"].fillna(0.0).values
+    wins = (pnl > 0).sum(); losses = (pnl < 0).sum()
+    cum = np.cumsum(pnl)
+    dd = (cum - np.maximum.accumulate(cum)).min() if len(cum) else 0.0
+    return {
+        "trades": int(len(pnl)),
+        "winrate": float(wins / len(pnl)) if len(pnl) else 0.0,
+        "avg_ret": float(np.mean(pnl)),
+        "med_ret": float(np.median(pnl)),
+        "profit_factor": float(pnl[pnl > 0].sum() / abs(pnl[pnl < 0].sum())) if losses else np.inf,
+        "max_dd": float(dd),
+        "total_ret": float(pnl.sum()),
+    }
+
+def short_allowed(row) -> bool:
+    return (row["radar"] == "PRE_BREAKOUT" and row["regime_ml_code"] == 1 and row["p_long"] < 0.35)
+
+# =========================================================
+# 3) DATA ENGINE
+# =========================================================
+def fetch_deep_history(symbol: str) -> pd.DataFrame:
+    file_path = f"{CFG.DATA_DIR}/raw/{symbol}_v12.parquet"
+    days_back = CFG.LOOKBACK_DAYS + 100
+    start_ts_ms = int((datetime.now(timezone.utc) - timedelta(days=days_back)).timestamp() * 1000)
+
+    if os.path.exists(file_path):
+        try:
+            df = pd.read_parquet(file_path)
+            last_ts = df["open_time"].max().timestamp() * 1000
+            if last_ts > (time.time() * 1000) - 3600000 * 4: return df
+            start_ts_ms = int(last_ts) + 1
+        except: df = pd.DataFrame()
+    else: df = pd.DataFrame()
+
+    all_klines = []
+    current_start = start_ts_ms
+    max_loops = 80; loop_count = 0
+
+    while loop_count < max_loops:
+        params = {"symbol": symbol, "interval": "1h", "startTime": current_start, "limit": 1000}
+        try:
+            r = requests.get(f"{BASE_SPOT}/api/v3/klines", params=params, timeout=10)
+            if r.status_code != 200: break
+            data = r.json()
+            if not data: break
+            all_klines.extend(data)
+            current_start = data[-1][0] + 1
+            if data[-1][6] > (time.time() * 1000) - 3600000: break
+            loop_count += 1
+            time.sleep(0.1)
+        except: break
+
+    if all_klines:
+        new_df = pd.DataFrame(all_klines, columns=[
+            "open_time", "open", "high", "low", "close", "volume", 
+            "close_time", "q_vol", "n_trades", "taker_base", "taker_quote", "ignore"])
+        numeric_cols = ["open", "high", "low", "close", "volume"]
+        new_df[numeric_cols] = new_df[numeric_cols].astype(float)
+        new_df["open_time"] = pd.to_datetime(new_df["open_time"], unit="ms", utc=True)
+        new_df = new_df[["open_time", "open", "high", "low", "close", "volume"]]
+        df = pd.concat([df, new_df]) if not df.empty else new_df
+        df = df.drop_duplicates("open_time").sort_values("open_time").reset_index(drop=True)
+        df.to_parquet(file_path)
+    return df
+
+def prepare_btc_sentinel():
+    """Verifica saúde do mercado via BTC."""
+    log_process("Atualizando Sentinela do Bitcoin (BTCUSDT)...")
+    df = fetch_deep_history(CFG.BTC_SYMBOL)
+    if df.empty: return None
+    
+    df["ema_50"] = ta.ema(df["close"], 50)
+    df["ema_200"] = ta.ema(df["close"], 200)
+    df["rsi"] = ta.rsi(df["close"], 14)
+    adx_df = ta.adx(df["high"], df["low"], df["close"], length=14)
+    df["adx"] = adx_df[adx_df.columns[0]] if adx_df is not None else 0
+    
+    df["market_safe"] = np.where(
+        df["adx"] < 15,
+        (df["close"] > df["ema_50"]) & (df["rsi"] > 50),
+        (df["close"] > df["ema_50"]) | (df["rsi"] > 40)
+    )
+    
+    return df.set_index("open_time")[["market_safe"]]
+
+# =========================================================
+# 4) FEATURE ENGINEERING
+# =========================================================
+def analyze_market_context(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df["ema_20"] = ta.ema(df["close"], 20)
+    df["ema_50"] = ta.ema(df["close"], 50)
+    df["ema_200"] = ta.ema(df["close"], 200)
+    
+    pv = (df["close"] * df["volume"]).rolling(24).sum()
+    v = df["volume"].rolling(24).sum()
+    df["vwap_24h"] = pv / v
+    df["dist_vwap"] = (df["close"] / df["vwap_24h"].replace(0, np.nan)) - 1
+
+    df["rsi"] = ta.rsi(df["close"], 14)
+    df["atr"] = ta.atr(df["high"], df["low"], df["close"], length=14)
+    df["atr_pct"] = df["atr"] / df["close"]
+    df["atr_pct_ma24"] = df["atr_pct"].rolling(24).mean()
+
+    adx_df = ta.adx(df["high"], df["low"], df["close"], length=14)
+    df["adx"] = adx_df[adx_df.columns[0]] if adx_df is not None and not adx_df.empty else 0.0
+
+    bb = ta.bbands(df["close"], length=20, std=2.0)
+    if bb is not None:
+        col_lower = [c for c in bb.columns if c.lower().startswith("bbl")][0]
+        col_upper = [c for c in bb.columns if c.lower().startswith("bbu")][0]
+        col_mid = [c for c in bb.columns if c.lower().startswith("bbm")][0]
+        df["bb_width"] = (bb[col_upper] - bb[col_lower]) / bb[col_mid]
+        df["bb_width_pctl"] = df["bb_width"].rolling(100).rank(pct=True)
+        den = (bb[col_upper] - bb[col_lower]).replace(0, np.nan)
+        df["bb_pctl"] = (df["close"] - bb[col_lower]) / den
+
+    df["vol_ma"] = df["volume"].rolling(72).mean()
+    df["vol_ratio"] = df["volume"] / df["vol_ma"].replace(0, np.nan)
+    df["dist_ema_200"] = (df["close"] / df["ema_200"]) - 1
+    df["trend_score"] = np.where(df["ema_50"] > df["ema_200"], 1, -1)
+
+    df["regime"] = df["adx"].apply(regime_from_adx)
+    df["regime_code"] = df["regime"].apply(encode_regime)
+
+    df["radar"] = "NONE"
+    if "bb_width_pctl" in df.columns:
+        df.loc[df["bb_width_pctl"] < 0.20, "radar"] = "PRE_BREAKOUT"
+    df.loc[(df["bb_pctl"] > 0.95) & (df["vol_ratio"] > 1.5), "radar"] = "BREAKOUT"
+    df["radar_code"] = df["radar"].apply(encode_radar)
+    df["regime_ml_code"] = 0
+
+    return df.dropna().reset_index(drop=True)
+
+# =========================================================
+# 5) EXECUTION SIM (SMART EXIT)
+# =========================================================
+def simulate_trade_ret_atr(df: pd.DataFrame, i: int, side: str, horizon: int) -> float:
+    n = len(df)
+    if i >= n - horizon: return 0.0
+    atr = df.loc[i, "atr"]
+    if not np.isfinite(atr) or atr <= 0: return 0.0
+
+    px = df.loc[i, "close"]
+    pb = entry_pullback(df.loc[i, "regime"], df.loc[i, "radar"])
+    cost = _bps_cost()
+    
+    highs = df["high"].values; lows = df["low"].values; closes = df["close"].values
+    rsis = df["rsi"].values 
+
+    if side == "LONG":
+        entry = px - atr * pb
+        entry_lows = lows[i + 1: i + 1 + CFG.ENTRY_HORIZON_HOURS]
+        fill_mask = entry_lows <= entry
+        if not fill_mask.any(): return 0.0
+        
+        fill_idx = int(np.argmax(fill_mask))
+        start = i + 1 + fill_idx
+        end = min(i + 1 + horizon, n)
+        
+        outcome = 0.0
+        tp_price = entry + atr * CFG.TARGET_ATR_MULT
+        sl_price = entry - atr * CFG.STOP_ATR_MULT
+        trade_active = True
+        
+        for k in range(start, end):
+            c_high = highs[k]
+            c_low = lows[k]
+            c_rsi = rsis[k]
+            
+            if c_low <= sl_price:
+                outcome = -CFG.STOP_ATR_MULT
+                trade_active = False
+                break
+                
+            if c_high >= tp_price:
+                outcome = CFG.TARGET_ATR_MULT
+                trade_active = False
+                break
+                
+            if c_rsi >= CFG.RSI_EXIT_THRESHOLD:
+                exit_px = closes[k]
+                outcome = (exit_px - entry) / atr
+                trade_active = False
+                break
+        
+        if trade_active:
+            final_px = closes[end-1]
+            outcome = (final_px - entry) / atr
+            
+        return float(outcome - 2 * cost)
+        
+    else: 
+        entry = px + atr * pb
+        entry_highs = highs[i + 1: i + 1 + CFG.ENTRY_HORIZON_HOURS]
+        fill_mask = entry_highs >= entry
+        if not fill_mask.any(): return 0.0
+        
+        fill_idx = int(np.argmax(fill_mask))
+        start = i + 1 + fill_idx
+        end = min(i + 1 + horizon, n)
+        
+        fut_highs = highs[start:end]; fut_lows = lows[start:end]
+        tp = entry - atr * CFG.TARGET_ATR_MULT
+        sl = entry + atr * CFG.STOP_ATR_MULT
+        
+        hit_tp = fut_lows <= tp
+        hit_sl = fut_highs >= sl
+        
+        if hit_tp.any() and not hit_sl.any(): r = CFG.TARGET_ATR_MULT
+        elif hit_sl.any() and not hit_tp.any(): r = -CFG.STOP_ATR_MULT
+        elif hit_tp.any() and hit_sl.any():
+            r = CFG.TARGET_ATR_MULT if int(np.argmax(hit_tp)) < int(np.argmax(hit_sl)) else -CFG.STOP_ATR_MULT
+        else: r = (entry - closes[end-1]) / atr
+        return float(r - 2 * cost)
+
+def build_targets_multi(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy().reset_index(drop=True)
+    n = len(df); hmax = max(CFG.HORIZONS)
+    for h in CFG.HORIZONS:
+        tl = np.zeros(n); ts = np.zeros(n)
+        for i in range(n - h):
+            tl[i] = simulate_trade_ret_atr(df, i, "LONG", h)
+            ts[i] = simulate_trade_ret_atr(df, i, "SHORT", h)
+        df[f"target_long_{h}h"] = tl
+        df[f"target_short_{h}h"] = ts
+    return df.iloc[:-hmax].reset_index(drop=True)
+
+# =========================================================
+# 6) ML
+# =========================================================
+def fit_regime_ml(train_df: pd.DataFrame):
+    try:
+        from sklearn.cluster import KMeans
+    except: return None
+    cols = ["atr_pct", "adx", "vol_ratio", "dist_ema_200"]
+    X = train_df[cols].replace([np.inf, -np.inf], np.nan).dropna()
+    if len(X) < 2000: return None
+    km = KMeans(n_clusters=3, n_init=10, random_state=42).fit(X.values)
+    return km
+
+def apply_regime_ml(df: pd.DataFrame, km):
+    if km is None:
+        df["regime_ml_code"] = df["regime_code"]
+        return df
+    cols = ["atr_pct", "adx", "vol_ratio", "dist_ema_200"]
+    X = df[cols].replace([np.inf, -np.inf], np.nan).fillna(0.0).values
+    lab = km.predict(X)
+    tmp = df.copy(); tmp["_c"] = lab
+    order = tmp.groupby("_c")["adx"].mean().sort_values().index.tolist()
+    remap = {c: i for i, c in enumerate(order)}
+    df["regime_ml_code"] = pd.Series(lab).map(remap).astype(int).values
+    return df
+
+def train_models(train_df: pd.DataFrame):
+    if len(train_df) < 5000: return None
+    train_df = sanitize_features(train_df, CFG.FEATURES)
+    X = train_df[CFG.FEATURES]
+    y_dir = (train_df["target_long_48h"] > train_df["target_short_48h"]).astype(int)
+    
+    dir_model = XGBClassifier(n_estimators=300, max_depth=5, learning_rate=0.05, n_jobs=-1, random_state=42)
+    dir_model.fit(X, y_dir)
+    
+    reg_params = dict(n_estimators=400, max_depth=6, learning_rate=0.04, n_jobs=-1, random_state=42)
+    regs = {}
+    for h in CFG.HORIZONS:
+        yL = train_df[f"target_long_{h}h"].clip(-CFG.STOP_ATR_MULT, CFG.TARGET_ATR_MULT)
+        yS = train_df[f"target_short_{h}h"].clip(-CFG.STOP_ATR_MULT, CFG.TARGET_ATR_MULT)
+        mL = XGBRegressor(**reg_params); mL.fit(X, yL)
+        mS = XGBRegressor(**reg_params); mS.fit(X, yS)
+        regs[h] = (mL, mS)
+    return {"dir": dir_model, "regs": regs}
+
+def score_models(models, df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    X = sanitize_features(df, CFG.FEATURES)[CFG.FEATURES]
+    for h, (mL, mS) in models["regs"].items():
+        df[f"er_long_{h}h"] = mL.predict(X)
+        df[f"er_short_{h}h"] = mS.predict(X)
+    
+    df["er_long"] = 0.0; df["er_short"] = 0.0
+    for h, w in CFG.HORIZON_WEIGHTS.items():
+        df["er_long"] += w * df[f"er_long_{h}h"]
+        df["er_short"] += w * df[f"er_short_{h}h"]
+        
+    df["p_long"] = models["dir"].predict_proba(X)[:, 1]
+    df["risk_pct"] = (CFG.STOP_ATR_MULT * df["atr"]) / df["close"]
+    df["dd_proxy"] = df["atr_pct_ma24"].fillna(df["atr_pct"])
+    
+    df["utility_long"] = df["er_long"] - (CFG.LAMBDA_RISK * df["risk_pct"]) - (CFG.GAMMA_DD * df["dd_proxy"])
+    df["utility_short"] = df["er_short"] - (CFG.LAMBDA_RISK * df["risk_pct"]) - (CFG.GAMMA_DD * df["dd_proxy"])
+    df["utility_long"] *= df["p_long"]
+    df["utility_short"] *= (1.0 - df["p_long"])
+    
+    df.loc[df["radar"] == "PRE_BREAKOUT", "utility_long"] = np.nan
+    df["utility_long"] = df["utility_long"].fillna(-1.0)
+    df.loc[df["radar"] == "PRE_BREAKOUT", "utility_short"] *= 1.2
+    
+    mask_allow_short = df.apply(short_allowed, axis=1)
+    df.loc[~mask_allow_short, "utility_short"] = np.nan
+    df["utility_short"] = df["utility_short"].fillna(-1.0)
+    
+    df["side"] = "LONG"
+    df.loc[df["utility_short"] > df["utility_long"], "side"] = "SHORT"
+    df["utility"] = np.where(df["side"] == "LONG", df["utility_long"], df["utility_short"])
+    df["er"] = np.where(df["side"] == "LONG", df["er_long"], df["er_short"])
+    
+    return df
+
+def sanitize_features(df, cols):
+    df = df.copy()
+    df[cols] = df[cols].replace([np.inf, -np.inf], np.nan).fillna(0.0).clip(-10.0, 10.0)
+    return df
+
+def save_live_watchlist(picks: pd.DataFrame):
+    if picks.empty: return
+    latest_path = f"{CFG.DATA_DIR}/watchlist/latest_watchlist_v12_quantum.parquet"
+    picks.to_parquet(latest_path)
+    log_success(f"Watchlist salva em: {latest_path}")
+
+def save_predictions(df_scored: pd.DataFrame, suffix: str = ""):
+    if df_scored.empty: return
+    path = f"{CFG.DATA_DIR}/predictions/predictions_log{suffix}.parquet"
+    df = df_scored.copy(); df["run_timestamp"] = pd.Timestamp.utcnow()
+    if os.path.exists(path): df = pd.concat([pd.read_parquet(path), df], ignore_index=True)
+    df.to_parquet(path)
+
+# =========================================================
+# 7) MAIN LOGIC (SCAN & BACKTEST)
+# =========================================================
+def get_universe():
+    try:
+        r = requests.get(f"{BASE_SPOT}/api/v3/ticker/24hr", timeout=10).json()
+        univ = pd.DataFrame(r)
+        univ["quoteVolume"] = pd.to_numeric(univ["quoteVolume"], errors="coerce")
+        univ = univ[univ["symbol"].str.endswith("USDT") & ~univ["symbol"].str.contains("UP|DOWN|USDC|FDUSD")]
+        return univ.nlargest(CFG.TOP_COINS, "quoteVolume")["symbol"].tolist()
+    except: return []
+
+def walk_forward_backtest(symbols):
+    btc_sentinel = prepare_btc_sentinel()
+    if btc_sentinel is None:
+        log_warning("Erro no Sentinela BTC.")
+        return
+
+    per_symbol = {}
+    log_info(f"PREPARANDO DADOS (V12 QUANTUM)...")
+    
+    loaded = 0
+    for i, sym in enumerate(symbols):
+        sys.stdout.write(f"\r   [{i+1}/{len(symbols)}] Baixando {sym}...")
+        sys.stdout.flush()
+        try:
+            raw = fetch_deep_history(sym)
+            if len(raw) < 1200: continue
+            feat = analyze_market_context(raw)
+            feat["symbol"] = sym
+            lab = build_targets_multi(feat)
+            lab["symbol"] = sym
+            per_symbol[sym] = lab
+            loaded += 1
+        except: continue
+    
+    print("")
+    log_success(f"Dados carregados para {loaded} ativos.")
+    if not per_symbol: return
+
+    full = pd.concat(per_symbol.values(), ignore_index=True).sort_values("open_time").reset_index(drop=True)
+    start_utc = month_start(full["open_time"].min())
+    end_utc = full["open_time"].max()
+    months = pd.date_range(start=start_utc, end=end_utc, freq="MS", tz="UTC")
+    
+    all_trades = []
+    cumulative = 0.0
+    
+    log_info("INICIANDO BACKTEST V12 (SMART EXIT + SENTINEL)...")
+    
+    for m0 in months:
+        m1 = m0 + pd.offsets.MonthBegin(1)
+        train = full[full["open_time"] < m0].copy()
+        test = full[(full["open_time"] >= m0) & (full["open_time"] < m1)].copy()
+        
+        log_process(f"Processando: {m0.strftime('%Y-%m')}")
+        if len(train) < 5000 or test.empty: continue
+        
+        km = fit_regime_ml(train)
+        train = apply_regime_ml(train, km)
+        test = apply_regime_ml(test, km)
+        
+        models = train_models(train)
+        if models is None: continue
+        
+        monthly_trades = []
+        for ts, slice_ts in test.groupby("open_time"):
+            # BTC CHECK
+            btc_ok = True
+            if ts in btc_sentinel.index:
+                if not btc_sentinel.loc[ts, "market_safe"]:
+                    btc_ok = False
+            if not btc_ok: continue 
+
+            pred = score_models(models, slice_ts)
+            cand = pred[pred["utility"] >= CFG.MIN_UTILITY].copy()
+            if cand.empty: continue
+            
+            cand = cand.sort_values("utility", ascending=False).head(1)
+            
+            # Drawdown Brake
+            current_dd = 0.0
+            if all_trades:
+                equity = np.cumsum([t['pnl_atr'] for t in all_trades])
+                peak = np.maximum.accumulate(equity)
+                current_dd = (equity - peak)[-1]
+            
+            dd_penalty = 1.0
+            if current_dd < -100: dd_penalty = 0.25 
+            elif current_dd < -50: dd_penalty = 0.50
+            
+            for _, r in cand.iterrows():
+                base_h = 48
+                ret = float(r[f"target_long_{base_h}h"] if r["side"] == "LONG" else r[f"target_short_{base_h}h"])
+                
+                sz = position_size(float(r["atr_pct"]))
+                if r["regime_ml_code"] == 2: sz *= 1.2
+                elif r["regime_ml_code"] == 0: sz *= 0.8
+                sz *= dd_penalty
+                
+                sz = float(np.clip(sz, CFG.MIN_SIZE, CFG.MAX_SIZE))
+                pnl = ret * sz
+                
+                monthly_trades.append({
+                    "open_time": ts, "symbol": r["symbol"], "side": r["side"], "pnl_atr": pnl
+                })
+                all_trades.append(monthly_trades[-1])
+        
+        if monthly_trades:
+            df_m = pd.DataFrame(monthly_trades)
+            m_ret = df_m["pnl_atr"].sum()
+            cumulative += m_ret
+            color = "\033[92m" if m_ret > 0 else "\033[91m"
+            reset = "\033[0m"
+            print(f"      -> {len(df_m)} trades | PnL: {color}{m_ret:.2f}{reset} ATR | Acum: {cumulative:.2f}")
+
+    trades = pd.DataFrame(all_trades)
+    metrics = compute_metrics(trades)
+    print("\n" + "="*80)
+    print("WALK-FORWARD RESULT V12.0 (QUANTUM LEAP)")
+    print("="*80)
+    for k, v in metrics.items(): print(f"{k:>14}: {v}")
+    if not trades.empty: save_predictions(trades.rename(columns={"symbol": "PAR"}), suffix="_v12_quantum")
+
+def run_scan(symbols):
+    log_info(f"INICIANDO SCANNER V12.0 (Quantum)...")
+    
+    # 1. BTC Check
+    btc_df = fetch_deep_history(CFG.BTC_SYMBOL)
+    if btc_df.empty: 
+        log_warning("BTC Data Error"); return
+        
+    btc_df["ema_50"] = ta.ema(btc_df["close"], 50)
+    btc_df["rsi"] = ta.rsi(btc_df["close"], 14)
+    adx_df = ta.adx(btc_df["high"], btc_df["low"], btc_df["close"], length=14)
+    btc_df["adx"] = adx_df[adx_df.columns[0]]
+    
+    last_btc = btc_df.iloc[-1]
+    btc_safe = (last_btc["adx"] < 15 and (last_btc["close"] > last_btc["ema_50"] and last_btc["rsi"] > 50)) or \
+               (last_btc["adx"] >= 15 and (last_btc["close"] > last_btc["ema_50"] or last_btc["rsi"] > 40))
+               
+    if not btc_safe:
+        log_warning("🚫 BTC Market Unsafe. Scan Abortado.")
+        return
+        
+    # 2. Prepare Data
+    train_dfs = []
+    live_rows = []
+    
+    log_process(f"Baixando e processando {len(symbols)} ativos...")
+    for i, sym in enumerate(symbols):
+        try:
+            raw = fetch_deep_history(sym)
+            if len(raw) < 1200: continue
+            feat = analyze_market_context(raw)
+            
+            # Dados de Treino (Targets)
+            lab = build_targets_multi(feat)
+            lab["symbol"] = sym
+            train_dfs.append(lab)
+            
+            # Dados Live (Última linha)
+            last = feat.iloc[[-1]].copy()
+            last["symbol"] = sym
+            live_rows.append(last)
+        except: continue
+        
+    if not train_dfs: return
+    
+    full_train = pd.concat(train_dfs).reset_index(drop=True)
+    full_live = pd.concat(live_rows).reset_index(drop=True)
+    
+    # 3. Train Models
+    log_process("Treinando Modelos IA...")
+    km = fit_regime_ml(full_train)
+    full_train = apply_regime_ml(full_train, km)
+    full_live = apply_regime_ml(full_live, km)
+    
+    models = train_models(full_train)
+    if models is None: return
+    
+    # 4. Predict
+    log_process("Gerando Sinais...")
+    scored = score_models(models, full_live)
+    
+    # 5. Filter
+    picks = scored[scored["utility"] >= CFG.MIN_UTILITY].sort_values("utility", ascending=False)
+    
+    print("\n" + "=" * 100)
+    print("🚀 V12.0 QUANTUM SIGNALS (SMART EXIT ENABLED)")
+    print("-" * 100)
+    
+    if picks.empty:
+        print("(Sem sinais no momento)")
+    else:
+        print(f"{'PAR':<10} | {'SIDE':<5} | {'UTIL':<6} | {'RISK%':<7} | {'SIZE':<5} | {'REGIME':<10} | {'RSI':<4}")
+        for _, r in picks.head(15).iterrows():
+            sz = position_size(float(r["atr_pct"]))
+            if r["regime_ml_code"] == 2: sz *= 1.2
+            elif r["regime_ml_code"] == 0: sz *= 0.8
+            sz = float(np.clip(sz, CFG.MIN_SIZE, CFG.MAX_SIZE))
+            
+            print(f"{r['symbol']:<10} | {r['side']:<5} | {r['utility']:<6.2f} | {r['risk_pct']:<7.2f} | "
+                  f"{sz:<5.2f} | {r['regime']:<10} | {int(r['rsi']):<4}")
+                  
+        save_live_watchlist(picks)
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=["scan", "backtest"], default="scan")
+    args = parser.parse_args()
+    symbols = get_universe()
+    if args.mode == "scan": run_scan(symbols)
+    else: walk_forward_backtest(symbols)
+
+if __name__ == "__main__":
+    main()

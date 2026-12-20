@@ -1,0 +1,414 @@
+use std::collections::HashMap;
+//use std::io;
+use std::rc::Rc;
+use AST::*;
+
+// nice an clean executor returned by build()
+type Executor = Rc<dyn Fn(&mut Machine) -> Option<()>>;
+// the actual executor needs separation between memory and functions for mutability reasons
+type BrokenExecutor = Rc<dyn Fn(&mut Memory, &Functions) -> Option<()>>;
+
+enum AST {
+    Number(i128),
+    Plus(Box<AST>, Box<AST>),
+    Minus(Box<AST>, Box<AST>),
+    BinaryFunction(String, Box<AST>, Box<AST>), //function call, definition is manual in this example
+    If(Box<AST>, Box<AST>, Box<AST>),
+    Variable(String),
+}
+
+impl AST {
+    // builds a closure that executes the AST and can be called from other closures
+    fn build_segment(
+        self,
+        machine: &mut Machine,
+        next: BrokenExecutor,             // what to execute after this block
+        to_drop: Option<Vec<Rc<String>>>, // variables to drop at the end of this block
+        returned: bool,                   // true if the result is the returned value of a function
+    ) -> BrokenExecutor {
+        match self {
+            // push a constant to the stack, eventually dropping variables out of scope
+            Number(value) => {
+                if let Some(variables) = to_drop {
+                    // fetches the addresses to drop
+                    let variables: Vec<usize> = variables
+                        .iter()
+                        .map(|var| machine.memory.symbol_table[&**var])
+                        .collect();
+                    Rc::new(move |memory, functions| {
+                        memory.stack.push(value);
+                        for variable in variables.iter() {
+                            memory.pop_variable(*variable)?;
+                        }
+                        next(memory, functions)
+                    })
+                } else {
+                    Rc::new(move |memory, functions| {
+                        memory.stack.push(value);
+                        next(memory, functions)
+                    })
+                }
+            }
+            // push a variable to the stack, eventually dropping variables out of scope
+            Variable(name) => {
+                // the variable must already be declared
+                // the parser would have caught it if it didn't
+                let address = machine.memory.symbol_table[&name];
+                if let Some(variables) = to_drop {
+                    // fetches the addresses to drop
+                    let variables: Vec<usize> = variables
+                        .iter()
+                        .map(|var| machine.memory.symbol_table[&**var])
+                        .collect();
+                    Rc::new(move |memory, functions| {
+                        memory.stack.push(memory.get_variable(address)?);
+                        for variable in variables.iter() {
+                            memory.pop_variable(*variable)?;
+                        }
+                        next(memory, functions)
+                    })
+                } else {
+                    Rc::new(move |memory, functions| {
+                        memory.stack.push(memory.get_variable(address)?);
+                        next(memory, functions)
+                    })
+                }
+            }
+            // pops two value from stack and pushes the sum onto it
+            Plus(first, second) => {
+                let sum: BrokenExecutor = Rc::new(move |memory, functions| {
+                    let second = memory.stack.pop()?;
+                    let first = memory.stack.pop()?;
+                    memory.stack.push(first + second);
+                    next(memory, functions)
+                });
+                // dropping variables is delegated to the second argument
+                // first will eventually call second which will call sum
+                let second = (*second).build_segment(machine, sum, to_drop, false);
+                (*first).build_segment(machine, second, None, false)
+            }
+            // pops two value from stack and pushes the difference onto it
+            Minus(first, second) => {
+                let subtraction: BrokenExecutor = Rc::new(move |memory, functions| {
+                    let second = memory.stack.pop()?;
+                    let first = memory.stack.pop()?;
+                    memory.stack.push(first - second);
+                    next(memory, functions)
+                });
+                // dropping variables is delegated to the second argument
+                // first will eventually call second which will call subtraction
+                let second = (*second).build_segment(machine, subtraction, to_drop, false);
+                (*first).build_segment(machine, second, None, false)
+            }
+            If(condition, yes, no) => {
+                // both calling next and dropping variables is delegated to the branches,
+                // the value of return is propagated to the branches (unlike in other constructs)
+                // all this allows tail call optimization
+                let to_drop_clone = to_drop
+                    .as_ref()
+                    .map(|variables| variables.iter().map(Rc::clone).collect());
+                // one branch receives a clone of variables to drop and of the next closure
+                let yes = (*yes).build_segment(machine, next.clone(), to_drop_clone, returned);
+                let no = (*no).build_segment(machine, next, to_drop, returned);
+                let test: BrokenExecutor = Rc::new(move |memory, functions| {
+                    let condition = memory.stack.pop()?;
+                    if condition == 0 {
+                        yes(memory, functions)
+                    } else {
+                        no(memory, functions)
+                    }
+                });
+                // the condition will call test which will call either yes or no
+                (*condition).build_segment(machine, test, None, false)
+            }
+            BinaryFunction(name, arg1, arg2) => {
+                // if the result will be returned (meaning it's a tail call), the return address is not pushed,
+                // the callee function will just find the return address of the current function,
+                // the current function will not jump to it's return address,
+                // the variables have already been dropped
+                let code_point = machine.functions.tags.get(&name);
+                let call: BrokenExecutor = if returned {
+                    // if the function already exists the codepoint is hardcoded in the closure
+                    if let Some(&point) = code_point {
+                        Rc::new(move |memory, functions| functions.code[point](memory, functions))
+                    } else {
+                        //it it's not it's fetched at every call
+                        Rc::new(move |memory, functions| {
+                            let &point = functions.tags.get(&name)?;
+                            functions.code[point](memory, functions)
+                        })
+                    }
+                } else {
+                    // if it's not a tail call, the return address (the next() closure) is pushed
+                    // to the return_addresses stack.
+                    // the closure is inside an Rc, cloning is for free
+                    let address = machine.functions.code.len();
+                    machine.functions.code.push(next);
+                    // if the function already exists the codepoint is hardcoded in the closure
+                    if let Some(&point) = code_point {
+                        Rc::new(move |memory, functions| {
+                            memory.return_addresses.push(address);
+                            functions.code[point](memory, functions)
+                        })
+                    } else {
+                        //it it's not it's fetched at every call
+                        Rc::new(move |memory, functions| {
+                            memory.return_addresses.push(address);
+                            let &point = functions.tags.get(&name)?;
+                            functions.code[point](memory, functions)
+                        })
+                    }
+                };
+                // dropping variables is delegated to the second argument
+                let second = (*arg2).build_segment(machine, call, to_drop, false);
+                (*arg1).build_segment(machine, second, None, false)
+            } //_ => Rc::new(|_, _| None),
+        }
+    }
+
+    fn build(self, machine: &mut Machine) -> Executor {
+        // build the closure to run an expression
+        let segment = self.build_segment(machine, Rc::new(|_, _| Some(())), None, false);
+        // returns a cleaner closure that breaks up machine
+        Rc::new(move |machine| {
+            let Machine { memory, functions } = machine;
+            let ret = segment(memory, functions);
+            // free unused stack space
+            // I don't want to free it during execution, to make it faster, might change later
+            machine.memory.stack.shrink_to_fit();
+            machine.memory.return_addresses.clear();
+            machine.memory.return_addresses.shrink_to_fit();
+            return ret;
+        })
+    }
+}
+
+struct Memory {
+    stack: Vec<i128>,
+    symbol_table: HashMap<String, usize>,
+    variables: Vec<Vec<i128>>,
+    return_addresses: Vec<usize>,
+}
+
+impl Memory {
+    fn get_variable(&self, address: usize) -> Option<i128> {
+        // last() returns an Option<&i32> we need to remove the borrow
+        Some(*self.variables[address].last()?)
+    }
+
+    fn push_variable(&mut self, address: usize, value: i128) {
+        self.variables[address].push(value);
+    }
+
+    // pop a variable
+    // return option for error checking
+    fn pop_variable(&mut self, address: usize) -> Option<i128> {
+        let var = &mut self.variables[address];
+        let ret = var.pop();
+        // trim if the stack is a bit more half empty, to free memory
+        // I want to avoid trimming and reallocating continuously when pushing and popping the same variable multiple times
+        if var.capacity() >= 32 && var.len() < (var.capacity() / 2) - 32 {
+            var.shrink_to_fit();
+        }
+        return ret;
+    }
+}
+
+// wrapper for type declaration of BrokenExecutor
+struct Functions {
+    tags: HashMap<String, usize>,
+    code: Vec<BrokenExecutor>,
+}
+
+struct Machine {
+    memory: Memory,
+    functions: Functions,
+}
+
+impl Machine {
+    // returns an empty machine
+    fn new() -> Self {
+        Self {
+            memory: Memory {
+                stack: Vec::new(),
+                variables: Vec::new(),
+                return_addresses: Vec::new(),
+                symbol_table: HashMap::new(),
+            },
+            functions: Functions {
+                tags: HashMap::new(),
+                code: Vec::new(),
+            },
+        }
+    }
+
+    // if an entry for the symbol already exists, returns the address
+    // otherwise it creates a new one and returns the address
+    fn define_variable(&mut self, name: String) -> usize {
+        if let Some(&address) = self.memory.symbol_table.get(&name) {
+            address
+        } else {
+            let address = self.memory.variables.len();
+            self.memory.symbol_table.insert(name, address);
+            self.memory.variables.push(Vec::new());
+            address
+        }
+    }
+
+    // adds a new function
+    fn define_binary_function(&mut self, name: String, arg1: String, arg2: String, ast: AST) {
+        let addr1 = self.define_variable(arg1.clone());
+        let addr2 = self.define_variable(arg2.clone());
+        let arg1_name = Rc::new(arg1);
+        let arg2_name = Rc::new(arg2);
+
+        // compiles the body of the function
+        let body = ast.build_segment(
+            self,
+            // after running the function, this will pop the return address and jump to it
+            Rc::new(|memory, functions| {
+                let point = memory.return_addresses.pop()?;
+                functions.code[point](memory, functions)
+            }),
+            Some(vec![arg1_name, arg2_name]), // the block will drop the arguments
+            true, // sets the returned flag to true, for tail call optimization
+        );
+
+        // a function will pop its argument from the stack, put them into variables,
+        // and finally will run the body
+        let call: BrokenExecutor = Rc::new(move |memory, functions| {
+            let arg2 = memory.stack.pop()?;
+            let arg1 = memory.stack.pop()?;
+            memory.push_variable(addr1, arg1);
+            memory.push_variable(addr2, arg2);
+            body(memory, functions)
+        });
+
+        // the closure is stored in the machine
+        self.functions.tags.insert(name, self.functions.code.len());
+        self.functions.code.push(call);
+    }
+}
+
+fn main() {
+    let mut machine = Machine::new();
+    let seven = Minus(
+        Box::new(Plus(Box::new(Number(5)), Box::new(Number(3)))),
+        Box::new(Number(1)),
+    );
+
+    let exec = seven.build(&mut machine);
+    if let Some(_) = exec(&mut machine) {
+        println!("{:?}", machine.memory.stack);
+        machine.memory.stack.pop();
+    } else {
+        println!("execution error");
+    }
+
+    create_example_functions(&mut machine);
+    let big_calculation_tail = Plus(
+        Box::new(BinaryFunction(
+            String::from("example"),
+            Box::new(Number(100000000)), //_000_000)),
+            Box::new(Number(100)),       //_000_000)),
+        )),
+        Box::new(Number(3)),
+    );
+
+    let exec = big_calculation_tail.build(&mut machine);
+    if let Some(_) = exec(&mut machine) {
+        println!("{:?}", machine.memory.stack);
+        machine.memory.stack.pop();
+    } else {
+        println!("execution error");
+    }
+
+    let big_calculation = Plus(
+        Box::new(BinaryFunction(
+            String::from("example_tail"),
+            Box::new(Number(100000000)), //_000_000)),
+            Box::new(Number(100)),       //_000_000)),
+        )),
+        Box::new(Number(3)),
+    );
+
+    let exec = big_calculation.build(&mut machine);
+    if let Some(_) = exec(&mut machine) {
+        println!("{:?}", machine.memory.stack);
+        machine.memory.stack.pop();
+    } else {
+        println!("execution error");
+    }
+}
+
+// compiles an example function and adds it to the machine
+fn create_example_functions(machine: &mut Machine) {
+    /*
+        // without tail recursion
+        fn example(x: i128, y: i128) -> i128 {
+            if x == 0 {
+                y
+            } else {
+                1 + example(x - 1, y + 1)
+            }
+        }
+
+        // with tail recursion
+        fn example_tail(x: i128, y: i128) -> i128 {
+            if x == 0 {
+                y
+            } else {
+                example(x - 1, y + 1)
+            }
+        }
+    */
+
+    let ast = If(
+        Box::new(Variable(String::from("x"))), // if argument x is 0
+        Box::new(Variable(String::from("y"))),
+        Box::new(Plus(
+            Box::new(Number(1)),
+            Box::new(BinaryFunction(
+                String::from("example"),
+                Box::new(Minus(
+                    Box::new(Variable(String::from("x"))),
+                    Box::new(Number(1)),
+                )),
+                Box::new(Plus(
+                    Box::new(Variable(String::from("y"))),
+                    Box::new(Number(1)),
+                )),
+            )),
+        )),
+    );
+
+    machine.define_binary_function(
+        String::from("example"),
+        String::from("x"),
+        String::from("y"),
+        ast,
+    );
+
+    let ast = If(
+        Box::new(Variable(String::from("x"))), // if argument x is 0
+        Box::new(Variable(String::from("y"))),
+        Box::new(BinaryFunction(
+            String::from("example_tail"),
+            Box::new(Minus(
+                Box::new(Variable(String::from("x"))),
+                Box::new(Number(1)),
+            )),
+            Box::new(Plus(
+                Box::new(Variable(String::from("y"))),
+                Box::new(Number(1)),
+            )),
+        )),
+    );
+
+    machine.define_binary_function(
+        String::from("example_tail"),
+        String::from("x"),
+        String::from("y"),
+        ast,
+    );
+}

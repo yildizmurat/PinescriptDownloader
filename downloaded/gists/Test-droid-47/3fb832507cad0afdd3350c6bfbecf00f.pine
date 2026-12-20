@@ -1,0 +1,357 @@
+import numpy as np
+import pandas as pd
+from typing import Dict, List, Optional, Tuple
+from scipy import stats
+from scipy.signal import savgol_filter
+from core_init import logger, CONFIG
+
+try:
+    from joblib import Parallel, delayed
+    _JOBLIB_AVAILABLE = True
+except ImportError:
+    _JOBLIB_AVAILABLE = False
+
+
+class AlphaFactorEngine:
+    def __init__(self, cfg: Dict = None, window: int = 100):
+        self.cfg = cfg or CONFIG
+        self.window = window
+
+    @staticmethod
+    def _hurst_rs_vectorized(series: np.ndarray) -> float:
+        n = len(series)
+        if n < 20:
+            return 0.5
+        
+        max_lag = max(3, n // 4)
+        lags = np.arange(2, max_lag)
+        
+        if len(lags) < 2:
+            return 0.5
+        
+        mean_adj = series - np.mean(series)
+        cum_dev = np.cumsum(mean_adj)
+        
+        rs_values = np.zeros(len(lags))
+        
+        for idx, lag in enumerate(lags):
+            if lag >= n:
+                continue
+            
+            n_chunks = n // lag
+            if n_chunks < 2:
+                continue
+            
+            truncated = n_chunks * lag
+            chunks = cum_dev[:truncated].reshape(n_chunks, lag)
+            
+            r = np.max(chunks, axis=1) - np.min(chunks, axis=1)
+            s = np.std(series[:truncated].reshape(n_chunks, lag), ddof=1, axis=1)
+            s = np.where(s < 1e-12, 1e-12, s)
+            
+            rs = r / s
+            rs_values[idx] = np.mean(rs)
+        
+        valid = rs_values > 0
+        if np.sum(valid) < 2:
+            return 0.5
+        
+        log_lags = np.log(lags[valid].astype(np.float64))
+        log_rs = np.log(rs_values[valid].astype(np.float64))
+        
+        try:
+            h, _, _, _, _ = stats.linregress(log_lags, log_rs)
+            return float(np.clip(h, 0.0, 1.0))
+        except Exception:
+            return 0.5
+
+    @staticmethod
+    def _compute_single_hurst(args: Tuple) -> float:
+        i, close_arr, window = args
+        try:
+            window_data = close_arr[i-window:i]
+            return AlphaFactorEngine._hurst_rs_vectorized(window_data)
+        except Exception:
+            return 0.5
+
+    @staticmethod
+    def _rolling_hurst_parallel(close_arr: np.ndarray, window: int, n_jobs: int = -1) -> np.ndarray:
+        n = len(close_arr)
+        hurst = np.full(n, 0.5, dtype=np.float32)
+        
+        if n <= window:
+            return hurst
+        
+        indices = list(range(window, n))
+        args = [(i, close_arr, window) for i in indices]
+        
+        if _JOBLIB_AVAILABLE and len(indices) > 100:
+            try:
+                results = Parallel(n_jobs=n_jobs, prefer="threads")(
+                    delayed(AlphaFactorEngine._compute_single_hurst)(arg) for arg in args
+                )
+                for i, h_val in zip(indices, results):
+                    hurst[i] = float(h_val)
+                return hurst
+            except Exception as e:
+                logger.warning(f"[AlphaFactors] Parallel Hurst failed, falling back to sequential: {e}")
+        
+        for i in range(window, n):
+            try:
+                hurst[i] = AlphaFactorEngine._hurst_rs_vectorized(close_arr[i-window:i])
+            except Exception:
+                hurst[i] = 0.5
+        
+        return hurst
+
+    def add_hurst_fractal(self, df: pd.DataFrame) -> pd.DataFrame:
+        logger.info("[AlphaFactors] Computing Hurst & Fractal Dimension ...")
+        close_arr = df['close'].values.astype(np.float64)
+        n = len(close_arr)
+        
+        min_window = min(self.window, n)
+        
+        hurst = self._rolling_hurst_parallel(close_arr, self.window)
+        
+        df['hurst_exp'] = hurst
+        df['fractal_dim'] = (2.0 - hurst).astype(np.float32)
+        df['market_memory'] = (hurst - 0.5).astype(np.float32)
+        
+        h_series = pd.Series(hurst)
+        df['hurst_mean_20'] = h_series.rolling(20, min_periods=2).mean().values.astype(np.float32)
+        df['hurst_std_20'] = h_series.rolling(20, min_periods=2).std().fillna(0).values.astype(np.float32)
+        df['hurst_mean_50'] = h_series.rolling(50, min_periods=5).mean().values.astype(np.float32)
+        df['hurst_std_50'] = h_series.rolling(50, min_periods=5).std().fillna(0).values.astype(np.float32)
+        df['trending_mkt'] = (hurst > 0.6).astype(np.int8)
+        df['reverting_mkt'] = (hurst < 0.4).astype(np.int8)
+        df['random_walk'] = ((hurst >= 0.45) & (hurst <= 0.55)).astype(np.int8)
+        
+        return df
+
+    @staticmethod
+    def _sample_entropy_vectorized(segment: np.ndarray, m: int = 2) -> float:
+        try:
+            r = 0.2 * np.std(segment)
+            
+            if r < 1e-10 or len(segment) < m + 2:
+                return 0.0
+            
+            templates_m = np.lib.stride_tricks.sliding_window_view(segment, m)
+            templates_m1 = np.lib.stride_tricks.sliding_window_view(segment, m + 1)
+            
+            diff_m = np.abs(templates_m[:-1, None, :] - templates_m[1:, :, :])
+            dist_m = np.max(diff_m, axis=2)
+            n_m = np.sum(dist_m <= r)
+            
+            diff_m1 = np.abs(templates_m1[:-1, None, :] - templates_m1[1:, :, :])
+            dist_m1 = np.max(diff_m1, axis=2)
+            n_m1 = np.sum(dist_m1 <= r)
+            
+            if n_m > 0 and n_m1 > 0:
+                return float(-np.log(n_m1 / n_m))
+            return 0.0
+            
+        except Exception:
+            return 0.0
+
+    @staticmethod
+    def _approx_entropy_vectorized(segment: np.ndarray) -> float:
+        try:
+            returns = np.diff(segment) / (segment[:-1] + 1e-10)
+            returns = returns[np.isfinite(returns)]
+            
+            if len(returns) < 5:
+                return 0.0
+            
+            hist, _ = np.histogram(returns, bins=min(20, len(returns)//2))
+            hist = hist[hist > 0]
+            
+            if len(hist) > 0:
+                probs = hist / np.sum(hist)
+                return float(-np.sum(probs * np.log(probs + 1e-12)))
+            return 0.0
+            
+        except Exception:
+            return 0.0
+
+    def add_entropy_features(self, df: pd.DataFrame, window: int = 20) -> pd.DataFrame:
+        logger.info("[AlphaFactors] Computing Entropy Features (Vectorized)...")
+        close_arr = df['close'].values.astype(np.float64)
+        n = len(close_arr)
+        
+        approx_entropy = np.full(n, np.nan, dtype=np.float32)
+        sample_entropy = np.full(n, np.nan, dtype=np.float32)
+        
+        start_idx = max(window * 2, window + 2)
+        
+        for i in range(start_idx, n):
+            segment = close_arr[i-window:i]
+            approx_entropy[i] = self._approx_entropy_vectorized(segment)
+            sample_entropy[i] = self._sample_entropy_vectorized(segment, m=2)
+        
+        df['approx_entropy'] = approx_entropy
+        df['sample_entropy'] = sample_entropy
+        df['entropy_ratio'] = np.where(
+            np.abs(df['sample_entropy'].values) > 0.01,
+            df['approx_entropy'].values / (df['sample_entropy'].values + 1e-10),
+            0.0
+        ).astype(np.float32)
+        
+        return df
+
+    def add_efficiency_ratio(self, df: pd.DataFrame, windows: List[int] = [10, 20, 50]) -> pd.DataFrame:
+        logger.info("[AlphaFactors] Computing Efficiency Ratio ...")
+        close_arr = df['close'].values.astype(np.float64)
+        n = len(close_arr)
+        
+        abs_diff = np.abs(np.diff(close_arr, prepend=close_arr[0]))
+        cum_abs_diff = np.cumsum(abs_diff)
+        
+        for window in windows:
+            direction = np.zeros(n, dtype=np.float32)
+            volatility = np.zeros(n, dtype=np.float32)
+            
+            direction[window:] = np.abs(close_arr[window:] - close_arr[:-window])
+            volatility[window:] = cum_abs_diff[window:] - cum_abs_diff[:-window]
+            
+            er = np.zeros(n, dtype=np.float32)
+            mask = volatility > 1e-10
+            er[mask] = direction[mask] / volatility[mask]
+            
+            df[f'efficiency_ratio_{window}'] = er
+        
+        if 'efficiency_ratio_20' in df.columns:
+            df['er_smooth_20'] = df['efficiency_ratio_20'].rolling(5, min_periods=2).mean()
+            df['trend_efficiency'] = (df['efficiency_ratio_20'] > 0.5).astype(np.int8)
+            df['choppy_efficiency'] = (df['efficiency_ratio_20'] < 0.3).astype(np.int8)
+        else:
+            df['er_smooth_20'] = 0.0
+            df['trend_efficiency'] = 0
+            df['choppy_efficiency'] = 0
+        
+        return df
+
+    def add_volatility_regimes(self, df: pd.DataFrame) -> pd.DataFrame:
+        logger.info("[AlphaFactors] Computing Volatility Regimes ...")
+        
+        if 'realized_vol_20' not in df.columns:
+            log_ret = np.log(df['close'].values / (np.roll(df['close'].values, 1) + 1e-10))
+            log_ret[0] = 0
+            vol = pd.Series(log_ret).rolling(20, min_periods=5).std() * np.sqrt(20)
+            df['realized_vol_20'] = vol.values.astype(np.float32)
+        
+        df['vol_percentile_20'] = (
+            df['realized_vol_20']
+            .rolling(100, min_periods=20)
+            .rank(pct=True)
+            .astype(np.float32)
+        )
+        
+        df['vol_regime_low'] = (df['vol_percentile_20'] < 0.3).astype(np.int8)
+        df['vol_regime_medium'] = ((df['vol_percentile_20'] >= 0.3) & (df['vol_percentile_20'] < 0.7)).astype(np.int8)
+        df['vol_regime_high'] = (df['vol_percentile_20'] >= 0.7).astype(np.int8)
+        
+        df['vol_regime_score'] = df['vol_percentile_20'].values * 2.0 - 1.0
+        
+        return df
+
+    def add_skew_kurtosis_features(self, df: pd.DataFrame, window: int = 50) -> pd.DataFrame:
+        logger.info("[AlphaFactors] Computing Rolling Skewness & Kurtosis ...")
+        
+        returns = df['close'].pct_change()
+        
+        df['ret_skew_20'] = returns.rolling(20, min_periods=10).skew().astype(np.float32)
+        df['ret_kurt_20'] = returns.rolling(20, min_periods=10).kurt().astype(np.float32)
+        df['ret_skew_50'] = returns.rolling(50, min_periods=20).skew().astype(np.float32)
+        df['ret_kurt_50'] = returns.rolling(50, min_periods=20).kurt().astype(np.float32)
+        
+        df['positive_skew'] = (df['ret_skew_20'] > 0.5).astype(np.int8)
+        df['negative_skew'] = (df['ret_skew_20'] < -0.5).astype(np.int8)
+        df['fat_tails'] = (df['ret_kurt_20'] > 3).astype(np.int8)
+        
+        return df
+
+    def add_ln_returns(self, df: pd.DataFrame, periods: List[int] = [1, 5, 10, 20]) -> pd.DataFrame:
+        logger.info("[AlphaFactors] Computing Log Returns ...")
+        
+        close_arr = df['close'].values.astype(np.float64)
+        
+        for period in periods:
+            col_name = f'ln_ret_{period}'
+            if col_name not in df.columns or df[col_name].isna().all():
+                shifted = np.roll(close_arr, period)
+                shifted[:period] = close_arr[:period]
+                df[col_name] = np.log(close_arr / (shifted + 1e-10)).astype(np.float32)
+        
+        if 'ln_ret_1' in df.columns:
+            df['ln_ret_accum_20'] = df['ln_ret_1'].rolling(20, min_periods=1).sum().astype(np.float32)
+            df['ln_ret_accum_50'] = df['ln_ret_1'].rolling(50, min_periods=1).sum().astype(np.float32)
+        else:
+            df['ln_ret_accum_20'] = 0.0
+            df['ln_ret_accum_50'] = 0.0
+        
+        return df
+
+    def add_correlation_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        logger.info("[AlphaFactors] Computing Correlation Features ...")
+        
+        if 'volume' in df.columns:
+            df['price_vol_corr_20'] = (
+                df['close'].rolling(20, min_periods=10)
+                .corr(df['volume']).fillna(0).astype(np.float32)
+            )
+        else:
+            df['price_vol_corr_20'] = 0.0
+        
+        if 'rsi' in df.columns and 'macd' in df.columns:
+            df['rsi_macd_corr_20'] = (
+                df['rsi'].rolling(20, min_periods=10)
+                .corr(df['macd']).fillna(0).astype(np.float32)
+            )
+        else:
+            df['rsi_macd_corr_20'] = 0.0
+        
+        if 'atr' in df.columns:
+            df['price_atr_corr_20'] = (
+                df['close'].rolling(20, min_periods=10)
+                .corr(df['atr']).fillna(0).astype(np.float32)
+            )
+        else:
+            df['price_atr_corr_20'] = 0.0
+        
+        return df
+
+    def add_zscore_features(self, df: pd.DataFrame, windows: List[int] = [10, 20, 50]) -> pd.DataFrame:
+        logger.info("[AlphaFactors] Computing Rolling Z-Scores ...")
+        
+        for window in windows:
+            rolling_mean = df['close'].rolling(window, min_periods=max(2, window//2)).mean()
+            rolling_std = df['close'].rolling(window, min_periods=max(2, window//2)).std()
+            df[f'zscore_{window}'] = ((df['close'] - rolling_mean) / (rolling_std + 1e-10)).astype(np.float32)
+        
+        if 'zscore_10' in df.columns and 'zscore_50' in df.columns:
+            df['zscore_divergence'] = (df['zscore_10'] - df['zscore_50']).astype(np.float32)
+        else:
+            df['zscore_divergence'] = 0.0
+        
+        if 'zscore_20' in df.columns:
+            df['zscore_extreme'] = (np.abs(df['zscore_20'].values) > 2).astype(np.int8)
+        else:
+            df['zscore_extreme'] = 0
+        
+        return df
+
+    def build_all(self, df: pd.DataFrame) -> pd.DataFrame:
+        logger.info("[AlphaFactorEngine] Building all alpha factors...")
+        
+        df = self.add_hurst_fractal(df)
+        df = self.add_entropy_features(df)
+        df = self.add_efficiency_ratio(df)
+        df = self.add_volatility_regimes(df)
+        df = self.add_skew_kurtosis_features(df)
+        df = self.add_ln_returns(df)
+        df = self.add_correlation_features(df)
+        df = self.add_zscore_features(df)
+        
+        logger.info("[AlphaFactorEngine] All alpha factors built successfully.")
+        return df

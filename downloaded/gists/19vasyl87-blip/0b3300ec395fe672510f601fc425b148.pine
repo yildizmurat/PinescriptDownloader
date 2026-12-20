@@ -1,0 +1,398 @@
+import asyncio
+import csv
+import os
+import time
+import aiohttp
+from datetime import datetime, timezone
+import ccxt.pro as ccxt
+
+# ==================== НАСТРОЙКИ БИРЖИ И ТЕЛЕГРАМА ====================
+TELEGRAM_TOKEN = '8851538248:AAFAQ5tRmQ552FAdi9_T1mDqlb9d9B_uu9I'
+TELEGRAM_CHAT_ID = '7731706008'
+# =====================================================================
+
+# БАЗОВЫЕ НАСТРОЙКИ СТРАТЕГИИ
+TRIGGER_ONETIME = -0.0030     
+MIN_VOLUME_24H = 1000000.0    
+
+# УСЛОВИЕ ДЛЯ СТАНДАРТНЫХ ВХОДОВ
+OBI_MIN_TRIGGER = 0.12        
+
+OBI_DEPTH = 5                 
+OBI_PERIOD_SEC = 15           
+WOBI_WEIGHTS = [1.0, 0.8, 0.6, 0.4, 0.2] 
+
+# ВИРТУАЛЬНЫЙ СТОП-ЛОСС ДЛЯ 59:00
+STOP_LOSS_PCT = -0.20         
+
+START_MONITORING_BEFORE_SEC = 300  
+
+BINANCE_FUTURES_URL = "https://fapi.binance.com/fapi/v1/premiumIndex"
+BINANCE_VOLUME_URL = "https://fapi.binance.com/fapi/v1/ticker/24hr"
+
+exchange = ccxt.binance({
+    'options': {'defaultType': 'future'},
+    'enableRateLimit': True,
+})
+
+logged_symbols = set()
+
+
+async def send_to_telegram(filename, symbol, volume_24h, caption_text):
+    url = f'https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendDocument'
+    await asyncio.sleep(1)
+    if not os.path.exists(filename): return
+    try:
+        async with aiohttp.ClientSession() as session:
+            data = aiohttp.FormData()
+            data.add_field('chat_id', str(TELEGRAM_CHAT_ID))
+            data.add_field('caption', caption_text)
+            data.add_field('document', open(filename, 'rb'), filename=filename)
+            await session.post(url, data=data)
+        if os.path.exists(filename): os.remove(filename)
+    except Exception as e:
+        print(f"Ошибка отправки отчета в Telegram: {e}")
+
+
+async def get_cvd_metrics(symbol):
+    try:
+        # Превращаем 'ACE/USDT:USDT' в 'ACEUSDT' для прямого API Бинанса
+        api_symbol = symbol.replace("/", "").split(":")[0]
+        url = f"https://fapi.binance.com/fapi/v1/klines?symbol={api_symbol}&interval=1m&limit=5"
+        
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    return 0.0, []
+                data = await resp.json()
+        
+        total_vol = 0
+        total_delta = 0
+        cvd_array = []
+        
+        for c in data:
+            vol = float(c[7])           # Общий объем в USDT/USDC
+            buy_vol = float(c[10])      # Объем рыночных покупок
+            sell_vol = vol - buy_vol    # Объем рыночных продаж
+            delta = buy_vol - sell_vol
+            
+            total_vol += vol
+            total_delta += delta
+            
+            pct = (delta / vol * 100) if vol > 0 else 0
+            cvd_array.append(f"{pct:+.1f}%")
+        
+        total_pct = (total_delta / total_vol * 100) if total_vol > 0 else 0
+        return total_pct, cvd_array
+    except Exception as e:
+        print(f"⚠️ Ошибка расчета CVD для {symbol}: {e}")
+        return 0.0, []
+
+
+async def get_orderbook_metrics(symbol, depth=5):
+    try:
+        try:
+            order_book = await asyncio.wait_for(exchange.watch_order_book(symbol, limit=depth), timeout=0.2)
+        except asyncio.TimeoutError:
+            if symbol in exchange.orderbooks:
+                order_book = exchange.orderbooks[symbol]
+            else:
+                return -99.0, -99.0
+
+        bids = order_book.get('bids', [])
+        asks = order_book.get('asks', [])
+        if not bids or not asks: return -99.0, -99.0
+
+        actual_bids = bids[:depth]
+        actual_asks = asks[:depth]
+
+        total_bids = sum(float(b[0]) * float(b[1]) for b in actual_bids)
+        total_asks = sum(float(a[0]) * float(a[1]) for a in actual_asks)
+        obi = (total_bids - total_asks) / (total_bids + total_asks) if (total_bids + total_asks) else -99.0
+        
+        w_bids = sum(float(b[0]) * float(b[1]) * w for b, w in zip(actual_bids, WOBI_WEIGHTS))
+        w_asks = sum(float(a[0]) * float(a[1]) * w for a, w in zip(actual_asks, WOBI_WEIGHTS))
+        wobi = (w_bids - w_asks) / (w_bids + w_asks) if (w_bids + w_asks) else -99.0
+            
+        return obi, wobi
+    except Exception:
+        return -99.0, -99.0
+
+
+async def watch_tape(symbol, trades_list):
+    try:
+        while True:
+            trades = await exchange.watch_trades(symbol)
+            for t in trades:
+                cost = t.get('cost') or (float(t['amount']) * float(t['price']))
+                trades_list.append((t['timestamp'], cost, t['side']))
+    except asyncio.CancelledError: pass
+    except Exception: pass
+
+
+# ==================== СНАЙПЕРСКИЙ МУЛЬТИ-ЛОГЕР ====================
+async def log_orderbook_data(symbol, next_funding_time, volume_24h):
+    raw_symbol = symbol.upper().strip()
+    
+    if "/" not in raw_symbol:
+        if "USDT" in raw_symbol: clean_symbol = f"{raw_symbol.replace('USDT', '')}/USDT:USDT"
+        elif "USDC" in raw_symbol: clean_symbol = f"{raw_symbol.replace('USDC', '')}/USDC:USDC"
+        else: clean_symbol = raw_symbol
+    else: clean_symbol = raw_symbol
+
+    safe_filename = clean_symbol.replace("/", "_").replace(":", "_")
+    filename = f"sniper_{safe_filename}_{datetime.now().strftime('%H%M%S')}.csv"
+    
+    # 1. Ранний вход (Без СЛ, только время)
+    e_early = {"price": None, "time": "N/A", "obi": "N/A", "wobi": "N/A", "delta": "N/A", "cvd_5m": "N/A", "cvd_arr": "[]"}
+    early_exit = {"price": None, "time": "N/A", "reason": "N/A", "pnl": 0.0}
+    early_status = "WAITING" 
+    
+    # 2. Вход 59:00 (С Виртуальным СЛ)
+    e_late = {"price": None, "time": "N/A", "obi": "N/A", "wobi": "N/A", "delta": "N/A", "cvd_5m": "N/A", "cvd_arr": "[]"}
+    late_exit = {"price": None, "time": "N/A", "reason": "N/A", "pnl": 0.0}
+    late_sl = {"hit": False, "time": "N/A", "pnl": 0.0}
+    late_status = "WAITING"
+
+    # 3. Вход 59:00 БЕЗ OBI (С Виртуальным СЛ + Выход 59:57)
+    e_base = {"price": None, "time": "N/A", "obi": "N/A", "wobi": "N/A", "delta": "N/A", "cvd_5m": "N/A", "cvd_arr": "[]"}
+    base_exit = {"price": None, "time": "N/A", "reason": "N/A", "pnl": 0.0}
+    base_exit_5957 = {"price": None, "time": "N/A", "pnl": 0.0} # Хранилище для 59:57
+    base_sl = {"hit": False, "time": "N/A", "pnl": 0.0}
+    base_status = "WAITING"
+
+    obi_history, wobi_history, trades_history = [], [], []
+
+    print(f"📡 [{datetime.now().strftime('%H:%M:%S')}] Снайпер-Исследователь запущен по {clean_symbol}.")
+
+    tape_task = asyncio.create_task(watch_tape(clean_symbol, trades_history))
+
+    while True:
+        try:
+            now_local = datetime.now()
+            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            remaining_sec = (next_funding_time - now_ms) / 1000
+
+            # --- ОБРАБОТКА ВЫХОДОВ И ВИРТУАЛЬНЫХ СТОПОВ ---
+            current_bid = None
+            if clean_symbol in exchange.orderbooks:
+                bids_list = exchange.orderbooks[clean_symbol].get('bids', [])
+                if bids_list: current_bid = float(bids_list[0][0])
+            
+            if current_bid:
+                # Стратегия 1 (Ранний вход - ТОЛЬКО ВРЕМЯ)
+                if early_status == "ACTIVE" and e_early["price"]:
+                    current_pnl = ((current_bid - e_early['price']) / e_early['price']) * 100
+                    if remaining_sec <= 15 and current_pnl <= 0.0:
+                        early_exit.update({"price": current_bid, "time": now_local.strftime('%H:%M:%S'), "reason": "⏳ Bailout 59:45", "pnl": current_pnl})
+                        early_status = "CLOSED"
+                    elif remaining_sec <= 5:
+                        early_exit.update({"price": current_bid, "time": now_local.strftime('%H:%M:%S'), "reason": "🎯 Выход 59:55", "pnl": current_pnl})
+                        early_status = "CLOSED"
+
+                # Стратегия 2 (59:00 - ВРЕМЯ + ВИРТУАЛЬНЫЙ СЛ)
+                if late_status == "ACTIVE" and e_late["price"]:
+                    current_pnl = ((current_bid - e_late['price']) / e_late['price']) * 100
+                    
+                    if current_pnl <= STOP_LOSS_PCT and not late_sl["hit"]:
+                        late_sl.update({"hit": True, "time": now_local.strftime('%H:%M:%S'), "pnl": current_pnl})
+
+                    if remaining_sec <= 15 and current_pnl <= 0.0:
+                        late_exit.update({"price": current_bid, "time": now_local.strftime('%H:%M:%S'), "reason": "⏳ Bailout 59:45", "pnl": current_pnl})
+                        late_status = "CLOSED"
+                    elif remaining_sec <= 5:
+                        late_exit.update({"price": current_bid, "time": now_local.strftime('%H:%M:%S'), "reason": "🎯 Выход 59:55", "pnl": current_pnl})
+                        late_status = "CLOSED"
+
+                # Стратегия 3 (Без OBI - ВРЕМЯ + ВИРТУАЛЬНЫЙ СЛ)
+                if base_status == "ACTIVE" and e_base["price"]:
+                    current_pnl = ((current_bid - e_base['price']) / e_base['price']) * 100
+                    
+                    if current_pnl <= STOP_LOSS_PCT and not base_sl["hit"]:
+                        base_sl.update({"hit": True, "time": now_local.strftime('%H:%M:%S'), "pnl": current_pnl})
+                    
+                    if remaining_sec <= 15 and current_pnl <= 0.0:
+                        base_exit.update({"price": current_bid, "time": now_local.strftime('%H:%M:%S'), "reason": "⏳ Bailout 59:45", "pnl": current_pnl})
+                        base_status = "CLOSED"
+                    elif remaining_sec <= 5:
+                        base_exit.update({"price": current_bid, "time": now_local.strftime('%H:%M:%S'), "reason": "🎯 Выход 59:55", "pnl": current_pnl})
+                        base_status = "CLOSED"
+
+            # Точка полного финиша (3 секунды до фандинга = 59:57)
+            if remaining_sec <= 3:
+                if current_bid and e_base["price"] is not None:
+                    pnl_5957 = ((current_bid - e_base['price']) / e_base['price']) * 100
+                    base_exit_5957.update({"price": current_bid, "time": now_local.strftime('%H:%M:%S'), "pnl": pnl_5957})
+                break # Убиваем главный цикл
+
+            # --- АНАЛИЗ СТАКАНА И ТРИГГЕРЫ ВХОДА ---
+            instant_obi, instant_wobi = await get_orderbook_metrics(clean_symbol, depth=OBI_DEPTH)
+            current_ask = None
+            if clean_symbol in exchange.orderbooks:
+                asks_list = exchange.orderbooks[clean_symbol].get('asks', [])
+                if asks_list: current_ask = float(asks_list[0][0])
+
+            if instant_obi != -99.0 and current_ask:
+                obi_history.append(instant_obi)
+                wobi_history.append(instant_wobi)
+                if len(obi_history) > OBI_PERIOD_SEC:
+                    obi_history.pop(0)
+                    wobi_history.pop(0)
+
+                avg_obi = sum(obi_history) / len(obi_history)
+                avg_wobi = sum(wobi_history) / len(wobi_history)
+                
+                cutoff_ms = now_ms - (OBI_PERIOD_SEC * 1000)
+                while trades_history and trades_history[0][0] < cutoff_ms: trades_history.pop(0)
+
+                vol_delta = sum(t[1] for t in trades_history if t[2] == 'buy') - sum(t[1] for t in trades_history if t[2] == 'sell')
+                delta_str = f"{vol_delta/1000:+.1f}k$" if abs(vol_delta) >= 1000 else f"{vol_delta:+.0f}$"
+
+                if len(obi_history) >= 10:
+                    
+                    # 1. Триггер Раннего входа
+                    if avg_obi >= OBI_MIN_TRIGGER and early_status == "WAITING":
+                        early_status = "ACTIVE"
+                        cvd_5m, cvd_arr = await get_cvd_metrics(clean_symbol)
+                        e_early.update({"price": current_ask, "time": now_local.strftime('%H:%M:%S'), "obi": f"{avg_obi:.3f}", "wobi": f"{avg_wobi:.3f}", "delta": delta_str, "cvd_5m": f"{cvd_5m:+.1f}%", "cvd_arr": f"[{', '.join(cvd_arr)}]"})
+
+                    # 2. Окно 59:00 - 59:01
+                    if now_local.minute == 59 and now_local.second <= 1:
+                        
+                        # Вход С OBI
+                        if avg_obi >= OBI_MIN_TRIGGER and late_status == "WAITING":
+                            late_status = "ACTIVE"
+                            cvd_5m, cvd_arr = await get_cvd_metrics(clean_symbol)
+                            e_late.update({"price": current_ask, "time": now_local.strftime('%H:%M:%S'), "obi": f"{avg_obi:.3f}", "wobi": f"{avg_wobi:.3f}", "delta": delta_str, "cvd_5m": f"{cvd_5m:+.1f}%", "cvd_arr": f"[{', '.join(cvd_arr)}]"})
+                        
+                        # Вход БЕЗ OBI 
+                        if base_status == "WAITING":
+                            base_status = "ACTIVE"
+                            cvd_5m, cvd_arr = await get_cvd_metrics(clean_symbol)
+                            e_base.update({"price": current_ask, "time": now_local.strftime('%H:%M:%S'), "obi": f"{avg_obi:.3f}", "wobi": f"{avg_wobi:.3f}", "delta": delta_str, "cvd_5m": f"{cvd_5m:+.1f}%", "cvd_arr": f"[{', '.join(cvd_arr)}]"})
+
+        except Exception: pass
+        await asyncio.sleep(1)
+
+    tape_task.cancel()
+
+    # ==================== ЗАПИСЬ ТРЕХСТОРОННЕГО ОТЧЕТА ====================
+    with open(filename, mode='w', newline='') as file:
+        writer = csv.writer(file)
+        writer.writerow(["Strategy", "Entry_Time", "Entry_Price", "Avg_OBI", "Avg_WOBI", "Vol_Delta", "CVD_5m_%", "CVD_1m_Array", "Exit_Time", "Exit_Price", "Final_PnL_%", "Exit_Reason", "SL_Hit", "SL_Time", "SL_PnL"])
+        
+        caption = f"📊 **Тест (Теневые стопы + 59:57): {clean_symbol}**\n\n"
+
+        # 1. Пишем Ранний вход
+        if early_status != "WAITING":
+            writer.writerow(["EARLY", e_early['time'], e_early['price'], e_early['obi'], e_early['wobi'], e_early['delta'], e_early['cvd_5m'], e_early['cvd_arr'], early_exit['time'], early_exit['price'], f"{early_exit['pnl']:.4f}", early_exit['reason'], "N/A", "N/A", "N/A"])
+            caption += f"🛒 **Ранний вход:** {early_exit['pnl']:+.3f}% ({early_exit['reason']})\n"
+        else:
+            writer.writerow(["EARLY_SKIPPED", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "0.00", "No Signal", "N/A", "N/A", "N/A"])
+            caption += "🛒 **Ранний вход:** Сигнала не было.\n"
+
+        # 2. Пишем Вход 59:00 с OBI
+        if late_status != "WAITING":
+            sl_str_late = "Yes" if late_sl["hit"] else "No"
+            writer.writerow(["59:00_WITH_OBI", e_late['time'], e_late['price'], e_late['obi'], e_late['wobi'], e_late['delta'], e_late['cvd_5m'], e_late['cvd_arr'], late_exit['time'], late_exit['price'], f"{late_exit['pnl']:.4f}", late_exit['reason'], sl_str_late, late_sl['time'], late_sl['pnl']])
+            caption += f"\n⏱️ **Вход 59:00 (с OBI):** {late_exit['pnl']:+.3f}% ({late_exit['reason']})\n"
+            if late_sl["hit"]:
+                caption += f"🛡 Виртуальный SL: 🔴 Пробит в {late_sl['time']} ({late_sl['pnl']:+.3f}%)\n"
+            else:
+                caption += f"🛡 Виртуальный SL: 🟢 Не задет\n"
+        else:
+            writer.writerow(["59:00_OBI_SKIPPED", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "0.00", "No Signal", "N/A", "N/A", "N/A"])
+            caption += "\n⏱️ **Вход 59:00 (с OBI):** Сигнала не было.\n"
+
+        # 3. Пишем Вход 59:00 БЕЗ OBI + Доп. строка для 59:57
+        if base_status != "WAITING":
+            sl_str_base = "Yes" if base_sl["hit"] else "No"
+            writer.writerow(["59:00_NO_OBI", e_base['time'], e_base['price'], e_base['obi'], e_base['wobi'], e_base['delta'], e_base['cvd_5m'], e_base['cvd_arr'], base_exit['time'], base_exit['price'], f"{base_exit['pnl']:.4f}", base_exit['reason'], sl_str_base, base_sl['time'], base_sl['pnl']])
+            
+            # Доп строка для 59:57 в CSV
+            if base_exit_5957['price'] is not None:
+                writer.writerow(["59:00_NO_OBI_59:57", e_base['time'], e_base['price'], e_base['obi'], e_base['wobi'], e_base['delta'], e_base['cvd_5m'], e_base['cvd_arr'], base_exit_5957['time'], base_exit_5957['price'], f"{base_exit_5957['pnl']:.4f}", "🎯 Выход 59:57", sl_str_base, base_sl['time'], base_sl['pnl']])
+            
+            caption += f"\n🎲 **Вход 59:00 (БЕЗ OBI):** {base_exit['pnl']:+.3f}% ({base_exit['reason']})\n"
+            
+            # Вывод 59:57 в Телеграм
+            if base_exit_5957['price'] is not None:
+                caption += f"⏱️ **Теоретический выход в 59:57:** {base_exit_5957['pnl']:+.3f}%\n"
+
+            if base_sl["hit"]:
+                caption += f"🛡 Виртуальный SL: 🔴 Пробит в {base_sl['time']} ({base_sl['pnl']:+.3f}%)\n"
+            else:
+                caption += f"🛡 Виртуальный SL: 🟢 Не задет\n"
+            caption += f"📊 OBI: {e_base['obi']} | WOBI: {e_base['wobi']} | 🌊 Дельта: {e_base['delta']}\n"
+            caption += f"📈 CVD(5m): {e_base['cvd_5m']} | 1m: {e_base['cvd_arr']}"
+
+    await send_to_telegram(filename, clean_symbol, volume_24h, caption)
+
+
+async def get_24h_volumes(session):
+    volumes = {}
+    try:
+        async with session.get(BINANCE_VOLUME_URL) as response:
+            if response.status == 200:
+                for item in await response.json():
+                    if item.get('symbol') and item.get('quoteVolume'):
+                        volumes[item['symbol']] = float(item['quoteVolume'])
+    except Exception: pass
+    return volumes
+
+
+async def market_scanner_loop():
+    global logged_symbols
+    print("📡 Сканер рынка активен (USDT + USDC)...")
+
+    async with aiohttp.ClientSession() as session:
+        while True:
+            try:
+                if datetime.now().minute < 50 and len(logged_symbols) > 0: logged_symbols.clear()
+                volumes_24h = await get_24h_volumes(session)
+
+                async with session.get(BINANCE_FUTURES_URL) as response:
+                    if response.status != 200:
+                        await asyncio.sleep(15)
+                        continue
+                    
+                    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+                    for item in await response.json():
+                        if 'lastFundingRate' in item and item['lastFundingRate']:
+                            symbol, rate = item['symbol'], float(item['lastFundingRate'])
+                            if rate >= 0: continue 
+
+                            rem_sec = (int(item['nextFundingTime']) - now_ms) / 1000
+                            if rem_sec <= 0: continue
+
+                            if rate <= TRIGGER_ONETIME and symbol not in logged_symbols:
+                                if symbol.endswith("USDT") or symbol.endswith("USDC"):
+                                    vol = volumes_24h.get(symbol, 0.0)
+                                    if vol < MIN_VOLUME_24H: continue
+
+                                    if START_MONITORING_BEFORE_SEC < rem_sec < 600:
+                                        print(f"🎯 [ЦЕЛЬ ДОБАВЛЕНА] {symbol} | Фандинг: {rate*100:.3f}%")
+                                        logged_symbols.add(symbol)
+                                        sleep_delay = rem_sec - START_MONITORING_BEFORE_SEC
+                                        
+                                        async def delayed_start(sym, f_time, v, delay):
+                                            await asyncio.sleep(delay)
+                                            await log_orderbook_data(sym, f_time, v)
+                                            logged_symbols.remove(sym)
+                                        
+                                        asyncio.create_task(delayed_start(symbol, int(item['nextFundingTime']), vol, sleep_delay))
+            except Exception: pass
+            await asyncio.sleep(15)
+
+
+async def main():
+    await exchange.load_markets()
+    print("🚀 Снайпер-Исследователь (Теневой Стоп-Лосс + Выход 59:57) запущен.")
+    await market_scanner_loop()
+
+
+if __name__ == '__main__':
+    try: asyncio.run(main())
+    except KeyboardInterrupt: print("\n🛑 Бот остановлен.")
+    finally: asyncio.run(exchange.close())

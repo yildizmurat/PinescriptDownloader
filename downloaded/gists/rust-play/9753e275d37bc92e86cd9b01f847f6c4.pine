@@ -1,0 +1,357 @@
+#![allow(unknown_lints)]
+#![allow(unused_attributes)]
+
+use std::fmt;
+
+use dej::{DejSignal, Endianness, Signedness};
+use derivative::Derivative;
+use failure::format_err;
+
+use crate::Result;
+
+pub type MessageData = u64;
+
+#[derive(Debug, Clone, Copy)]
+/// A CAN signal value is a 64-bit floating point or integer value.
+pub enum SignalValue {
+    /// Floating point representation for continuous variable signals.
+    Continuous(f64),
+    /// Unsigned integer representation for unsigned discrete variable signals.
+    DiscreteU(u64),
+    /// Signed integer representation for signed discrete variable signals.
+    DiscreteS(i64),
+}
+
+#[derive(Derivative)]
+#[derivative(Debug)]
+pub struct SignalPacker<'sim> {
+    locus: SignalLocus<'sim>,
+    #[derivative(Debug = "ignore")]
+    unconvert_u64: Box<dyn Fn(u64) -> MessageData>,
+    #[derivative(Debug = "ignore")]
+    unconvert_i64: Box<dyn Fn(i64) -> MessageData>,
+    #[derivative(Debug = "ignore")]
+    unconvert_f64: Box<dyn Fn(f64) -> MessageData>,
+}
+
+impl<'sim> SignalPacker<'sim> {
+    pub fn new(dej_signal: &'sim DejSignal) -> Result<SignalPacker<'sim>> {
+        Ok(SignalPacker {
+            locus:         SignalLocus::new(dej_signal)?,
+            unconvert_u64: make_unconverter::<u64>(dej_signal.scale, dej_signal.offset),
+            unconvert_i64: make_unconverter::<i64>(dej_signal.scale, dej_signal.offset),
+            unconvert_f64: make_unconverter::<f64>(dej_signal.scale, dej_signal.offset),
+        })
+    }
+
+    // pack signal value into message
+    pub fn pack_signal(&self, msg: MessageData, sig_value: SignalValue) -> MessageData {
+        self.pack_raw(msg, self.signal_to_raw(sig_value))
+    }
+
+    // pack raw signal into message
+    pub fn pack_raw(&self, msg: MessageData, sig: MessageData) -> MessageData {
+        let mut sig_msg = sig << self.locus.lsb;
+        let mut sig_mask = self.locus.mask << self.locus.lsb;
+        if self.locus.byte_swapped {
+            sig_msg = sig_msg.swap_bytes();
+            sig_mask = sig_mask.swap_bytes();
+        }
+        // sig_mask must be applied to both msg and sig_msg to remove sign extension
+        // bits
+        ((msg ^ sig_msg) & sig_mask) ^ msg
+    }
+
+    pub fn clear_signal(&self, msg: MessageData) -> MessageData {
+        msg & !(if self.locus.byte_swapped {
+            (self.locus.mask << self.locus.lsb).swap_bytes()
+        } else {
+            self.locus.mask << self.locus.lsb
+        })
+    }
+
+    // convert signal data into raw u64
+    pub fn signal_to_raw(&self, sig: SignalValue) -> MessageData {
+        match sig {
+            SignalValue::Continuous(x) => (self.unconvert_f64)(x),
+            SignalValue::DiscreteU(x) => (self.unconvert_u64)(x),
+            SignalValue::DiscreteS(x) => (self.unconvert_i64)(x),
+        }
+    }
+}
+
+#[derive(Derivative)]
+#[derivative(Debug)]
+pub struct SignalUnpacker<'sim> {
+    locus: SignalLocus<'sim>,
+    #[derivative(Debug = "ignore")]
+    convert: Box<dyn Fn(MessageData) -> SignalValue>,
+}
+
+impl<'sim> SignalUnpacker<'sim> {
+    #[allow(clippy::float_cmp)]
+    #[rustfmt::skip]
+    pub fn new(dej_signal: &'sim DejSignal) -> Result<SignalUnpacker<'sim>> {
+        // optimize converter functions
+        Ok(SignalUnpacker {
+            locus:   SignalLocus::new(dej_signal)?,
+            convert: match (
+                dej_signal.scale,
+                dej_signal.offset,
+                dej_signal.continuous.unwrap_or(false),
+                dej_signal.signedness,
+            ) {
+                (s, o, false, Signedness::Unsigned) if s == 1.0 && o == 0.0                     => Box::new(         SignalValue::DiscreteU),
+                (s, o, false, Signedness::Signed)   if s == 1.0 && o == 0.0                     => Box::new(     |x| SignalValue::DiscreteS(x as i64)),
+                (s, o, false, Signedness::Unsigned) if s == 1.0 && o >  0.0 && o.fract() == 0.0 => Box::new(move |x| SignalValue::DiscreteU(x + o as u64)),
+                (s, o, false, Signedness::Unsigned) if s == 1.0 && o <  0.0 && o.fract() == 0.0 => Box::new(move |x| SignalValue::DiscreteS(x as i64 + o as i64)),
+                (s, o, false, Signedness::Signed)   if s == 1.0             && o.fract() == 0.0 => Box::new(move |x| SignalValue::DiscreteS(x as i64 + o as i64)),
+                (s, o, _   ,  Signedness::Unsigned) if s == 1.0 && o == 0.0                     => Box::new(     |x| SignalValue::Continuous(x as f64)),
+                (s, o, _   ,  Signedness::Signed)   if s == 1.0 && o == 0.0                     => Box::new(     |x| SignalValue::Continuous(x as i64 as f64)),
+                (s, o, _   ,  Signedness::Unsigned) if             o == 0.0                     => Box::new(move |x| SignalValue::Continuous(x as f64 * s)),
+                (s, o, _   ,  Signedness::Signed)   if             o == 0.0                     => Box::new(move |x| SignalValue::Continuous(x as i64 as f64 * s)),
+                (s, o, _   ,  Signedness::Unsigned)                                             => Box::new(move |x| SignalValue::Continuous(x as f64 * s + o)),
+                (s, o, _   ,  Signedness::Signed)                                               => Box::new(move |x| SignalValue::Continuous(x as i64 as f64 * s + o)),
+            },
+        })
+    }
+
+    // unpack signal value from message data
+    pub fn unpack_signal(&self, msg: MessageData) -> SignalValue {
+        self.raw_to_signal(self.unpack_raw(msg))
+    }
+
+    // unpack raw signal as u64 with sign extension for signed signals
+    pub fn unpack_raw(&self, msg: MessageData) -> u64 {
+        let val = (if self.locus.byte_swapped {
+            msg.swap_bytes() // conditionally byte swap entire message
+        } else {
+            msg
+        } >> self.locus.lsb)
+            & self.locus.mask; // extract signal's bits
+
+        if self.locus.is_signed {
+            // sign extension
+            let m = self.locus.mask >> 1;
+            if val & (m + 1) != 0 {
+                val | !m
+            } else {
+                val
+            }
+        } else {
+            val
+        }
+    }
+
+    // convert raw u64 signal data into signal value
+    pub fn raw_to_signal(&self, raw: u64) -> SignalValue {
+        (self.convert)(raw)
+    }
+}
+
+#[derive(Debug)]
+struct SignalLocus<'sim> {
+    dej_signal:   &'sim DejSignal,
+    byte_swapped: bool,
+    is_signed:    bool,
+    msb:          u8,
+    lsb:          u8,
+    mask:         u64,
+}
+
+impl<'sim> SignalLocus<'sim> {
+    fn new(dej_signal: &'sim DejSignal) -> Result<SignalLocus<'sim>> {
+        // create a mask for the raw signal's bits.
+        let mask = if dej_signal.width < 64 {
+            (1u64 << dej_signal.width) - 1
+        } else {
+            0xFFFF_FFFF_FFFF_FFFF
+        };
+
+        // true if signal requires sign extension
+        let is_signed = dej_signal.signedness == Signedness::Signed;
+
+        // calculate bit positions for endian-specific signal
+        let (byte_swapped, msb, lsb) = if dej_signal.endianness == Endianness::Big {
+            // FIXME: this assumes we are a little endian host!
+            // Logic is really easy if you don't cross a byte boundary.  Signal endianness
+            // not too important.
+            if dej_signal.width == 0 || dej_signal.width > BITS_IN_BYTES * BYTES_IN_MESSAGE {
+                return Err(format_err!("Invalid signal width {}", dej_signal.width));
+            }
+            if dej_signal.start_position >= BITS_IN_BYTES * BYTES_IN_MESSAGE {
+                return Err(format_err!(
+                    "Invalid signal start position {}",
+                    dej_signal.start_position
+                ));
+            }
+            let attempted_lsb = dej_signal.start_position.wrapping_sub(dej_signal.width - 1); // If the signal is small enough, this is the LSB.
+            if (attempted_lsb / BITS_IN_BYTES) != (dej_signal.start_position / BITS_IN_BYTES) {
+                // Byte swapped strategy is to first swap the bytes in the message and then
+                // extract the signal from the following calculated bit positions:
+                let least_bit_impact = dej_signal.start_position / BITS_IN_BYTES * BITS_IN_BYTES;
+                let msb_carry = 7 - (dej_signal.start_position % BITS_IN_BYTES);
+                let msb = CAN_MSG_LEN - (least_bit_impact + msb_carry);
+                (true, msb, msb - dej_signal.width)
+            } else {
+                (false, dej_signal.start_position, attempted_lsb)
+            }
+        } else {
+            (false, dej_signal.start_position + dej_signal.width - 1, dej_signal.start_position)
+        };
+
+        Ok(SignalLocus { dej_signal, byte_swapped, is_signed, msb, lsb, mask })
+    }
+}
+
+impl fmt::Display for SignalValue {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            SignalValue::Continuous(x) => write!(f, "{}", x),
+            SignalValue::DiscreteU(x) => write!(f, "{}", x),
+            SignalValue::DiscreteS(x) => write!(f, "{}", x),
+        }
+    }
+}
+
+/// Implement conversion from SignalValue to numeric type.
+macro_rules! impl_num_from_signal_value {
+    ($T:ty) => {
+        impl From<SignalValue> for $T {
+            #[inline]
+            fn from(s: SignalValue) -> Self {
+                match s {
+                    SignalValue::Continuous(x) => x as $T,
+                    SignalValue::DiscreteU(x) => x as $T,
+                    SignalValue::DiscreteS(x) => x as $T,
+                }
+            }
+        }
+    };
+}
+
+impl_num_from_signal_value!(u64);
+impl_num_from_signal_value!(u32);
+impl_num_from_signal_value!(u16);
+impl_num_from_signal_value!(u8);
+
+impl_num_from_signal_value!(i64);
+impl_num_from_signal_value!(i32);
+impl_num_from_signal_value!(i16);
+impl_num_from_signal_value!(i8);
+
+impl_num_from_signal_value!(f64);
+impl_num_from_signal_value!(f32);
+
+/// Implement conversion from SignalValue to bool type
+impl From<SignalValue> for bool {
+    fn from(s: SignalValue) -> Self {
+        match s {
+            SignalValue::Continuous(x) => x != 0.0,
+            SignalValue::DiscreteU(x) => x != 0,
+            SignalValue::DiscreteS(x) => x != 0,
+        }
+    }
+}
+
+/// Implement conversion from unsigned integer type to SignalValue
+macro_rules! impl_signal_value_from_unsigned {
+    ($T:ident) => {
+        impl From<$T> for SignalValue {
+            fn from(x: $T) -> Self {
+                SignalValue::DiscreteU(u64::from(x))
+            }
+        }
+    };
+}
+
+impl_signal_value_from_unsigned!(u64);
+impl_signal_value_from_unsigned!(u32);
+impl_signal_value_from_unsigned!(u16);
+impl_signal_value_from_unsigned!(u8);
+
+/// Implement conversion from signed integer type to SignalValue
+macro_rules! impl_signal_value_from_signed {
+    ($T:ident) => {
+        impl From<$T> for SignalValue {
+            fn from(x: $T) -> Self {
+                SignalValue::DiscreteS(i64::from(x))
+            }
+        }
+    };
+}
+
+impl_signal_value_from_signed!(i64);
+impl_signal_value_from_signed!(i32);
+impl_signal_value_from_signed!(i16);
+impl_signal_value_from_signed!(i8);
+
+/// Implement conversion from float type to SignalValue
+macro_rules! impl_signal_value_from_float {
+    ($T:ident) => {
+        impl From<$T> for SignalValue {
+            fn from(x: $T) -> Self {
+                SignalValue::Continuous(f64::from(x))
+            }
+        }
+    };
+}
+
+impl_signal_value_from_float!(f64);
+impl_signal_value_from_float!(f32);
+
+/// Implement conversion from bool type to SignalValue
+impl From<bool> for SignalValue {
+    fn from(x: bool) -> Self {
+        SignalValue::DiscreteU(x as u64)
+    }
+}
+
+const BITS_IN_BYTES: u8 = 8; // number of bits in byte
+const BYTES_IN_MESSAGE: u8 = 8; // number of bytes in a CAN message
+const CAN_MSG_LEN: u8 = 64; // number of bits in a can message (long)
+
+trait ToSignalPrimitive {
+    fn to_u64(&self) -> u64;
+    fn to_f64(&self) -> f64;
+}
+
+impl ToSignalPrimitive for u64 {
+    fn to_u64(&self) -> u64 {
+        *self
+    }
+
+    fn to_f64(&self) -> f64 {
+        *self as f64
+    }
+}
+
+impl ToSignalPrimitive for i64 {
+    fn to_u64(&self) -> u64 {
+        *self as u64
+    }
+
+    fn to_f64(&self) -> f64 {
+        *self as f64
+    }
+}
+
+impl ToSignalPrimitive for f64 {
+    fn to_u64(&self) -> u64 {
+        *self as u64
+    }
+
+    fn to_f64(&self) -> f64 {
+        *self
+    }
+}
+
+#[allow(clippy::float_cmp)]
+fn make_unconverter<I: ToSignalPrimitive>(s: f64, o: f64) -> Box<dyn Fn(I) -> u64> {
+    match (s == 1.0, o == 0.0, o.fract() == 0.0) {
+        (true, true, false) => Box::new(|x| x.to_u64()),
+        (true, false, false) => Box::new(move |x| x.to_u64() - o as u64),
+        (true, false, true) => Box::new(move |x| (x.to_f64() - o) as u64),
+        (_, _, _) => Box::new(move |x| ((x.to_f64() - o) / s) as u64),
+    }
+}

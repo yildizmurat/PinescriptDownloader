@@ -1,0 +1,189 @@
+#include <iostream>
+#include <vector>
+#include <algorithm>
+#include <array>
+#include <string>
+#include <limits>
+#include <random>
+#include <ctime>
+#include <cctype>
+
+std::array<char, 26> Alphabet = {};
+std::array<char, 3> ValidSymbols = {'_', '-', '.'};
+
+std::array<std::string, 5> SafetyMeasures = {
+    "Invalid and recommended not to use",
+    "Not good and not safe at all",
+    "Not safe but good",
+    "Good and safe but needs upgrade",
+    "Perfect and very safe"
+};
+
+void TitleCout(const std::string& TitleName){
+    int SeperatingSymbolAmount = 30;
+    SeperatingSymbolAmount -= TitleName.length();
+    for (int i = 0; i < SeperatingSymbolAmount; i++){
+        if (i == SeperatingSymbolAmount/2){
+            std::cout << TitleName;
+        } else {std::cout << "=";}
+    }
+    std::cout << '\n';
+}
+
+bool Probability(float percentage){
+    static std::random_device rd;
+    static std::mt19937 gen(rd());
+    std::bernoulli_distribution dist(percentage);
+    
+    if (dist(gen)) {
+        return true;
+    } else {return false;}
+}
+
+int intRand(int min, int max){
+    static std::random_device rd;
+    static std::mt19937 gen(rd());
+    std::uniform_int_distribution<int> dist(min, max);
+    return dist(gen);
+}
+
+std::string GeneratePassword(){
+    std::string Password;
+    
+    for (int i = 0; i < 9; ++i){
+        bool isUpper = Probability(0.65);
+        char letter = Alphabet[intRand(0, 25)];
+        if (isUpper){
+            Password.push_back(std::toupper(letter));
+        } else {
+            Password.push_back(std::tolower(letter));
+        }
+    }
+    for (int i = 0; i < 3; ++i){
+        char digit = '0' + intRand(0, 9);
+        Password.push_back(digit);
+    }
+    for (int i = 0; i < 2; ++i){
+        Password.push_back(ValidSymbols[intRand(0, 2)]);
+    }
+
+    static std::random_device rd;
+    static std::mt19937 gen(rd());
+
+    std::shuffle(Password.begin(), Password.end(), gen);
+
+    return Password;
+}
+
+int CheckPassword(const std::string& password){
+    int SafetyIndex = 0;
+
+    if (password.length() >= 8) SafetyIndex++;
+
+    bool hasDigit = false;
+    bool hasLower = false;
+    bool hasUpper = false;
+    bool hasSymbol = false;
+
+    for (char Character : password){
+        if (std::isdigit(Character) && hasDigit == false){
+            hasDigit = true;
+        } else if (std::isalpha(Character)){
+            if (std::islower(Character) && hasLower == false){
+                hasLower = true;
+            } else if (std::isupper(Character) && hasUpper == false){
+                hasUpper = true;
+            }
+        } else if ((Character == '-' || Character == '_' || Character == '.') && hasSymbol == false){
+            hasSymbol = true;
+        } else {continue;}
+    }
+
+    if (hasDigit) SafetyIndex++;
+    if (hasLower) SafetyIndex++;
+    if (hasUpper) SafetyIndex++;
+    if (hasSymbol) SafetyIndex++;
+    
+    std::cout << std::boolalpha;
+    std::cout << "\nPassword final checking !\n";
+    std::cout << "Has digit : " << hasDigit << '\n';
+    std::cout << "Has lowercase letter : " << hasLower << '\n';
+    std::cout << "Has uppercase letter : " << hasUpper << '\n';
+    std::cout << "Has symbol ( _ - . ) : " << hasSymbol << '\n';
+    int index = SafetyIndex - 1;
+
+    if (index < 0) index = 0;
+    if (index > 4) index = 4;
+
+    std::cout << "Safety : " << SafetyMeasures[index] << "\n\n";
+
+    return SafetyIndex;
+}
+
+int main(){
+    for (int i = 0; i < 26; i++)
+    Alphabet[i] = 'a' + i;
+
+    int InputInt;
+    int TemporaryInteger;
+
+    std::string InputStr;
+
+    std::vector<std::string> Passwords = {};
+    
+    while (true){
+        TitleCout("Services");
+        std::cout << "Type 1 to generate password\n" <<
+        "Type 2 to check password's strength\n" <<
+        "Type 3 to display saved passwords\n" <<
+        "Type 4 to exit\n";
+
+        std::cout << "Service : ";
+        std::cin >> InputInt;
+        std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+        
+
+        switch (InputInt){
+            case 1:
+                TitleCout("Generating Password");
+                std::cout << GeneratePassword() << '\n';
+                break;
+            case 2:
+                TitleCout("Password Strength");
+                std::cout << "Password : ";
+                std::cin >> InputStr;
+                std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+                TemporaryInteger = CheckPassword(InputStr);
+                if (TemporaryInteger >= 3){
+                    std::cout << "Type 1 to save password\n" << "Type 2 to cancel\n";
+                    std::cin >> InputInt;
+
+                    switch (InputInt){
+                        case 1:
+                            Passwords.push_back(InputStr);
+                            break;
+                        case 2:
+                            break;
+                    }
+                }
+                break;
+            case 3:
+                if (Passwords.empty() == true){
+                    std::cout << "There's no password saved\n";
+                } else {
+                    for (int i = 0; i < Passwords.size(); i++){
+                        std::cout << (i + 1) << " : " << Passwords[i] << '\n';
+                    }
+                }
+                break;
+            case 4:
+                return 0;
+                break;
+            default:
+                std::cout << "Invalid input\n";
+                break;
+        }
+    }
+
+    return 0;
+}

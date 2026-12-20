@@ -1,0 +1,1427 @@
+import os
+import json
+import asyncio
+import logging
+from io import BytesIO
+from datetime import datetime, timezone
+from typing import Optional, Tuple, Dict, Any, List
+
+import discord
+from discord.ext import commands, tasks
+from dotenv import load_dotenv
+
+import ccxt
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import mplfinance as mpf
+import yfinance as yf
+import requests
+
+NEWS_API_KEY = os.getenv("NEWS_API_KEY")
+
+import aiohttp
+
+# --- Path Injection Mitigation ---
+def safe_path(filename: str, allowed_files: List[str]) -> str:
+    # Only allow access to files in allowed_files
+    filename = os.path.basename(filename)
+    if filename not in allowed_files:
+        raise ValueError("Invalid file access attempt.")
+    return filename
+
+ALLOWED_FILES = ["alerts.json", "portfolio.json", "orders.json"]
+ALERTS_FILE = safe_path("alerts.json", ALLOWED_FILES)
+PORTFOLIO_FILE = safe_path("portfolio.json", ALLOWED_FILES)
+ORDERS_FILE = safe_path("orders.json", ALLOWED_FILES)
+
+async def fetch_news(symbol: str):
+    if not NEWS_API_KEY:
+        return []
+    url = f"https://newsapi.org/v2/everything?q={symbol}&apiKey={NEWS_API_KEY}&sortBy=publishedAt&pageSize=5"
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as resp:
+            if resp.status != 200:
+                return []
+            data = await resp.json()
+            articles = data.get("articles", [])
+            # Sanitize output to avoid Discord embed injection
+            return [{"title": str(a["title"]).replace("`", "'"), "url": str(a["url"])} for a in articles]
+
+try:
+    import alpaca_trade_api as tradeapi
+    ALPACA_AVAILABLE = True
+except Exception:
+    ALPACA_AVAILABLE = False
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("trading-bot")
+
+load_dotenv()
+TOKEN = os.getenv("DISCORD_TOKEN")
+ALPACA_KEY = os.getenv("ALPACA_KEY")
+ALPACA_SECRET = os.getenv("ALPACA_SECRET")
+ALPACA_BASE = os.getenv("ALPACA_BASE_URL", "https://paper-api.alpaca.markets")
+ADMIN_ROLE = os.getenv("ADMIN_ROLE", "TraderAdmin")
+CACHE_TTL = int(os.getenv("CACHE_TTL_S", "10"))
+
+if not TOKEN:
+    raise RuntimeError("Please set DISCORD_TOKEN in your .env file")
+
+intents = discord.Intents.default()
+intents.message_content = True
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+
+_ALERTS_LOCK = asyncio.Lock()
+_ALERTS: Dict[int, Dict[str, Any]] = {}
+_next_alert_id = 1
+
+_PORTFOLIO_LOCK = asyncio.Lock()
+_PORTFOLIO: Dict[str, Any] = {}
+
+_ORDERS_LOCK = asyncio.Lock()
+_ORDERS: List[Dict[str, Any]] = []
+
+_CACHE: Dict[str, Tuple[float, Any]] = {}
+
+async def run_blocking(fn, *args, **kwargs):
+    return await asyncio.to_thread(fn, *args, **kwargs)
+
+def load_json_file(path: str, default):
+    # Only allow loading from safe files
+    path = safe_path(path, ALLOWED_FILES)
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        logger.exception("Failed reading %s", path)
+    return default
+
+def save_json_file(path: str, obj):
+    # Only allow saving to safe files
+    path = safe_path(path, ALLOWED_FILES)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(obj, f, default=str, indent=2)
+    except Exception:
+        logger.exception("Failed writing %s", path)
+
+def load_all_persistent():
+    global _ALERTS, _next_alert_id, _PORTFOLIO, _ORDERS
+    data = load_json_file(ALERTS_FILE, {})
+    alerts = data.get("alerts", {})
+    _ALERTS = {int(k): v for k, v in alerts.items()}
+    _next_alert_id = data.get("next_id", max(_ALERTS.keys(), default=0) + 1)
+    _PORTFOLIO = load_json_file(PORTFOLIO_FILE, {})
+    _ORDERS = load_json_file(ORDERS_FILE, [])
+
+async def save_alerts():
+    async with _ALERTS_LOCK:
+        await run_blocking(save_json_file, ALERTS_FILE, {"alerts": _ALERTS, "next_id": _next_alert_id})
+
+async def save_portfolio_and_orders():
+    async with _PORTFOLIO_LOCK:
+        await run_blocking(save_json_file, PORTFOLIO_FILE, _PORTFOLIO)
+    async with _ORDERS_LOCK:
+        await run_blocking(save_json_file, ORDERS_FILE, _ORDERS)
+
+def normalize_symbol(input_sym: str) -> Tuple[str, str]:
+    # Sanitize input to prevent command injection
+    s = input_sym.strip().upper()
+    s = ''.join(c for c in s if c.isalnum() or c in "/=.-_")
+    if "/" in s:
+        return "crypto", s.replace("\\", "/")
+    if len(s) in (6, 7) and s.isalpha():
+        base = s[:-3]
+        quote = s[-3:]
+        if quote in ("USDT", "USD", "BTC", "ETH"):
+            return "crypto", f"{base}/{quote if quote!='USD' else 'USDT'}"
+    if s.endswith("=X") or (len(s) == 6 and s[:3].isalpha() and s[3:].isalpha()):
+        if s.endswith("=X"):
+            return "forex", s
+        else:
+            return "forex", f"{s}=X"
+    return "stock", s
+
+def _cache_get(key: str):
+    entry = _CACHE.get(key)
+    if not entry:
+        return None
+    expire_ts, value = entry
+    if datetime.now(timezone.utc).timestamp() > expire_ts:
+        _CACHE.pop(key, None)
+        return None
+    return value
+
+def _cache_set(key: str, value, ttl: int = CACHE_TTL):
+    expire_ts = datetime.now(timezone.utc).timestamp() + ttl
+    _CACHE[key] = (expire_ts, value)
+
+def fetch_yf_series_sync(sym: str, period: str = "1mo", interval: str = "1h") -> pd.DataFrame:
+    df = yf.download(tickers=sym, period=period, interval=interval, progress=False, threads=False)
+    if df is None or df.empty:
+        raise ValueError(f"No data from yfinance for {sym}")
+    return df
+
+async def fetch_yf_series(sym: str, period: str = "1mo", interval: str = "1h"):
+    key = f"yf:{sym}:{period}:{interval}"
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+    df = await run_blocking(fetch_yf_series_sync, sym, period, interval)
+    _cache_set(key, df, ttl=60)
+    return df
+
+def fetch_ccxt_ohlcv_sync(sym: str, timeframe: str = "1h", limit: int = 500) -> pd.DataFrame:
+    ex = ccxt.binance({"enableRateLimit": True})
+    ohlcv = ex.fetch_ohlcv(sym, timeframe=timeframe, limit=limit)
+    if not ohlcv:
+        raise ValueError(f"No OHLCV from ccxt for {sym}")
+    df = pd.DataFrame(ohlcv, columns=["ts", "open", "high", "low", "close", "vol"])
+    df["ts"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
+    df = df.set_index("ts")
+    return df
+
+async def fetch_ccxt_ohlcv(sym: str, timeframe: str = "1h", limit: int = 500):
+    key = f"ccxt:{sym}:{timeframe}:{limit}"
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+    df = await run_blocking(fetch_ccxt_ohlcv_sync, sym, timeframe, limit)
+    _cache_set(key, df, ttl=10)
+    return df
+
+async def fetch_last_price(sym_input: str) -> float:
+    market, sym = normalize_symbol(sym_input)
+    if market == "crypto":
+        if "/" not in sym:
+            if len(sym) >= 6:
+                sym = sym[:3] + "/" + sym[3:]
+        df = await fetch_ccxt_ohlcv(sym, timeframe="1m", limit=5)
+        return float(df["close"].iloc[-1])
+    elif market == "forex":
+        df = await fetch_yf_series(sym, period="5d", interval="5m")
+        return float(df["Close"].iloc[-1])
+    else:
+        df = await fetch_yf_series(sym, period="5d", interval="1m")
+        return float(df["Close"].iloc[-1])
+
+def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
+    delta = series.diff()
+    up = delta.clip(lower=0)
+    down = -delta.clip(upper=0)
+    ma_up = up.ewm(alpha=1/period, min_periods=period).mean()
+    ma_down = down.ewm(alpha=1/period, min_periods=period).mean()
+    rs = ma_up / ma_down
+    rsi = 100 - (100 / (1 + rs))
+    rsi = rsi.reindex(series.index)
+    return rsi
+
+def compute_macd(series: pd.Series, fast=12, slow=26, signal=9):
+    exp1 = series.ewm(span=fast, adjust=False).mean()
+    exp2 = series.ewm(span=slow, adjust=False).mean()
+    macd = exp1 - exp2
+    macd_signal = macd.ewm(span=signal, adjust=False).mean()
+    macd_hist = macd - macd_signal
+    return macd, macd_signal, macd_hist
+
+def compute_atr(df: pd.DataFrame, period=14):
+    high = df["High"]
+    low = df["Low"]
+    close = df["Close"]
+    tr1 = high - low
+    tr2 = (high - close.shift()).abs()
+    tr3 = (low - close.shift()).abs()
+    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    atr = tr.rolling(period).mean()
+    return atr
+
+async def ensemble_multi_timeframes(sym_input: str, timeframes: List[Tuple[str, str]] = None):
+    if timeframes is None:
+        timeframes = [("7d", "5m"), ("30d", "1h"), ("90d", "1d")]
+    votes = []
+    indicators_summary = {}
+    for period, interval in timeframes:
+        market, sym = normalize_symbol(sym_input)
+        try:
+            if market == "crypto":
+                if interval.endswith("m") or interval.endswith("h"):
+                    df = await fetch_ccxt_ohlcv(sym, timeframe=interval, limit=500)
+                    series = df["close"]
+                else:
+                    df = await fetch_yf_series(sym.replace("/", "-"), period=period, interval="1d")
+                    series = df["Close"]
+            else:
+                df = await fetch_yf_series(sym, period=period, interval=interval)
+                series = df["Close"]
+            sma_short = series.rolling(20).mean().iloc[-1] if len(series) >= 20 else np.nan
+            sma_long = series.rolling(50).mean().iloc[-1] if len(series) >= 50 else np.nan
+            ema_short = series.ewm(span=20, adjust=False).mean().iloc[-1]
+            ema_long = series.ewm(span=50, adjust=False).mean().iloc[-1]
+            rsi_val = compute_rsi(series).iloc[-1] if len(series) > 14 else np.nan
+            vote = 0
+            if not np.isnan(sma_short) and not np.isnan(sma_long):
+                vote += 1 if sma_short > sma_long else -1
+            if not np.isnan(ema_short) and not np.isnan(ema_long):
+                vote += 1 if ema_short > ema_long else -1
+            if not np.isnan(rsi_val):
+                if rsi_val >= 55:
+                    vote += 1
+                elif rsi_val <= 45:
+                    vote -= 1
+            votes.append(vote)
+            indicators_summary[f"{period}_{interval}"] = {
+                "sma_short": float(sma_short) if not np.isnan(sma_short) else None,
+                "sma_long": float(sma_long) if not np.isnan(sma_long) else None,
+                "ema_short": float(ema_short) if not np.isnan(ema_short) else None,
+                "ema_long": float(ema_long) if not np.isnan(ema_long) else None,
+                "rsi": float(rsi_val) if not np.isnan(rsi_val) else None
+            }
+        except Exception:
+            logger.exception("Failed indicators for %s %s %s", sym_input, period, interval)
+            votes.append(0)
+    total = sum(votes)
+    if total > 0:
+        signal = "bullish"
+    elif total < 0:
+        signal = "bearish"
+    else:
+        signal = "neutral"
+    confidence = round(min(100, (abs(total) / (len(votes)*2)) * 100), 1)
+    return {"signal": signal, "confidence": confidence, "votes": votes, "indicators": indicators_summary}
+
+def create_candlestick_bytes(df: pd.DataFrame, title: str = "", short=20, long=50) -> BytesIO:
+    df_plot = df.copy()
+    df_plot.index = pd.DatetimeIndex(df_plot.index)
+    df_plot[f"SMA{short}"] = df_plot["Close"].rolling(window=short).mean()
+    df_plot[f"SMA{long}"] = df_plot["Close"].rolling(window=long).mean()
+    sma_short_full = df_plot[f"SMA{short}"].where(~df_plot[f"SMA{short}"].isna(), None)
+    sma_long_full = df_plot[f"SMA{long}"].where(~df_plot[f"SMA{long}"].isna(), None)
+    addplot = [mpf.make_addplot(sma_short_full, color='blue'),
+               mpf.make_addplot(sma_long_full, color='orange')]
+    buf = BytesIO()
+    try:
+        kwargs = dict(type='candle', style='charles', volume=True, addplot=addplot, returnfig=True, figsize=(10,6))
+        fig, _ = mpf.plot(df_plot, **kwargs)
+        fig.suptitle(title)
+        fig.savefig(buf, format='png', bbox_inches='tight')
+        plt.close(fig)
+    except Exception:
+        fig, ax = plt.subplots(2, 1, figsize=(10,6), gridspec_kw={"height_ratios":[3,1]}, sharex=True)
+        ax[0].plot(df_plot.index, df_plot["Close"], label="Close")
+        ax[0].plot(df_plot.index, df_plot[f"SMA{short}"], label=f"SMA{short}")
+        ax[0].plot(df_plot.index, df_plot[f"SMA{long}"], label=f"SMA{long}")
+        ax[0].legend()
+        ax[0].set_title(title)
+        ax[1].bar(df_plot.index, df_plot["Volume"])
+        fig.tight_layout()
+        fig.savefig(buf, format='png', bbox_inches='tight')
+        plt.close(fig)
+    buf.seek(0)
+    return buf
+
+async def add_alert(owner_id: int, channel_id: int, symbol: str, target: float, direction: Optional[str] = None, percent: Optional[float] = None, webhook: Optional[str] = None) -> int:
+    global _next_alert_id
+    async with _ALERTS_LOCK:
+        aid = _next_alert_id
+        _next_alert_id += 1
+        _ALERTS[aid] = {
+            "owner_id": owner_id,
+            "channel_id": channel_id,
+            "symbol": symbol.upper(),
+            "target": float(target),
+            "direction": direction,
+            "percent": float(percent) if percent is not None else None,
+            "webhook": webhook,
+            "created_at": datetime.now(timezone.utc).isoformat()
+        }
+        await save_alerts()
+    return aid
+
+@tasks.loop(seconds=30.0)
+async def alert_checker():
+    if not _ALERTS:
+        return
+    to_remove = []
+    for aid, info in list(_ALERTS.items()):
+        try:
+            price = await fetch_last_price(info["symbol"])
+            target = float(info["target"])
+            direction = info.get("direction")
+            percent = info.get("percent")
+            triggered = False
+            if percent is not None:
+                if abs((price - target) / target) * 100 >= percent:
+                    triggered = True
+            else:
+                if direction == "above":
+                    if price >= target:
+                        triggered = True
+                elif direction == "below":
+                    if price <= target:
+                        triggered = True
+                else:
+                    if (price >= target) or (price <= target):
+                        triggered = True
+            if triggered:
+                channel = bot.get_channel(info["channel_id"])
+                owner = bot.get_user(info["owner_id"])
+                msg = f"🔔 **Alert #{aid}**\n> `{info['symbol']}` reached **{price:.6f}** (target `{target:.6f}`)"
+                if channel:
+                    try:
+                        await channel.send(msg)
+                    except Exception:
+                        logger.exception("Failed to send channel alert")
+                if owner:
+                    try:
+                        await owner.send(msg)
+                    except Exception:
+                        logger.exception("Failed to send owner alert")
+                if info.get("webhook"):
+                    try:
+                        requests.post(info["webhook"], json={"alert": msg})
+                    except Exception:
+                        logger.exception("Failed webhook post")
+                to_remove.append(aid)
+        except Exception:
+            logger.exception("Error checking alert %s", aid)
+            continue
+    if to_remove:
+        async with _ALERTS_LOCK:
+            for aid in to_remove:
+                _ALERTS.pop(aid, None)
+            await save_alerts()
+
+@alert_checker.before_loop
+async def before_alerts():
+    await bot.wait_until_ready()
+
+def is_admin(ctx: commands.Context) -> bool:
+    if ctx.author.guild_permissions.manage_guild:
+        return True
+    roles = [r.name for r in ctx.author.roles]
+    return ADMIN_ROLE in roles
+
+async def place_paper_order(user_id: int, symbol: str, qty: float, side: str, price: Optional[float] = None) -> Dict[str, Any]:
+    ts = datetime.now(timezone.utc).isoformat()
+    order = {"id": len(_ORDERS) + 1, "user_id": user_id, "symbol": symbol.upper(), "qty": qty, "side": side, "price": price, "created_at": ts, "type": "paper"}
+    async with _ORDERS_LOCK:
+        _ORDERS.append(order)
+        await run_blocking(save_json_file, ORDERS_FILE, _ORDERS)
+    async with _PORTFOLIO_LOCK:
+        user_port = _PORTFOLIO.get(str(user_id), {})
+        holdings = user_port.get("holdings", {})
+        if price is None:
+            price = await fetch_last_price(symbol)
+        pos = holdings.get(symbol.upper(), 0.0)
+        if side == "buy":
+            pos += float(qty)
+        else:
+            pos -= float(qty)
+            if pos < 0:
+                pos = 0.0
+        holdings[symbol.upper()] = pos
+        user_port["holdings"] = holdings
+        _PORTFOLIO[str(user_id)] = user_port
+        await run_blocking(save_json_file, PORTFOLIO_FILE, _PORTFOLIO)
+    return order
+
+def cooldown(rate: int, per: int):
+    return commands.cooldown(rate, per, commands.BucketType.user)
+
+@bot.event
+async def on_ready():
+    logger.info("%s connected — %s", bot.user, datetime.now(timezone.utc).isoformat())
+    print(f"Bot connected as {bot.user} at {datetime.now(timezone.utc).isoformat()}")
+    load_all_persistent()
+    alert_checker.start()
+
+@bot.event
+async def on_connect():
+    logger.info("Connected to Discord gateway")
+
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandOnCooldown):
+        embed = discord.Embed(
+            title="⏳ Cooldown",
+            description=f"Please wait `{error.retry_after:.1f}s` before using this command again.",
+            color=discord.Color.orange(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | Cooldown")
+        await ctx.send(embed=embed)
+    elif isinstance(error, commands.MissingRequiredArgument):
+        embed = discord.Embed(
+            title="❗ Missing Argument",
+            description=f"Usage: `{ctx.command}`\nType `!help` for command info.",
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | Missing Argument")
+        await ctx.send(embed=embed)
+    elif isinstance(error, commands.CommandNotFound):
+        embed = discord.Embed(
+            title="❓ Unknown Command",
+            description="Command not found. Type `!help` for a list of commands.",
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | Unknown Command")
+        await ctx.send(embed=embed)
+    else:
+        embed = discord.Embed(
+            title="⚠️ Error",
+            description=f"{str(error)}",
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | Error")
+        await ctx.send(embed=embed)
+
+@bot.command()
+@cooldown(5, 10)
+async def ping(ctx):
+    embed = discord.Embed(
+        title="🏓 Pong!",
+        description="Bot is **online** and ready to trade! 🚀",
+        color=discord.Color.green(),
+        timestamp=datetime.now(timezone.utc)
+    )
+    embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+    embed.set_footer(text="Multi-market Trading Bot")
+    await ctx.send(embed=embed)
+
+@bot.command(name="price")
+@cooldown(5, 5)
+async def cmd_price(ctx, symbol: str):
+    try:
+        price = await fetch_last_price(symbol)
+        market, norm_sym = normalize_symbol(symbol)
+        embed = discord.Embed(
+            title=f"💱 {norm_sym} Price",
+            description=f"**Latest Price:** `{price:.6f}`",
+            color=discord.Color.blue(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.add_field(name="Market", value=f"`{market.title()}`", inline=True)
+        embed.add_field(name="Symbol", value=f"`{norm_sym}`", inline=True)
+        embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+        embed.set_footer(text="Powered by Binance/YFinance")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        logger.exception("price command")
+        embed = discord.Embed(
+            title="❌ Error Fetching Price",
+            description=f"{e}\n\n💡 **Tips:**\n- Crypto: `BTC/USDT` or `BTC-USDT`\n- Forex: `EURUSD` or `EURUSD=X`\n- Stocks: `AAPL`, `TSLA`",
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | Price Error")
+        await ctx.send(embed=embed)
+
+@bot.command(name="chart")
+@commands.cooldown(2, 30, commands.BucketType.user)
+async def cmd_chart(ctx, symbol: str, period: str = "1mo"):
+    try:
+        market, sym = normalize_symbol(symbol)
+        if market == "crypto":
+            if period in ("1d", "5d", "7d"):
+                df = await fetch_ccxt_ohlcv(sym, timeframe="1h", limit=500)
+                df_for_plot = df.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close", "vol": "Volume"})
+            else:
+                df = await fetch_yf_series(sym.replace("/", "-"), period=period, interval="1h")
+                df_for_plot = df.rename(columns={"Open": "Open", "High": "High", "Low": "Low", "Close": "Close", "Volume": "Volume"})
+        else:
+            df = await fetch_yf_series(sym, period=period, interval="1h")
+            df_for_plot = df.rename(columns={"Open": "Open", "High": "High", "Low": "Low", "Close": "Close", "Volume": "Volume"})
+        if isinstance(df_for_plot.columns, pd.MultiIndex):
+            df_for_plot.columns = df_for_plot.columns.get_level_values(0)
+        if not isinstance(df_for_plot.index, pd.DatetimeIndex):
+            df_for_plot.index = pd.to_datetime(df_for_plot.index)
+        required_cols = ["Open", "High", "Low", "Close", "Volume"]
+        for col in required_cols:
+            if col not in df_for_plot.columns:
+                raise ValueError(f"Missing required column: {col}")
+            df_for_plot[col] = pd.to_numeric(df_for_plot[col], errors='coerce')
+        df_for_plot = df_for_plot.dropna(subset=required_cols)
+        if df_for_plot.empty:
+            raise ValueError("Dataframe is empty after cleaning required columns.")
+        buf = await run_blocking(create_candlestick_bytes, df_for_plot, f"{symbol.upper()} {period}")
+        embed = discord.Embed(
+            title=f"📊 {symbol.upper()} Candlestick Chart",
+            description=f"**Period:** `{period}`\n**Market:** `{market.title()}`",
+            color=discord.Color.purple(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+        embed.set_footer(text="Indicators: SMA, EMA, MACD, ATR, RSI")
+        embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/2721/2721270.png")
+        await ctx.send(embed=embed, file=discord.File(buf, filename=f"{symbol.replace('/','_')}_{period}.png"))
+    except Exception as e:
+        logger.exception("chart command")
+        embed = discord.Embed(
+            title="❌ Error Generating Chart",
+            description=str(e),
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | Chart Error")
+        await ctx.send(embed=embed)
+
+# Load model globally once
+import joblib
+model = joblib.load("trained_trading_model.pkl")
+
+def compute_features(df):
+    df['SMA_5'] = df['Close'].rolling(window=5).mean()
+    df['SMA_10'] = df['Close'].rolling(window=10).mean()
+    delta = df['Close'].diff()
+    gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
+    rs = gain / loss
+    df['RSI_14'] = 100 - (100 / (1 + rs))
+    df['Return_1'] = df['Close'].pct_change()
+    df = df.dropna()
+    return df
+
+def predict_signal(symbol):
+    df = yf.download(symbol, period="30d", interval="1d")
+    df = compute_features(df)
+    last_row = df.iloc[-1]
+    features = ['SMA_5', 'SMA_10', 'RSI_14', 'Return_1']
+    X = last_row[features].values.reshape(1, -1)
+    
+    prediction = model.predict(X)[0]  # 0 or 1
+    proba = model.predict_proba(X)[0]  # e.g. [0.25, 0.75]
+    
+    confidence = proba[prediction] * 100  # confidence in percentage
+    
+    if prediction == 1:
+        signal = "bullish"
+        votes = [1]
+    else:
+        signal = "bearish"
+        votes = [-1]
+    
+    indicators = {
+        "1d": {
+            "rsi": last_row["RSI_14"],
+            "sma_short": last_row["SMA_5"],
+            "sma_long": last_row["SMA_10"],
+            "ema_short": None,
+            "ema_long": None
+        }
+    }
+    
+    return {
+        "signal": signal,
+        "confidence": confidence,
+        "votes": votes,
+        "indicators": indicators
+    }
+
+@bot.command(name="predict")
+@cooldown(2, 30)
+async def cmd_predict(ctx, symbol: str):
+    try:
+        result = predict_signal(symbol)
+        signal = result["signal"]
+        confidence = result["confidence"]
+        votes = result["votes"]
+        indicators = result["indicators"]
+
+        color = discord.Color.green() if signal == "bullish" else discord.Color.red() if signal == "bearish" else discord.Color.greyple()
+        embed = discord.Embed(
+            title=f"📈 Prediction for {symbol.upper()}",
+            description=(
+                f"**Signal:** `{signal.upper()}`\n"
+                f"**Confidence:** `{confidence}%`\n"
+                f"**Votes:** `{votes}`\n"
+                f"**Summary:**\n"
+                f"- Bullish votes: `{votes.count(1)}`\n"
+                f"- Bearish votes: `{votes.count(-1)}`\n"
+                f"- Neutral votes: `{votes.count(0)}`"
+            ),
+            color=color,
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+
+        for tf, vals in indicators.items():
+            ind_str = "\n".join([
+                f"`{k}`: **{v:.4f}**" if isinstance(v, float) else f"`{k}`: **{v}**"
+                for k, v in vals.items() if v is not None
+            ])
+            embed.add_field(
+                name=f"⏱️ {tf}",
+                value=ind_str or "N/A",
+                inline=False
+            )
+
+        all_rsi = [v["rsi"] for v in indicators.values() if v.get("rsi") is not None]
+        all_sma_short = [v["sma_short"] for v in indicators.values() if v.get("sma_short") is not None]
+        all_sma_long = [v["sma_long"] for v in indicators.values() if v.get("sma_long") is not None]
+        all_ema_short = [v["ema_short"] for v in indicators.values() if v.get("ema_short") is not None]
+        all_ema_long = [v["ema_long"] for v in indicators.values() if v.get("ema_long") is not None]
+
+        if all_rsi:
+            embed.add_field(name="📊 Avg RSI", value=f"`{np.mean(all_rsi):.2f}`", inline=True)
+        if all_sma_short and all_sma_long:
+            embed.add_field(
+                name="📊 Avg SMA",
+                value=f"Short: `{np.mean(all_sma_short):.2f}`\nLong: `{np.mean(all_sma_long):.2f}`",
+                inline=True
+            )
+        if all_ema_short and all_ema_long:
+            embed.add_field(
+                name="📊 Avg EMA",
+                value=f"Short: `{np.mean(all_ema_short):.2f}`\nLong: `{np.mean(all_ema_long):.2f}`",
+                inline=True
+            )
+
+        embed.set_footer(text="Model-Based Prediction\nHigh confidence if votes agree.")
+        embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/2721/2721270.png")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        logger.exception("predict command")
+        embed = discord.Embed(
+            title="❌ Error Predicting Trend",
+            description=str(e),
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | Predict Error")
+        await ctx.send(embed=embed)
+
+@bot.command(name="alert")
+@cooldown(2, 30)
+async def cmd_alert(ctx, symbol: str, target: float, direction: Optional[str] = None, percent: Optional[float] = None):
+    try:
+        aid = await add_alert(ctx.author.id, ctx.channel.id, symbol, target, direction, percent)
+        embed = discord.Embed(
+            title="🔔 Alert Set!",
+            description=f"**Alert #{aid}** for `{symbol.upper()}` at `{target}` ({direction or 'any direction'})",
+            color=discord.Color.gold(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+        embed.add_field(name="Direction", value=f"`{direction or 'Any'}`", inline=True)
+        if percent:
+            embed.add_field(name="Percent Trigger", value=f"`{percent}%`", inline=True)
+        embed.set_footer(text="You will be notified when triggered.")
+        embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/1828/1828884.png")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        logger.exception("alert command")
+        embed = discord.Embed(
+            title="❌ Error Setting Alert",
+            description=str(e),
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | Alert Error")
+        await ctx.send(embed=embed)
+
+@bot.command(name="alerts")
+@cooldown(2, 30)
+async def cmd_alerts(ctx):
+    user_alerts = [
+        f"**#{aid}**: `{info['symbol']}` target `{info['target']}` ({info.get('direction', 'any')})"
+        for aid, info in _ALERTS.items() if info["owner_id"] == ctx.author.id
+    ]
+    embed = discord.Embed(
+        title="🔔 Your Active Alerts",
+        description="\n".join(user_alerts) if user_alerts else "You have no active alerts.",
+        color=discord.Color.gold(),
+        timestamp=datetime.now(timezone.utc)
+    )
+    embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+    embed.set_footer(text="Use !remove_alert <id> to delete an alert.")
+    embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/1828/1828884.png")
+    await ctx.send(embed=embed)
+
+@bot.command(name="remove_alert")
+@cooldown(2, 30)
+async def cmd_remove_alert(ctx, alert_id: int):
+    async with _ALERTS_LOCK:
+        if alert_id in _ALERTS and _ALERTS[alert_id]["owner_id"] == ctx.author.id:
+            _ALERTS.pop(alert_id)
+            await save_alerts()
+            embed = discord.Embed(
+                title="✅ Alert Removed",
+                description=f"Alert #{alert_id} has been removed.",
+                color=discord.Color.green(),
+                timestamp=datetime.now(timezone.utc)
+            )
+            embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+            embed.set_footer(text="Trading Bot | Alert Removed")
+            await ctx.send(embed=embed)
+        else:
+            embed = discord.Embed(
+                title="❌ Alert Not Found",
+                description=f"Alert #{alert_id} does not exist or you do not own it.",
+                color=discord.Color.red(),
+                timestamp=datetime.now(timezone.utc)
+            )
+            embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+            embed.set_footer(text="Trading Bot | Alert Not Found")
+            await ctx.send(embed=embed)
+
+@bot.command(name='help')
+async def help_command(ctx):
+    PAGE_SIZE = 5
+    commands_list = [
+        ("🏓 !ping", "Check if the bot is online."),
+        ("💱 !price <symbol>", "Get the latest price for a symbol (e.g., BTC/USDT, EURUSD, AAPL)."),
+        ("📊 !chart <symbol> [period]", "Show candlestick chart for a symbol. Periods: 1d, 5d, 1mo, etc."),
+        ("📈 !predict <symbol>", "Get a bullish/bearish/neutral prediction for a symbol."),
+        ("📉 !rsi <symbol>", "Get the RSI (Relative Strength Index) for a symbol."),
+        ("📊 !backtest <symbol>", "Run a simple SMA crossover backtest on a symbol."),
+        ("⭐ !watchlist_add <symbol>", "Add a symbol to your watchlist."),
+        ("⭐ !watchlist", "List all symbols in your watchlist."),
+        ("⭐ !watchlist_remove <symbol>", "Remove a symbol from your watchlist."),
+        ("🧠 !sentiment <symbol>", "Get simple sentiment analysis for a symbol (placeholder)."),
+        ("📅 !econ_events", "Show upcoming economic events (static list)."),
+        ("📦 !portfolio", "Show your current paper trading portfolio."),
+        ("🔄 !predictall", "Get predictions for all symbols in your watchlist."),
+        ("🎓 !education", "Get comprehensive trading education resources."),
+        ("🔔 !alert <symbol> <target> [direction] [percent]", "Set a price alert. Direction: above/below. Percent: % move from target."),
+        ("🔔 !alerts", "List your active alerts."),
+        ("❌ !remove_alert <id>", "Remove an alert by its ID."),
+        ("📰 !news <symbol>", "Get the latest news headlines for a symbol."),
+        ("🟢 !buy <symbol> <qty>", "Place a buy order for a symbol (paper or Alpaca)."),
+        ("🔴 !sell <symbol> <qty>", "Place a sell order for a symbol (paper or Alpaca)."),
+        ("📑 !orders", "List your paper trading orders."),
+        ("📝 !order <symbol> <qty> <side>", "Place a paper order (buy/sell) for a symbol."),
+    ]
+
+    total_pages = (len(commands_list) - 1) // PAGE_SIZE + 1
+    page = 0
+
+    def get_page_embed(page_num):
+        embed = discord.Embed(
+            title="🛠️ Trading Bot Help",
+            description=f"**List of available commands (Page {page_num + 1}/{total_pages}):**",
+            color=discord.Color.blue(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        start = page_num * PAGE_SIZE
+        end = start + PAGE_SIZE
+        for name, desc in commands_list[start:end]:
+            embed.add_field(name=name, value=desc, inline=False)
+        embed.set_footer(text="Multi-market Trading Bot | Powered by Discord.py")
+        embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/2721/2721270.png")
+        return embed
+
+    message = await ctx.send(embed=get_page_embed(page))
+    if len(commands_list) > PAGE_SIZE:
+        await message.add_reaction("⬅️")
+        await message.add_reaction("➡️")
+
+    def check(reaction, user):
+        return (
+            user == ctx.author and
+            reaction.message.id == message.id and
+            str(reaction.emoji) in ["⬅️", "➡️"]
+        )
+
+    while True:
+        try:
+            reaction, user = await bot.wait_for("reaction_add", timeout=60.0, check=check)
+            if str(reaction.emoji) == "➡️" and (page + 1) < total_pages:
+                page += 1
+                await message.edit(embed=get_page_embed(page))
+                await message.remove_reaction(reaction, user)
+            elif str(reaction.emoji) == "⬅️" and page > 0:
+                page -= 1
+                await message.edit(embed=get_page_embed(page))
+                await message.remove_reaction(reaction, user)
+            else:
+                await message.remove_reaction(reaction, user)
+        except asyncio.TimeoutError:
+            await message.clear_reactions()
+            break
+
+@bot.command(name="news")
+@cooldown(2, 30)
+async def cmd_news(ctx, symbol: str):
+    try:
+        articles = await fetch_news(symbol)
+        if not articles:
+            embed = discord.Embed(
+                title=f"📰 News for {symbol.upper()}",  
+                description="No recent news found.",
+                color=discord.Color.dark_grey(),
+                timestamp=datetime.now(timezone.utc)
+            )
+        else:
+            embed = discord.Embed(
+                title=f"📰 News for {symbol.upper()}",
+                description="**Latest headlines:**",
+                color=discord.Color.dark_blue(),
+                timestamp=datetime.now(timezone.utc)
+            )
+            for a in articles:
+                embed.add_field(name=f"🗞️ {a['title']}", value=f"[Read more]({a['url']})", inline=False)
+        embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+        embed.set_footer(text="Powered by NewsAPI.org")
+        embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/21/21601.png")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        logger.exception("news command")
+        embed = discord.Embed(
+            title="❌ Error Fetching News",
+            description=str(e),
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | News Error")
+        await ctx.send(embed=embed)
+
+async def place_alpaca_order(user_id: int, symbol: str, qty: float, side: str) -> Dict[str, Any]:
+    if not ALPACA_AVAILABLE or not ALPACA_KEY or not ALPACA_SECRET:
+        raise RuntimeError("Alpaca API not available or keys missing.")
+    api = tradeapi.REST(ALPACA_KEY, ALPACA_SECRET, ALPACA_BASE)
+    try:
+        order = api.submit_order(
+            symbol=symbol.upper().replace("/", ""),
+            qty=qty,
+            side=side,
+            type='market',
+            time_in_force='gtc'
+        )
+        return {
+            "id": order.id,
+            "symbol": order.symbol,
+            "qty": order.qty,
+            "side": order.side,
+            "status": order.status,
+            "type": "alpaca"
+        }
+    except Exception as e:
+        logger.exception("Alpaca order failed")
+        raise RuntimeError(f"Alpaca order error: {e}")
+
+@bot.command(name="buy")
+@cooldown(2, 30)
+async def cmd_buy(ctx, symbol: str, qty: float):
+    try:
+        if ALPACA_AVAILABLE and ALPACA_KEY and ALPACA_SECRET:
+            order = await run_blocking(place_alpaca_order, ctx.author.id, symbol, qty, "buy")
+            embed = discord.Embed(
+                title="🟢 Buy Order Placed (Alpaca)",
+                description=f"**Symbol:** `{order['symbol']}`\n**Qty:** `{order['qty']}`\n**Status:** `{order['status']}`",
+                color=discord.Color.green(),
+                timestamp=datetime.now(timezone.utc)
+            )
+            embed.set_footer(text="Alpaca Paper Trading")
+        else:
+            order = await place_paper_order(ctx.author.id, symbol, qty, "buy")
+            embed = discord.Embed(
+                title="🟢 Buy Order Placed (Paper)",
+                description=f"**Symbol:** `{order['symbol']}`\n**Qty:** `{order['qty']}`",
+                color=discord.Color.green(),
+                timestamp=datetime.now(timezone.utc)
+            )
+            embed.set_footer(text="Paper Trading Mode")
+        embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+        embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/1828/1828884.png")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        logger.exception("buy command")
+        embed = discord.Embed(
+            title="❌ Error Placing Buy Order",
+            description=str(e),
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | Buy Error")
+        await ctx.send(embed=embed)
+
+@bot.command(name="sell")
+@cooldown(2, 30)
+async def cmd_sell(ctx, symbol: str, qty: float):
+    try:
+        if ALPACA_AVAILABLE and ALPACA_KEY and ALPACA_SECRET:
+            order = await run_blocking(place_alpaca_order, ctx.author.id, symbol, qty, "sell")
+            embed = discord.Embed(
+                title="🔴 Sell Order Placed (Alpaca)",
+                description=f"**Symbol:** `{order['symbol']}`\n**Qty:** `{order['qty']}`\n**Status:** `{order['status']}`",
+                color=discord.Color.red(),
+                timestamp=datetime.now(timezone.utc)
+            )
+            embed.set_footer(text="Alpaca Paper Trading")
+        else:
+            order = await place_paper_order(ctx.author.id, symbol, qty, "sell")
+            embed = discord.Embed(
+                title="🔴 Sell Order Placed (Paper)",
+                description=f"**Symbol:** `{order['symbol']}`\n**Qty:** `{order['qty']}`",
+                color=discord.Color.red(),
+                timestamp=datetime.now(timezone.utc)
+            )
+            embed.set_footer(text="Paper Trading Mode")
+        embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+        embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/1828/1828884.png")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        logger.exception("sell command")
+        embed = discord.Embed(
+            title="❌ Error Placing Sell Order",
+            description=str(e),
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | Sell Error")
+        await ctx.send(embed=embed)
+
+@bot.command(name="portfolio")
+@cooldown(2, 30)
+async def cmd_portfolio(ctx):
+    async with _PORTFOLIO_LOCK:
+        user_port = _PORTFOLIO.get(str(ctx.author.id), {})
+        holdings = user_port.get("holdings", {})
+        if not holdings:
+            desc = "Your portfolio is empty."
+        else:
+            desc = "\n".join([f"`{sym}`: **{qty}**" for sym, qty in holdings.items()])
+    embed = discord.Embed(
+        title="📦 Your Portfolio",
+        description=desc,
+        color=discord.Color.teal(),
+        timestamp=datetime.now(timezone.utc)
+    )
+    embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+    embed.set_footer(text="Paper Trading Portfolio")
+    embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/2721/2721270.png")
+    await ctx.send(embed=embed)
+
+@bot.command(name="order")
+@cooldown(2, 30)
+async def cmd_order(ctx, symbol: str, qty: float, side: str):
+    try:
+        if side.lower() not in ("buy", "sell"):
+            raise ValueError("Side must be 'buy' or 'sell'.")
+        order = await place_paper_order(ctx.author.id, symbol, qty, side.lower())
+        embed = discord.Embed(
+            title=f"{'🟢' if side.lower() == 'buy' else '🔴'} Order Placed",
+            description=f"**Symbol:** `{order['symbol']}`\n**Qty:** `{order['qty']}`\n**Side:** `{order['side']}`",
+            color=discord.Color.green() if side.lower() == "buy" else discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+        embed.set_footer(text="Paper Trading Mode")
+        embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/1828/1828884.png")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        logger.exception("order command")
+        embed = discord.Embed(
+            title="❌ Error Placing Order",
+            description=str(e),
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | Order Error")
+        await ctx.send(embed=embed)
+
+@bot.command(name="orders")
+@cooldown(2, 30)
+async def cmd_orders(ctx):
+    async with _ORDERS_LOCK:
+        user_orders = [o for o in _ORDERS if o["user_id"] == ctx.author.id]
+        if not user_orders:
+            desc = "You have no orders."
+        else:
+            desc = "\n".join([
+                f"**#{o['id']}**: `{o['symbol']}` {o['side']} `{o['qty']}` @ `{o.get('price', 'market')}` ({o['created_at'][:19].replace('T',' ')})"
+                for o in user_orders
+            ])
+    embed = discord.Embed(
+        title="📑 Your Orders",
+        description=desc,
+        color=discord.Color.dark_gold(),
+        timestamp=datetime.now(timezone.utc)
+    )
+    embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+    embed.set_footer(text="Paper Trading Orders")
+    embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/2721/2721270.png")
+    await ctx.send(embed=embed)
+
+@bot.command(name="rsi")
+async def rsi(ctx, symbol: str):
+    df = yf.download(symbol, period="1mo", interval="1d")
+    delta = df['Close'].diff()
+    gain = delta.clip(lower=0).rolling(window=14).mean()
+    loss = -delta.clip(upper=0).rolling(window=14).mean()
+    rs = gain / loss
+    rsi_val = 100 - (100 / (1 + rs))
+    
+    # Make sure it is a Series
+    if isinstance(rsi_val, pd.DataFrame):
+        rsi_val = rsi_val.iloc[:, 0]
+
+    last_rsi = rsi_val.iat[-1]
+
+    embed = discord.Embed(
+        title=f"📊 RSI (14) for {symbol.upper()}",
+        description=f"`{last_rsi:.2f}`",
+        color=discord.Color.blue(),
+        timestamp=datetime.now(timezone.utc)
+    )
+    embed.set_footer(text="Trading Bot | RSI Indicator")
+    await ctx.send(embed=embed)
+
+@bot.command(name="backtest")
+async def backtest(ctx, symbol: str, short_window: int, long_window: int):
+    try:
+        if short_window >= long_window:
+            raise ValueError("Short window must be less than long window.")
+        
+        df = yf.download(symbol, period="6mo", interval="1d")
+        if df.empty:
+            raise ValueError("No data found for this symbol.")
+        
+        df['SMA_short'] = df['Close'].rolling(window=short_window).mean()
+        df['SMA_long'] = df['Close'].rolling(window=long_window).mean()
+        
+        df.dropna(inplace=True)
+        
+        # Generate signals: 1 when short SMA > long SMA, else 0
+        df['Signal'] = 0
+        df.loc[df['SMA_short'] > df['SMA_long'], 'Signal'] = 1
+        df['Position'] = df['Signal'].diff()
+        
+        # Calculate returns when position changes
+        df['Market_Returns'] = df['Close'].pct_change()
+        df['Strategy_Returns'] = df['Market_Returns'] * df['Signal'].shift(1)
+        
+        total_return = (1 + df['Strategy_Returns']).cumprod().iloc[-1] - 1
+        market_return = (1 + df['Market_Returns']).cumprod().iloc[-1] - 1
+        
+        embed = discord.Embed(
+            title=f"📊 Backtest SMA Crossover for {symbol.upper()}",
+            description=(
+                f"Short SMA window: `{short_window}` days\n"
+                f"Long SMA window: `{long_window}` days\n\n"
+                f"**Strategy Total Return:** `{total_return*100:.2f}%`\n"
+                f"**Market Buy & Hold Return:** `{market_return*100:.2f}%`\n"
+            ),
+            color=discord.Color.blue(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | SMA Crossover Backtest")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        embed = discord.Embed(
+            title="⚠️ Error in Backtest",
+            description=str(e),
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | Error")
+        await ctx.send(embed=embed)
+
+# Store user watchlists: {user_id: set(symbols)}
+user_watchlists = {}
+
+@bot.command(name="watchlist_add")
+async def watchlist_add(ctx, symbol: str):
+    user_id = ctx.author.id
+    symbol = symbol.upper()
+    watchlist = user_watchlists.get(user_id, set())
+    if symbol in watchlist:
+        await ctx.send(f"⚠️ `{symbol}` is already in your watchlist.")
+        return
+    watchlist.add(symbol)
+    user_watchlists[user_id] = watchlist
+    embed = discord.Embed(
+        title="✅ Added to Watchlist",
+        description=f"`{symbol}` has been added to your watchlist.",
+        color=discord.Color.green(),
+        timestamp=datetime.now(timezone.utc)
+    )
+    embed.set_footer(text=f"Trading Bot | Watchlist for {ctx.author.display_name}")
+    await ctx.send(embed=embed)
+
+@bot.command(name="watchlist_remove")
+async def watchlist_remove(ctx, symbol: str):
+    user_id = ctx.author.id
+    symbol = symbol.upper()
+    watchlist = user_watchlists.get(user_id, set())
+    if symbol not in watchlist:
+        await ctx.send(f"⚠️ `{symbol}` is not in your watchlist.")
+        return
+    watchlist.remove(symbol)
+    user_watchlists[user_id] = watchlist
+    embed = discord.Embed(
+        title="🗑️ Removed from Watchlist",
+        description=f"`{symbol}` has been removed from your watchlist.",
+        color=discord.Color.red(),
+        timestamp=datetime.now(timezone.utc)
+    )
+    embed.set_footer(text=f"Trading Bot | Watchlist for {ctx.author.display_name}")
+    await ctx.send(embed=embed)
+
+@bot.command(name="watchlist")
+async def watchlist(ctx):
+    user_id = ctx.author.id
+    watchlist = user_watchlists.get(user_id, set())
+    if not watchlist:
+        desc = "Your watchlist is empty. Use `!watchlist_add <symbol>` to add."
+    else:
+        desc = "\n".join(f"- `{sym}`" for sym in sorted(watchlist))
+    embed = discord.Embed(
+        title=f"👁️ Watchlist for {ctx.author.display_name}",
+        description=desc,
+        color=discord.Color.gold(),
+        timestamp=datetime.now(timezone.utc)
+    )
+    embed.set_footer(text="Trading Bot | Watchlist")
+    await ctx.send(embed=embed)
+
+@bot.command(name="sentiment")
+@cooldown(2, 30)
+async def cmd_sentiment(ctx, symbol: str):
+    try:
+        # Placeholder sentiment data
+        sentiment = "Neutral"
+        score = 0.5  # Dummy confidence score
+
+        color = discord.Color.gold() if sentiment == "Neutral" else (
+            discord.Color.green() if sentiment == "Bullish" else discord.Color.red()
+        )
+
+        embed = discord.Embed(
+            title=f"📰 Sentiment for {symbol.upper()}",
+            description=(
+                f"**Sentiment:** `{sentiment}`\n"
+                f"**Confidence:** `{score * 100:.2f}%`"
+            ),
+            color=color,
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Sentiment analysis placeholder")
+        embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/2921/2921222.png")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        embed = discord.Embed(
+            title="❌ Error Fetching Sentiment",
+            description=str(e),
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | Sentiment Error")
+        await ctx.send(embed=embed)
+
+@bot.command(name="econ_events")
+@cooldown(2, 30)
+async def cmd_econ_events(ctx):
+    try:
+        events = [
+            {"date": "2025-08-15", "event": "US CPI Release"},
+            {"date": "2025-08-20", "event": "Fed Interest Rate Decision"},
+            {"date": "2025-08-25", "event": "ECB Monetary Policy Meeting"},
+            {"date": "2025-09-01", "event": "Non-Farm Payrolls (US)"},
+            {"date": "2025-09-10", "event": "China GDP Report"},
+        ]
+
+        description = "\n".join([f"📅 **{e['date']}** — {e['event']}" for e in events])
+
+        embed = discord.Embed(
+            title="📅 Upcoming Economic Events",
+            description=description,
+            color=discord.Color.blue(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Economic Calendar - Static List")
+        embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/2921/2921223.png")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        embed = discord.Embed(
+            title="❌ Error Fetching Economic Events",
+            description=str(e),
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | Economic Events Error")
+        await ctx.send(embed=embed)
+
+@bot.command(name="portfolio_stats")
+@cooldown(2, 30)
+async def cmd_portfolio_stats(ctx):
+    try:
+        # Example dummy portfolio stats — replace with your real data source
+        portfolio = {
+            "total_value": 12500.75,
+            "total_invested": 10000.00,
+            "total_profit": 2500.75,
+            "profit_percent": 25.01,
+            "positions": 5,
+            "cash": 500.00
+        }
+
+        embed = discord.Embed(
+            title="📊 Portfolio Statistics",
+            description=(
+                f"**Total Value:** `${portfolio['total_value']:.2f}`\n"
+                f"**Total Invested:** `${portfolio['total_invested']:.2f}`\n"
+                f"**Total Profit:** `${portfolio['total_profit']:.2f}` ({portfolio['profit_percent']:.2f}%)\n"
+                f"**Open Positions:** `{portfolio['positions']}`\n"
+                f"**Available Cash:** `${portfolio['cash']:.2f}`"
+            ),
+            color=discord.Color.green(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Portfolio Summary")
+        embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/3179/3179068.png")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        embed = discord.Embed(
+            title="❌ Error Fetching Portfolio Stats",
+            description=str(e),
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | Portfolio Stats Error")
+        await ctx.send(embed=embed)
+
+# Example global dictionary to store watchlists per user (in-memory)
+user_watchlists = {}
+
+def get_watchlist(user_id):
+    return user_watchlists.get(user_id, [])
+
+@bot.command(name="predictall")
+@cooldown(1, 60)  # prevent spam
+async def cmd_predictall(ctx):
+    try:
+        watchlist = get_watchlist(ctx.author.id)  # Your function to get saved symbols for user
+        if not watchlist:
+            embed = discord.Embed(
+                title="⚠️ Watchlist Empty",
+                description="Add symbols to your watchlist using `!add_watchlist <symbol>`",
+                color=discord.Color.orange(),
+                timestamp=datetime.now(timezone.utc)
+            )
+            await ctx.send(embed=embed)
+            return
+        
+        embed = discord.Embed(
+            title="📈 Predictions for Your Watchlist",
+            description=f"Showing predictions for {len(watchlist)} symbols.",
+            color=discord.Color.blue(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+        
+        for symbol in watchlist:
+            try:
+                result = predict_signal(symbol)  # Your existing prediction function
+                signal = result["signal"].upper()
+                confidence = result["confidence"]
+                embed.add_field(
+                    name=f"{symbol.upper()}",
+                    value=f"Signal: `{signal}`\nConfidence: `{confidence:.2f}%`",
+                    inline=True
+                )
+            except Exception as e:
+                embed.add_field(
+                    name=f"{symbol.upper()}",
+                    value="Error fetching prediction.",
+                    inline=True
+                )
+        
+        embed.set_footer(text="Multi-symbol batch prediction")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        logger.exception("predictall command")
+        embed = discord.Embed(
+            title="❌ Error Running Predictions",
+            description=str(e),
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | PredictAll Error")
+        await ctx.send(embed=embed)
+
+import yfinance as yf
+
+def get_latest_price(symbol):
+    try:
+        ticker = yf.Ticker(symbol)
+        hist = ticker.history(period="1d")
+        if hist.empty:
+            return None
+        return hist['Close'][-1]
+    except Exception as e:
+        print(f"Error fetching price for {symbol}: {e}")
+        return None
+
+@bot.command(name="education")
+async def cmd_education(ctx):
+    try:
+        embed = discord.Embed(
+            title="🎓 Comprehensive Trading Education Resources",
+            description=(
+                "Boost your trading skills with these top resources:\n\n"
+                "**📚 Books:**\n"
+                "- *Technical Analysis of the Financial Markets* by John Murphy\n"
+                "- *A Beginner's Guide to Forex Trading* by Matthew Driver\n"
+                "- *Market Wizards* by Jack D. Schwager\n"
+                "- *Trading for a Living* by Dr. Alexander Elder\n"
+                "- *Japanese Candlestick Charting Techniques* by Steve Nison\n\n"
+                
+                "**🎥 YouTube Channels:**\n"
+                "- Rayner Teo\n"
+                "- Trading 212\n"
+                "- The Trading Channel\n"
+                "- Warrior Trading\n"
+                "- SMB Capital\n"
+                "- ClayTrader\n\n"
+                
+                "**🌐 Websites & Courses:**\n"
+                "- Investopedia (investopedia.com)\n"
+                "- BabyPips (babypips.com) — Forex education\n"
+                "- Coursera & Udemy — Search for trading courses\n"
+                "- TradingView Blog — Analysis and ideas\n"
+                "- StockCharts.com — Charting tutorials\n\n"
+                
+                "**🧠 Key Trading Concepts:**\n"
+                "- Support & Resistance\n"
+                "- Trend Lines & Channels\n"
+                "- Candlestick Patterns\n"
+                "- Moving Averages (SMA, EMA)\n"
+                "- RSI, MACD, Bollinger Bands\n"
+                "- Risk Management & Position Sizing\n"
+                "- Trading Psychology\n\n"
+                
+                "**🛠 Tools & Platforms:**\n"
+                "- MetaTrader 4/5\n"
+                "- Thinkorswim\n"
+                "- Interactive Brokers\n"
+                "- Alpaca (API for paper/live trading)\n\n"
+                
+                "**📈 Practice:**\n"
+                "- Use paper trading accounts to test strategies without risk\n"
+                "- Backtesting with historical data"
+            ),
+            color=discord.Color.blue(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Keep learning and trading smart!")
+        embed.set_thumbnail(url="https://cdn-icons-png.flaticon.com/512/1828/1828906.png")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        embed = discord.Embed(
+            title="❌ Error Loading Education Resources",
+            description=str(e),
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.set_footer(text="Trading Bot | Education Error")
+        await ctx.send(embed=embed)
+
+
+if __name__ == "__main__":
+    bot.run(TOKEN)

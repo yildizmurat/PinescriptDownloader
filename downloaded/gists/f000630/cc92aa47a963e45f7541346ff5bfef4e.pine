@@ -1,0 +1,337 @@
+#paper_trading/live_trading
+
+from SmartApi import SmartConnect
+import threading, warnings, requests, time, pyotp, traceback
+import pandas as pd 
+from finta import TA
+from datetime import datetime, timedelta
+
+warnings.filterwarnings('ignore')
+
+#login api
+obj=SmartConnect(api_key="****")
+totp = "****"
+finaltotp = pyotp.TOTP(totp).now()
+data = obj.generateSession("****","****",finaltotp)
+refreshToken= data['data']['refreshToken']
+feedToken=obj.getfeedToken()
+#print(feedToken)
+userProfile = obj.getProfile(refreshToken)
+#print(userProfile)
+print("LOGIN SUCCESSFUL")
+
+#global variables
+PAPER_TRADING = False # True = simulate orders, False = live orders
+symbol_list = ['ONGC']#,'ITC','JIOFIN','NTPC']
+trade_state = {}   # symbol → trade info
+state_lock = threading.Lock()
+TRADING_ENABLED = True        # kill switch
+last_candel_time = {} 
+qty = 1
+timeframe = 60 + 5 # 5 sec because delay response of historical API
+
+#token master
+def intializesymboltokenmap():
+    url ="https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
+    df = pd.DataFrame.from_dict(requests.get(url).json())
+    df['expiry'] = pd.to_datetime(df['expiry'])
+    df = df.astype({'strike':float})
+    return df
+
+token_df = intializesymboltokenmap()
+
+def gettokeninfo(symbol):
+    df =token_df
+    return df[
+            (df["exch_seg"] == "NSE") &
+            (df["symbol"].str.contains("EQ")) &
+            (df["name"] == symbol)
+        ].iloc[0]
+    
+#place order
+def place_order(token,symbol,qty,side,ordertype="MARKET",price=0,trigger = 0):
+    
+    try:
+        orderparams = {
+            "variety": "STOPLOSS" if ordertype.startswith("STOPLOSS") else "NORMAL",
+            "tradingsymbol": symbol,
+            "symboltoken": token,
+            "transactiontype": side,
+            "exchange": "NSE",
+            "ordertype": ordertype,
+            "producttype": "INTRADAY",
+            "duration": "DAY",
+            "price": price,
+            "quantity": qty,
+            "triggerprice" : trigger
+            }
+        
+        if PAPER_TRADING:
+            orderId = f"PAPER-{symbol}-{side}-{ordertype}-{datetime.now().strftime('%H%M%S')}"
+            print("[PAPER] The order id is: {}".format(orderId))
+            return orderId
+        else:
+            orderId=obj.placeOrder(orderparams)
+            print("The order id is: {}".format(orderId))
+            return orderId
+            
+    except Exception as e:
+        print("Order placement failed: {}".format(getattr(e, 'message', str(e))))
+        return None
+
+#cancel order
+def cancel_order(order_id, variety="NORMAL"):
+    try:
+        obj.cancelOrder(
+            variety=variety,
+            order_id=order_id
+        )
+    except Exception as e:
+        print(f"Cancel failed for {order_id}: {e}")
+
+#order book
+def get_order_status(order_id):
+    try:
+        response = obj.orderBook()
+        orders = response.get("data", [])
+        for o in orders:
+            if o.get("orderid") == (order_id):
+                status = o.get("status")
+                return status.lower() if isinstance(status, str) else None 
+        return None  # Return None if order_id is not found
+    except Exception as e:
+        print(f"Error fetching order status: {e}")    
+    return None
+
+#historical data
+def getHistoricalAPI(token,interval='ONE_MINUTE'):
+    global trade_state
+    to_date = datetime.now()
+    from_date = to_date -timedelta(days=5)
+    
+    from_date_format = from_date.strftime("%Y-%m-%d %H:%M")
+    to_date_format = to_date.strftime("%Y-%m-%d %H:%M")
+    
+    try:
+        historicParam={
+        "exchange": "NSE",
+        "symboltoken": token,
+        "interval": interval,
+        "fromdate": from_date_format, 
+        "todate":to_date_format 
+        }
+        candel_json = obj.getCandleData(historicParam)
+        
+        if not isinstance(candel_json, dict):
+            print("Historic API returned non-dict:", candel_json)
+            return None
+
+        if candel_json.get("status") is False:
+            print("Historic API error:", candel_json)
+            return None
+
+        if "data" not in candel_json or not candel_json["data"]:
+            return None
+        
+        return candel_json
+        
+        # print(candel_json)
+        
+    except Exception as e:
+        print("Historic Api failed: {}".format(getattr(e, 'message', str(e))))
+
+#indicator strategy
+def calculate_indicator(res_json):
+    
+    if not isinstance(res_json, dict) or 'data' not in res_json:
+        return pd.DataFrame()
+
+    if not isinstance(res_json['data'], list):
+        return pd.DataFrame()
+    
+    df = pd.DataFrame((res_json['data']),
+                      columns=['date','open','high','low','close','volume']
+    )  
+    df['date'] =pd.to_datetime(df['date'],format = '%Y-%m-%d %H:%M:%S',errors='coerce')
+    df = df.round(decimals=2)
+
+    df['ATR'] = TA.ATR(df,20)
+    
+    bb = TA.BBANDS(df, 20)
+    df['bb_upper'] = bb['BB_UPPER']
+    df['bb_middle'] = bb['BB_MIDDLE']
+    df['bb_lower'] = bb['BB_LOWER']
+
+    df['stoch_k'] = TA.STOCH(df, 14)
+    df['stoch_d'] = TA.STOCHD(df, 14)
+    
+    # === SIGNAL FLAGS ===
+    df[['long_signal','short_signal']] = 0
+  
+    for i in range(20,len(df)):       
+
+        # Stochastic cross
+        stoch_cross_up = (
+            df['stoch_k'][i-1] < df['stoch_d'][i-1] and
+            df['stoch_k'][i] > df['stoch_d'][i]
+        )
+
+        stoch_cross_down = (
+            df['stoch_k'][i-1] > df['stoch_d'][i-1] and
+            df['stoch_k'][i] < df['stoch_d'][i]
+        )
+
+        # LONG
+        if (
+            df['close'][i] > df['bb_upper'][i] and
+            stoch_cross_up and
+            df['stoch_k'][i] < 80
+        ):
+            df.loc[i, 'long_signal'] = 1
+
+        # SHORT
+        if (
+            df['close'][i] < df['bb_lower'][i] and
+            stoch_cross_down and
+            df['stoch_k'][i] > 20
+        ):
+            df.loc[i, 'short_signal'] = 1
+
+    print(df.tail(5))
+    return df
+
+#strategy engine
+def checksignal():
+    global timeframe, trade_state, qty, state_lock, last_candel_time 
+
+    for sym in symbol_list:
+        tokeninfo = gettokeninfo(sym)
+        token = tokeninfo['token']
+        symbol = tokeninfo['symbol']
+        print(symbol,token)
+    
+        candel_json = getHistoricalAPI(token)
+        if not candel_json or 'data' not in candel_json:
+            continue
+        
+        candel_df = calculate_indicator(candel_json)      
+        if candel_df.empty:
+            print("No data received from API. Skipping this cycle.")
+            continue
+        
+        latest_candel = candel_df.iloc[-1]
+        # one-order-per-candle enforcement
+        candel_time = latest_candel['date']
+        if last_candel_time.get(symbol) == candel_time:
+            continue
+        last_candel_time[symbol] = candel_time
+
+        ltp, atr = latest_candel['close'], latest_candel['ATR']
+        state = trade_state.get(symbol)
+        
+        # LONG ENTRY
+        if state is None and latest_candel['long_signal'] == 1:
+                
+            SL = round(ltp - 2 * atr, 1)
+            TGT = round(ltp + 5 * atr, 1)
+            entry_id = place_order(token, symbol, qty, 'BUY', 'MARKET', 0)
+           
+            sl_id = place_order(
+                token, symbol, qty,
+                'SELL', 'STOPLOSS_MARKET',
+                SL - 0.2,
+                trigger=SL
+            )
+                
+            tgt_id = place_order(
+                token, symbol, qty,
+                'SELL', 'LIMIT',
+                TGT
+            )
+            trade_state[symbol] = {
+                "state": "IN_POSITION",
+                "side": "LONG",
+                "qty": qty,
+                "entry_price": ltp,
+                "sl": SL,
+                "tgt": TGT,
+                "sl_order": sl_id,
+                "tgt_order": tgt_id,
+                "token": token
+            }
+            print(f"LONG ENTRY {symbol} @ {ltp} | SL {SL} | TGT {TGT} @ {datetime.now()}") 
+    
+        # SHORT ENTRY
+        elif state is None and latest_candel['short_signal'] == 1:
+            
+            SL = round(ltp + 2 * atr, 1)
+            TGT = round(ltp - 5 * atr, 1)
+            entry_id = place_order(token, symbol, qty, 'SELL', 'MARKET', 0)
+            
+            sl_id = place_order(
+                token, symbol, qty,
+                'BUY', 'STOPLOSS_MARKET',
+                SL + 0.2,
+                trigger=SL
+            )
+            
+            tgt_id = place_order(
+                token, symbol, qty,
+                'BUY', 'LIMIT',
+                TGT
+            )
+                   
+            trade_state[symbol] = {
+                "state": "IN_POSITION",
+                "side": "SHORT",
+                "qty": qty,
+                "entry_price": ltp,
+                "sl": SL,
+                "tgt": TGT,
+                "sl_order": sl_id,
+                "tgt_order": tgt_id,
+                "token": token
+            }
+            print(f"SHORT ENTRY {symbol} @ {ltp} | SL {SL} | TGT {TGT} @ {datetime.now()}")  
+
+# IN POSITION - EXIT ONLY
+def monitor_exit_orders():
+    
+    global trade_state
+    for symbol in list(trade_state.keys()):  
+        state = trade_state.get(symbol)
+        
+        if state and state.get("state") == "IN_POSITION":  
+       
+            sl_id = state.get('sl_order')
+            tgt_id = state.get('tgt_order')
+    
+            sl_status = get_order_status(sl_id) if sl_id else None
+            tgt_status = get_order_status(tgt_id) if tgt_id else None
+            
+            if tgt_status == "complete":
+                print(f"EXIT CONFIRMED {symbol}")
+                if sl_id:
+                    cancel_order(sl_id)
+                trade_state.pop(symbol, None)
+                print("Target hit → SL cancelled")
+
+            elif sl_status == "complete":
+                print(f"EXIT CONFIRMED {symbol}")
+                if tgt_id:
+                    cancel_order(tgt_id)
+                trade_state.pop(symbol, None)
+                print("Stoploss hit → Target cancelled")
+                
+if __name__ == '__main__' :   
+    
+    trading_start = datetime.strptime("09:15", "%H:%M").time()
+    trading_end = datetime.strptime("15:30", "%H:%M").time()
+    
+    while trading_start <= datetime.now().time() <= trading_end:
+        current_time = datetime.now().time()
+        print("trading_start",current_time)
+        checksignal()
+        monitor_exit_orders()
+        time.sleep(5)  
+  

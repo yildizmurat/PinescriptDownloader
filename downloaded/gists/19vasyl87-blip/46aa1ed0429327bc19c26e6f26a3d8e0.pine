@@ -1,0 +1,699 @@
+import ccxt
+import time
+import os
+import json
+import threading
+import pandas as pd
+import pandas_ta as ta
+import requests
+from datetime import datetime, timezone, timedelta
+
+# =========================================================
+# CONFIG
+# =========================================================
+API_KEY = 'jIjSkAxE24dKHBYeiq0Mwk8Tk6VD7cpAwrKy9EKKOf9FWc5TDXgz87VYDRatoGSd'
+SECRET_KEY = 'XDBAHtIIHArdJ8QBX3BZKpMkp5yjnjN5KL4qDQJ9xwmS9FHfrCnJg5MdOWJjYPrv'
+TELEGRAM_TOKEN = '8779145801:AAH-X5uUV8VfmYbOgbKoioUFAqvc3ee0J9Y'
+TELEGRAM_CHAT_ID = '7731706008'
+BOT_ID = 'CASH_PULLBACK_PRO_ADX'
+BASE_CURRENCY = 'USDT'
+LEVERAGE = 5
+POSITION_USD = 14
+RR_TARGET = 2.0
+
+# --- РЕЖИМ ПОЛУАВТОМАТА ---
+MANUAL_CONFIRMATION = True       # True - ждать подтверждения в ТГ, False - торговать полностью самому
+CONFIRMATION_TIMEOUT_MINUTES = 15 # Сколько минут бот ждет твоего нажатия
+
+# =========================================================
+# FILTERS & RISK MANAGEMENT
+# =========================================================
+ENTRY_TF = '15m'
+HTF_TF = '30m'                   
+
+USE_ADX_MAX_FILTER = False       
+MAX_SIMULTANEOUS_POSITIONS = 2   
+
+ADX_MIN = 25                     
+ADX_MAX = 50  
+MIN_VOLUME_24H = 10_000_000.0
+MAX_FUNDING_SHORT_LIMIT = -0.003
+MAX_HOLD_CANDLES = 52
+GLOBAL_COOLDOWN_MINUTES = 30     
+BLACKLIST = ['BTC/USDT:USDT']
+
+MAX_GLOBAL_STREAK_LOSSES = 3      
+BOT_MANUAL_PAUSE = False
+
+# Файлы трекеров
+POSITION_TRACKER_FILE = "adxbot_active_cash_json.txt" 
+STREAK_FILE = "adxbot_cash_streak_breaker.json"  
+DAILY_RISK_FILE = "adxbot_cash_daily_risk.json"
+LAST_WIN_FILE = "adxbot_last_win_coin.json"           
+GLOBAL_COOLDOWN_FILE = "adxbot_global_cooldown.json" 
+
+# Очереди полуавтомата
+PENDING_SIGNALS = {}
+EXECUTION_QUEUE = []
+
+# =========================================================
+# EXCHANGE
+# =========================================================
+exchange = ccxt.binance({
+    'apiKey': API_KEY,
+    'secret': SECRET_KEY,
+    'enableRateLimit': True,
+    'options': {
+        'defaultType': 'future',
+        'hedgeMode': True,
+        'adjustForTimeDifference': True,
+        'recvWindow': 25000,
+    }
+})
+exchange.enable_demo_trading(True) 
+
+# =========================================================
+# HELPERS, COOLDOWNS & GLOBAL RISK MODULE
+# =========================================================
+def send_tg(message):
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        requests.post(url, data={'chat_id': TELEGRAM_CHAT_ID, 
+                               'text': f"🛡️ [{BOT_ID}]: {message}"}, timeout=10)
+    except Exception as e:
+        print(f"TG ERROR: {e}")
+
+def send_tg_with_buttons(symbol, side, amount_usd, entry, stop, tps):
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        
+        callback_approve = f"app_{symbol}_{side}"
+        callback_reject = f"rej_{symbol}"
+        
+        text = (
+            f"🔔 ОБНАРУЖЕН СИГНАЛ: {symbol} ({side})\n"
+            f"📈 Расчетный вход: ~{entry:.5f}\n"
+            f"🛡️ Расчетный SL: {stop:.5f}\n"
+            f"🎯 TP1/TP2/TP3: {tps[0]:.4f} / {tps[1]:.4f} / {tps[2]:.4f}\n"
+            f"💰 Планируемый объем: {amount_usd:.2f} USDT\n\n"
+            f"⏳ Ожидаю вердикт ({CONFIRMATION_TIMEOUT_MINUTES} мин)..."
+        )
+        
+        payload = {
+            'chat_id': TELEGRAM_CHAT_ID,
+            'text': f"🛡️ [{BOT_ID}]:\n{text}",
+            'reply_markup': json.dumps({
+                'inline_keyboard': [
+                    [
+                        {'text': f"✅ Вход {side}", 'callback_data': callback_approve},
+                        {'text': "❌ Пропустить", 'callback_data': callback_reject}
+                    ]
+                ]
+            })
+        }
+        requests.post(url, data=payload, timeout=10)
+    except Exception as e:
+        print(f"❌ Ошибка отправки кнопок в ТГ: {e}")
+
+def edit_tg_message(message_id, new_text):
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/editMessageText"
+        payload = {
+            'chat_id': TELEGRAM_CHAT_ID,
+            'message_id': message_id,
+            'text': f"🛡️ [{BOT_ID}]:\n{new_text}"
+        }
+        requests.post(url, data=payload, timeout=10)
+    except Exception as e:
+        print(f"❌ Ошибка редактирования ТГ сообщения: {e}")
+
+def check_daily_max_drawdown():
+    global BOT_MANUAL_PAUSE
+    try:
+        balance_info = exchange.fetch_balance()
+        current_wallet = float(balance_info.get('USDT', {}).get('total', 0.0))
+        if current_wallet == 0: return True
+
+        today_str = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+        if not os.path.exists(DAILY_RISK_FILE):
+            data = {"date": today_str, "start_balance": current_wallet}
+            with open(DAILY_RISK_FILE, "w") as f: json.dump(data, f)
+            return True
+
+        with open(DAILY_RISK_FILE, "r") as f: data = json.load(f)
+
+        if data["date"] != today_str:
+            data = {"date": today_str, "start_balance": current_wallet}
+            with open(DAILY_RISK_FILE, "w") as f: json.dump(data, f)
+            print(f"🌅 Новый день. Старт баланс: {current_wallet} USDT")
+            return True
+
+        start_balance = float(data["start_balance"])
+        drawdown_pct = (start_balance - current_wallet) / start_balance
+        if drawdown_pct >= 0.06:
+            msg = f"🚨 КРИТИЧЕСКАЯ ПРОСАДКА! -{drawdown_pct*100:.1f}%. Торги переведены на ПАУЗУ."
+            print(msg)
+            send_tg(msg)
+            BOT_MANUAL_PAUSE = True
+            return False
+        return True
+    except Exception as e:
+        print(f"Daily Risk Error: {e}")
+        return True
+
+def set_global_bot_cooldown():
+    try:
+        until = int(time.time()) + (GLOBAL_COOLDOWN_MINUTES * 60)
+        with open(GLOBAL_COOLDOWN_FILE, "w") as f: json.dump({"cooldown_until": until}, f)
+        print(f"⏳ АКТИВИРОВАН ГЛОБАЛЬНЫЙ КУЛДАУН БОТА на {GLOBAL_COOLDOWN_MINUTES} минут.")
+    except Exception as e:
+        print(f"Global Cooldown Save Error: {e}")
+
+def is_global_bot_on_cooldown():
+    if not os.path.exists(GLOBAL_COOLDOWN_FILE): return False
+    try:
+        with open(GLOBAL_COOLDOWN_FILE, "r") as f: data = json.load(f)
+        return time.time() < data.get("cooldown_until", 0)
+    except: return False
+
+def log_global_trade_result(status, symbol_info=""):
+    global BOT_MANUAL_PAUSE
+    try:
+        set_global_bot_cooldown()
+
+        if status == 'WIN' and symbol_info:
+            today_str = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+            with open(LAST_WIN_FILE, "w") as f: json.dump({"symbol": symbol_info, "date": today_str}, f)
+            print(f"🎯 Монета {symbol_info} сохранена как приоритетная.")
+
+        data = {"global_losses_streak": 0}
+        if os.path.exists(STREAK_FILE):
+            with open(STREAK_FILE, "r") as f: data = json.load(f)
+        if "global_losses_streak" not in data: data["global_losses_streak"] = 0
+
+        if status == 'LOSS':
+            data["global_losses_streak"] += 1
+            current_streak = data["global_losses_streak"]
+            
+            if current_streak >= MAX_GLOBAL_STREAK_LOSSES:
+                BOT_MANUAL_PAUSE = True
+                msg = f"🚨 СЕРИЯ ИЗ {current_streak} ЧИСТЫХ СЛ ПОДРЯД! Бот на ПАУЗЕ."
+                print(msg); send_tg(msg)
+                data["global_losses_streak"] = 0  
+            else:
+                msg = f"📉 Системный стоп-лосс ({status}) по {symbol_info}. Стрик стопов: {current_streak}/{MAX_GLOBAL_STREAK_LOSSES}"
+                print(msg); send_tg(msg)
+                
+        elif status == 'WIN':
+            if data["global_losses_streak"] > 0: print(f"🎉 Глобальный стрик убытков сброшен!")
+            data["global_losses_streak"] = 0
+            
+        elif status in ['TIMEOUT', 'MANUAL_CLOSE']:
+            msg = f"ℹ️ Позиция по {symbol_info} закрыта ({status}). Стрик стопов: {data['global_losses_streak']}/{MAX_GLOBAL_STREAK_LOSSES}"
+            print(msg); send_tg(msg)
+
+        with open(STREAK_FILE, "w") as f: json.dump(data, f)
+    except Exception as e:
+        print(f"Global Streak Error: {e}")
+
+def get_preferred_coin():
+    if not os.path.exists(LAST_WIN_FILE): return None
+    try:
+        with open(LAST_WIN_FILE, "r") as f: data = json.load(f)
+        today_str = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+        if data.get("date") == today_str: return data.get("symbol")
+    except: pass
+    return None
+
+def clear_preferred_coin():
+    if os.path.exists(LAST_WIN_FILE):
+        try: os.remove(LAST_WIN_FILE)
+        except: pass
+
+# =========================================================
+# TELEGRAM LISTENER
+# =========================================================
+def telegram_command_listener():
+    global BOT_MANUAL_PAUSE
+    last_update_id = 0
+    url_get_updates = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
+    while True:
+        try:
+            params = {'offset': last_update_id + 1, 'timeout': 20, 'allowed_updates': ["message", "callback_query"]}
+            response = requests.get(url_get_updates, params=params, timeout=25).json()
+
+            if not response.get("ok") or not response.get("result"):
+                time.sleep(1)
+                continue
+
+            for update in response["result"]:
+                last_update_id = update["update_id"]
+                
+                # 1. Инлайн кнопки
+                if "callback_query" in update:
+                    callback = update["callback_query"]
+                    callback_data = callback.get("data", "")
+                    message_id = callback.get("message", {}).get("message_id")
+                    
+                    if callback_data.startswith("app_"):
+                        parts = callback_data.split("_", 2)
+                        target_symbol = parts[1]
+                        
+                        if target_symbol in PENDING_SIGNALS:
+                            EXECUTION_QUEUE.append(PENDING_SIGNALS[target_symbol])
+                            del PENDING_SIGNALS[target_symbol]
+                            edit_tg_message(message_id, f"✅ Сигнал по {target_symbol} ОДОБРЕН. Ордер отправлен.")
+                        else:
+                            edit_tg_message(message_id, f"⚠️ Сигнал по {target_symbol} отменен (таймаут {CONFIRMATION_TIMEOUT_MINUTES}м).")
+                            
+                    elif callback_data.startswith("rej_"):
+                        target_symbol = callback_data.split("_", 1)[1]
+                        if target_symbol in PENDING_SIGNALS: del PENDING_SIGNALS[target_symbol]
+                        edit_tg_message(message_id, f"❌ Сигнал по {target_symbol} ОТКЛОНЕН руками.")
+
+                # 2. Текстовые команды
+                elif "message" in update:
+                    msg = update["message"]
+                    if str(msg.get("chat", {}).get("id")) != TELEGRAM_CHAT_ID: continue
+                    text = msg.get("text", "").strip()
+
+                    if text == "/pause":
+                        BOT_MANUAL_PAUSE = True
+                        send_tg("⏸️ Бот поставлен на паузу")
+                    elif text == "/resume":
+                        BOT_MANUAL_PAUSE = False
+                        send_tg("▶️ Бот снят с паузы и возобновляет поиск сигналов")
+        except:
+            time.sleep(5)
+
+# =========================================================
+# POSITION TRACKER (MULTI-POSITION SUPPORT)
+# =========================================================
+def get_tracked_positions():
+    if not os.path.exists(POSITION_TRACKER_FILE): return {}
+    try:
+        with open(POSITION_TRACKER_FILE, "r") as f: return json.load(f)
+    except: return {}
+
+def save_tracked_positions(data):
+    try:
+        with open(POSITION_TRACKER_FILE, "w") as f: json.dump(data, f)
+    except: pass
+
+def manage_active_positions():
+    tracked = get_tracked_positions()
+    if not tracked: return []
+
+    active_symbols_now = []
+    updated_tracked = tracked.copy()
+
+    for symbol, info in tracked.items():
+        open_ts = info["open_ts"]
+        sl_id = info["sl_id"]
+        entry_price = info["entry"]
+        tp2_price = info["tp2"]
+        side = info["side"]              
+        is_be = info.get("is_be", False) 
+
+        try:
+            positions = exchange.fetch_positions([symbol])
+            active_pos = [p for p in positions if float(p.get('contracts', 0)) != 0 and str(p.get('info', {}).get('positionSide', '')).upper() == side]
+
+            if not active_pos:
+                print(f"Позиция по {symbol} закрылась на бирже. Вычисляем характер закрытия...")
+                try: exchange.cancel_all_orders(symbol)
+                except: pass
+                    
+                status = 'WIN' 
+                try:
+                    closed_orders = exchange.fetch_closed_orders(symbol, limit=10)
+                    if sl_id:
+                        matching_sl = [o for o in closed_orders if str(o.get('id')) == str(sl_id) and o.get('status') == 'filled']
+                        if matching_sl: status = 'LOSS'
+                            
+                    if status == 'WIN' and not sl_id:
+                        stop_orders = [o for o in closed_orders if o['status'] == 'filled' and o['type'].upper() in ['STOP_MARKET', 'STOP']]
+                        if stop_orders: status = 'LOSS'
+                    
+                    if status == 'WIN':
+                        filled_limits = [o for o in closed_orders if o['status'] == 'filled' and o['type'].upper() == 'LIMIT']
+                        if not filled_limits:
+                            status = 'MANUAL_CLOSE'
+                            try:
+                                time.sleep(1.2)
+                                user_trades = exchange.fetch_my_trades(symbol, limit=5)
+                                if user_trades:
+                                    user_trades.sort(key=lambda x: x['timestamp'], reverse=True)
+                                    trade_pnl = float(user_trades[0].get('info', {}).get('realizedPnl', 0.0))
+                                    if trade_pnl < 0: status = 'LOSS'
+                                    elif trade_pnl > 0: status = 'WIN'
+                            except Exception as pnl_err: print(f"❌ Ошибка PnL ручного закрытия: {pnl_err}")
+                except Exception as e:
+                    print(f"Ошибка определения закрытия {symbol}: {e}. Дефолт: LOSS")
+                    status = 'LOSS'
+
+                if symbol in updated_tracked: del updated_tracked[symbol]
+                log_global_trade_result(status, symbol_info=symbol)
+                continue
+
+            pos_data = active_pos[0]
+            current_price = float(pos_data.get('markPrice') or pos_data.get('entryPrice', entry_price))
+            contracts = abs(float(pos_data['contracts']))
+
+            if not is_be:
+                trigger_be = False
+                if side == 'LONG' and current_price >= tp2_price: trigger_be = True
+                elif side == 'SHORT' and current_price <= tp2_price: trigger_be = True
+
+                if trigger_be:
+                    try:
+                        print(f"🛡️ Цена достигла уровня ТП2 по {symbol}. Переносим Стоп-Лосс в безубыток...")
+                        if sl_id:
+                            try: exchange.cancel_order(sl_id, symbol)
+                            except: pass
+                        
+                        close_side = 'sell' if side == 'LONG' else 'buy'
+                        new_sl_order = exchange.create_order(symbol, 'STOP_MARKET', close_side, contracts, None, {
+                            'stopPrice': exchange.price_to_precision(symbol, entry_price),
+                            'positionSide': side,
+                            'workingType': 'MARK_PRICE'
+                        })
+                        updated_tracked[symbol]["sl_id"] = new_sl_order.get('id')
+                        updated_tracked[symbol]["is_be"] = True
+                        send_tg(f"🛡️ {symbol} ({side}) переведен в Безубыток (взят ТП2). Новая цена СЛ: {entry_price}")
+                    except Exception as be_err: print(f"❌ Ошибка перевода в БУ для {symbol}: {be_err}")
+
+            elapsed = (time.time() - open_ts) / 60
+            if elapsed >= MAX_HOLD_CANDLES * 15:
+                entry_p_float = float(pos_data.get('entryPrice', entry_price))
+                is_in_profit = False
+                if side == 'LONG' and current_price > entry_p_float: is_in_profit = True
+                elif side == 'SHORT' and current_price < entry_p_float: is_in_profit = True
+
+                if is_in_profit:
+                    print(f"⏰ Истекло время удержания {symbol}, но позиция в ПЛЮСЕ. Оставляем в рынке.")
+                    active_symbols_now.append(symbol)
+                else:
+                    print(f"⏰ Истекло время удержания позиции по {symbol}. Не в плюсе. Закрываем...")
+                    close_side = 'sell' if side == 'LONG' else 'buy'
+                    try: exchange.cancel_all_orders(symbol)
+                    except: pass
+                    exchange.create_order(symbol, 'market', close_side, contracts, None, {'positionSide': side})
+                    if symbol in updated_tracked: del updated_tracked[symbol]
+                    log_global_trade_result('TIMEOUT', symbol_info=symbol)
+                    continue
+            else:
+                active_symbols_now.append(symbol)
+
+        except Exception as e:
+            print(f"Ошибка менеджера по {symbol}: {e}")
+            active_symbols_now.append(symbol)
+
+    save_tracked_positions(updated_tracked)
+    return active_symbols_now
+
+# =========================================================
+# MARKET DATA
+# =========================================================
+def get_top_100_symbols():
+    try:
+        exchange.load_markets()
+        tickers = exchange.fetch_tickers()
+        futures = []
+        for s, t in tickers.items():
+            if f"/{BASE_CURRENCY}" in s and ':' in s:
+                try:
+                    market_info = exchange.market(s)
+                    raw_info = market_info.get('info', {})
+                    sub_type = str(raw_info.get('subType', '')).upper()
+                    if 'TRADFI' in sub_type or 'TRAD_FI' in sub_type: continue
+                except: continue
+                vol = float(t.get('quoteVolume', 0))
+                if vol >= MIN_VOLUME_24H: futures.append({'symbol': s, 'volume': vol})
+                    
+        futures.sort(key=lambda x: x['volume'], reverse=True)
+        return [x['symbol'] for x in futures]
+    except Exception as e:
+        print(f"Top100 error: {e}")
+        return []
+
+def get_ohlcv(symbol, tf, limit=300):
+    try:
+        data = exchange.fetch_ohlcv(symbol, tf, limit=limit)
+        return pd.DataFrame(data, columns=['ts','open','high','low','close','volume'])
+    except: return pd.DataFrame()
+
+def get_htf_bias(symbol):
+    df = get_ohlcv(symbol, HTF_TF, 300)
+    if len(df) < 150: return None
+        
+    df['ema50'] = ta.ema(df['close'], 50)
+    df['ema200'] = ta.ema(df['close'], 200)
+    adx_df = ta.adx(df['high'], df['low'], df['close'], 14)
+    if adx_df is None or adx_df.empty: return None
+    df['adx'] = adx_df['ADX_14']
+    df['plus_di'] = adx_df['DMP_14']
+    df['minus_di'] = adx_df['DMN_14']
+    
+    df.dropna(subset=['ema50', 'ema200', 'adx', 'plus_di', 'minus_di'], inplace=True)
+    if df.empty: return None
+        
+    last = df.iloc[-1]
+    HTF_DI_LEVEL = 20
+
+    adx_condition_long = (last['adx'] > ADX_MIN) if not USE_ADX_MAX_FILTER else (ADX_MIN < last['adx'] < ADX_MAX)
+    adx_condition_short = (last['adx'] > ADX_MIN) if not USE_ADX_MAX_FILTER else (ADX_MIN < last['adx'] < ADX_MAX)
+
+    if (last['ema50'] > last['ema200']) and (last['close'] > last['ema50']) and adx_condition_long:
+        if last['plus_di'] > last['minus_di'] and last['plus_di'] > HTF_DI_LEVEL: return 'LONG'
+            
+    if (last['ema50'] < last['ema200']) and (last['close'] < last['ema50']) and adx_condition_short:
+        if last['minus_di'] > last['plus_di'] and last['minus_di'] > HTF_DI_LEVEL: return 'SHORT'
+            
+    return None
+
+def get_entry_signal(symbol, bias):
+    df = get_ohlcv(symbol, ENTRY_TF, 300)
+    if len(df) < 100: return None
+    df['ema10'] = ta.ema(df['close'], 10)
+    df['ema20'] = ta.ema(df['close'], 20)
+    df['ema50'] = ta.ema(df['close'], 50)
+    
+    df['atr10'] = ta.atr(df['high'], df['low'], df['close'], 10)
+    df['atr50'] = ta.atr(df['high'], df['low'], df['close'], 50)
+    df['atr'] = ta.atr(df['high'], df['low'], df['close'], 14)
+    
+    df.dropna(subset=['ema10', 'ema20', 'ema50', 'atr10', 'atr50', 'atr'], inplace=True)
+    if df.empty or len(df) < 3: return None
+
+    signal = df.iloc[-2]
+    current = df.iloc[-1]
+
+    # --- ОТКЛЮЧЕННЫЙ ФИЛЬТР ATR ---
+    # if not (signal['atr10'] > signal['atr50']): return None
+
+    if bias == 'LONG':
+        if (signal['ema10'] > signal['ema20'] > signal['ema50']) and \
+           (signal['low'] <= signal['ema20']) and (signal['close'] > signal['ema10']):
+            entry = current['open']
+            stop = min(signal['low'], df.iloc[-3]['low']) - (signal['atr'] * 0.6)
+            risk = entry - stop
+            if risk <= 0: return None
+            
+            NEW_RR = 1.8
+            return {
+                'side': 'buy', 'positionSide': 'LONG', 'entry': entry, 'stop': stop,
+                'tp1': entry + risk * NEW_RR * 0.50,  
+                'tp2': entry + risk * NEW_RR * 0.85,  
+                'tp3': entry + risk * NEW_RR * 1.00   
+            }
+
+    elif bias == 'SHORT':
+        if (signal['ema10'] < signal['ema20'] < signal['ema50']) and \
+           (signal['high'] >= signal['ema20']) and (signal['close'] < signal['ema10']):
+            entry = current['open']
+            stop = max(signal['high'], df.iloc[-3]['high']) + (signal['atr'] * 0.6)
+            risk = stop - entry
+            if risk <= 0: return None
+            
+            NEW_RR = 1.8
+            return {
+                'side': 'sell', 'positionSide': 'SHORT', 'entry': entry, 'stop': stop,
+                'tp1': entry - risk * NEW_RR * 0.50,  
+                'tp2': entry - risk * NEW_RR * 0.85,  
+                'tp3': entry - risk * NEW_RR * 1.00   
+            }
+    return None
+
+# =========================================================
+# MAIN
+# =========================================================
+print(f"🚀 {BOT_ID} ЗАПУЩЕН. РЕЖИМ ПОДТВЕРЖДЕНИЯ СДЕЛКАМИ: {MANUAL_CONFIRMATION}")
+send_tg(f"Бот успешно запущен на ТЕСТНЕТЕ. Ручное подтверждение: {MANUAL_CONFIRMATION}")
+
+threading.Thread(target=telegram_command_listener, daemon=True).start()
+
+last_top_update = 0
+top_symbols = []
+
+while True:
+    try:
+        if BOT_MANUAL_PAUSE:
+            time.sleep(10)
+            continue
+
+        if not check_daily_max_drawdown():
+            time.sleep(10) 
+            continue
+
+        active_positions_list = manage_active_positions()
+        
+        # 🔥 КОНТРОЛЬ ТАЙМАУТА ОЖИДАЮЩИХ СИГНАЛОВ
+        current_time = time.time()
+        expired_symbols = [sym for sym, data in PENDING_SIGNALS.items() if current_time - data['timestamp'] > (CONFIRMATION_TIMEOUT_MINUTES * 60)]
+        for sym in expired_symbols:
+            del PENDING_SIGNALS[sym]
+            print(f"⏳ Сигнал по {sym} аннулирован по тайм-ауту.")
+
+        # 🔥 ИСПОЛНЕНИЕ ОДОБРЕННЫХ СИГНАЛОВ
+        if EXECUTION_QUEUE:
+            appr = EXECUTION_QUEUE.pop(0)
+            symbol, signal, final_position_nominal, total_amount, min_amount = appr['symbol'], appr['signal'], appr['final_position_nominal'], appr['total_amount'], appr['min_amount']
+            
+            print(f"⚡️ Выполнение ордера по {symbol}...")
+            try:
+                try: exchange.set_leverage(LEVERAGE, symbol)
+                except: pass
+                try: exchange.cancel_all_orders(symbol, params={'positionSide': signal['positionSide']})
+                except: pass
+
+                exchange.create_order(symbol, 'market', signal['side'], total_amount, None, {'positionSide': signal['positionSide']})
+                time.sleep(0.5)
+                
+                positions = exchange.fetch_positions([symbol])
+                active_pos = [p for p in positions if float(p.get('contracts', 0)) != 0 and str(p.get('info', {}).get('positionSide', '')).upper() == signal['positionSide']]
+                
+                if not active_pos:
+                    print(f"❌ Позиция по {symbol} не открылась.")
+                    continue
+
+                close_side = 'sell' if signal['side'] == 'buy' else 'buy'
+                actual_contracts = abs(float(active_pos[0]["contracts"]))
+                
+                sl_order = exchange.create_order(symbol, 'STOP_MARKET', close_side, actual_contracts, None, {
+                    'stopPrice': exchange.price_to_precision(symbol, signal['stop']),
+                    'positionSide': signal['positionSide'], 'workingType': 'MARK_PRICE'
+                })
+                sl_id = sl_order.get('id')
+
+                tp1_amt = float(exchange.amount_to_precision(symbol, actual_contracts * 0.30))
+                tp2_amt = float(exchange.amount_to_precision(symbol, actual_contracts * 0.50))
+                tp3_amt = max(0.0, actual_contracts - (tp1_amt + tp2_amt))
+
+                for amt, tp in zip([tp1_amt, tp2_amt, tp3_amt], [signal['tp1'], signal['tp2'], signal['tp3']]):
+                    try:
+                        amt_precision = float(exchange.amount_to_precision(symbol, amt))
+                        if amt_precision < min_amount: continue
+                        exchange.create_order(symbol, 'limit', close_side, amt_precision, exchange.price_to_precision(symbol, tp), {'positionSide': signal['positionSide']})
+                    except Exception as tp_err: print(f"⚠️ Ошибка Тейк-Профита: {tp_err}")
+
+                current_tracked = get_tracked_positions()
+                current_tracked[symbol] = {
+                    "open_ts": int(time.time()), "sl_id": sl_id, "entry": signal['entry'],
+                    "tp2": signal['tp2'], "side": signal['positionSide'], "is_be": False
+                }
+                save_tracked_positions(current_tracked)
+
+                if symbol == get_preferred_coin(): clear_preferred_coin()
+                send_tg(f"✅ ПОЗИЦИЯ ОТКРЫТА\n{symbol} | {signal['positionSide']}\nEntry: {signal['entry']:.4f}\nSL: {signal['stop']:.4f}")
+            except Exception as e:
+                print(f"🚨 Ошибка исполнения сделки {symbol}: {e}")
+
+        if len(active_positions_list) >= MAX_SIMULTANEOUS_POSITIONS:
+            time.sleep(15)
+            continue
+
+        if is_global_bot_on_cooldown():
+            print("⏳ Действует тотальный кулдаун бота (30 мин после закрытия любой сделки). Поиск приостановлен...")
+            time.sleep(20)
+            continue
+
+        if time.time() - last_top_update > 1800 or not top_symbols:
+            top_symbols = get_top_100_symbols()
+            last_top_update = time.time()
+
+        scan_symbols = top_symbols.copy()
+        pref_coin = get_preferred_coin()
+        if pref_coin and pref_coin in scan_symbols:
+            scan_symbols.remove(pref_coin)
+            scan_symbols.insert(0, pref_coin) 
+
+        for symbol in scan_symbols:
+            if symbol in BLACKLIST or symbol in active_positions_list: continue
+            if symbol in PENDING_SIGNALS: continue
+            if BOT_MANUAL_PAUSE: break
+
+            bias = get_htf_bias(symbol)
+            if not bias: continue
+
+            signal = get_entry_signal(symbol, bias)
+            if not signal: continue
+
+            if signal['positionSide'] == 'SHORT':
+                try:
+                    fr = exchange.fetch_funding_rate(symbol)
+                    if float(fr['info'].get('lastFundingRate', 0)) <= MAX_FUNDING_SHORT_LIMIT: continue
+                except: continue
+
+            try:
+                exchange.load_markets()
+                market_info = exchange.market(symbol)
+                min_cost = float(market_info['limits'].get('cost', {}).get('min', 5.0))
+                min_amount = float(market_info['limits'].get('amount', {}).get('min', 0.0))
+
+                balance_info = exchange.fetch_balance()
+                total_wallet_balance = float(balance_info.get('USDT', {}).get('total', 0.0))
+                if total_wallet_balance <= 0: continue
+                
+                max_risk_usd = total_wallet_balance * 0.03
+                sl_percent = abs(signal['entry'] - signal['stop']) / signal['entry']
+                ideal_position_by_risk = max_risk_usd / sl_percent
+                final_position_nominal = min(ideal_position_by_risk, POSITION_USD * LEVERAGE)
+                
+                smallest_tp_cost = final_position_nominal * 0.25
+                if smallest_tp_cost < (min_cost * 1.02):
+                    final_position_nominal = (min_cost * 1.02) / 0.25
+                    new_trade_risk = final_position_nominal * sl_percent
+                    if new_trade_risk > max_risk_usd: continue
+
+                total_amount = float(exchange.amount_to_precision(symbol, final_position_nominal / signal['entry']))
+                if total_amount < min_amount: continue
+
+                payload = {
+                    'symbol': symbol,
+                    'signal': signal,
+                    'final_position_nominal': final_position_nominal,
+                    'total_amount': total_amount,
+                    'min_amount': min_amount,
+                    'timestamp': time.time()
+                }
+
+                # 🔥 ПРОВЕРКА РЕЖИМА АВТОМАТ/ПОЛУАВТОМАТ
+                if MANUAL_CONFIRMATION:
+                    PENDING_SIGNALS[symbol] = payload
+                    print(f"🔔 Сетап найден по {symbol}. Запрос отправлен в Telegram.")
+                    send_tg_with_buttons(symbol, signal['positionSide'], final_position_nominal, signal['entry'], signal['stop'], [signal['tp1'], signal['tp2'], signal['tp3']])
+                else:
+                    print(f"🤖 Автомат: сигнал по {symbol} добавлен в очередь на исполнение.")
+                    EXECUTION_QUEUE.append(payload)
+
+            except Exception as market_err:
+                print(f"❌ Ошибка проверки лимитов/баланса: {market_err}")
+                continue
+
+        time.sleep(20)
+
+    except Exception as e:
+        print(f"Критическая ошибка основного цикла: {e}")
+        send_tg(f"⚠️ Критическая ошибка: {e}")
+        time.sleep(30)

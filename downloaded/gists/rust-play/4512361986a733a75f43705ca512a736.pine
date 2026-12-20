@@ -1,0 +1,405 @@
+//! Provides options to configure the behavior of stubborn-io items,
+//! specifically related to reconnect behavior.
+
+use std::time::Duration;
+use std::borrow::Borrow;
+use std::future::Future;
+use std::io;
+use std::marker::PhantomData;
+use std::mem::MaybeUninit;
+use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::io::ErrorKind;
+use tokio::net::ToSocketAddrs;
+use tokio::net::TcpStream;
+
+pub type DurationIterator = Box<dyn Iterator<Item = Duration> + Send + Sync>;
+
+/// User specified options that control the behavior of the stubborn-io upon disconnect.
+pub struct ReconnectOptions {
+    /// Represents a function that generates an Iterator
+    /// to schedule the wait between reconnection attempts.
+    pub retries_to_attempt_fn: Box<dyn Fn() -> DurationIterator + Send + Sync>,
+
+    /// If this is set to true, if the initial connect method of the stubborn-io item fails,
+    /// then no further reconnects will be attempted
+    pub exit_if_first_connect_fails: bool,
+
+    /// Invoked when the StubbornIo establishes a connection
+    pub on_connect_callback: Box<dyn Fn() + Send + Sync>,
+
+    /// Invoked when the StubbornIo loses its active connection
+    pub on_disconnect_callback: Box<dyn Fn() + Send + Sync>,
+
+    /// Invoked when the StubbornIo fails a connection attempt
+    pub on_connect_fail_callback: Box<dyn Fn() + Send + Sync>,
+}
+
+impl ReconnectOptions {
+    /// By default, the stubborn-io will not try to reconnect if the first connect attempt fails.
+    /// By default, the retries iterator waits longer and longer between reconnection attempts,
+    /// until it eventually perpetually tries to reconnect every 30 minutes.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        ReconnectOptions {
+            retries_to_attempt_fn: Box::new(get_standard_reconnect_strategy),
+            exit_if_first_connect_fails: true,
+            on_connect_callback: Box::new(|| {}),
+            on_disconnect_callback: Box::new(|| {}),
+            on_connect_fail_callback: Box::new(|| {}),
+        }
+    }
+
+    /// This convenience function allows the user to provide any function that returns a value
+    /// that is convertible into an iterator, such as an actual iterator or a Vec.
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use stubborn_io::ReconnectOptions;
+    ///
+    /// // With the below vector, the stubborn-io item will try to reconnect three times,
+    /// // waiting 2 seconds between each attempt. Once all three tries are exhausted,
+    /// // it will stop attempting.
+    /// let options = ReconnectOptions::new().with_retries_generator(|| {
+    ///     vec![
+    ///         Duration::from_secs(2),
+    ///         Duration::from_secs(2),
+    ///         Duration::from_secs(2),
+    ///     ]
+    /// });
+    /// ```
+    pub fn with_retries_generator<F, I, IN>(mut self, retries_generator: F) -> Self
+    where
+        F: 'static + Send + Sync + Fn() -> IN,
+        I: 'static + Send + Sync + Iterator<Item = Duration>,
+        IN: IntoIterator<IntoIter = I, Item = Duration>,
+    {
+        self.retries_to_attempt_fn = Box::new(move || Box::new(retries_generator().into_iter()));
+        self
+    }
+
+    pub fn with_exit_if_first_connect_fails(mut self, value: bool) -> Self {
+        self.exit_if_first_connect_fails = value;
+        self
+    }
+
+    pub fn with_on_connect_callback(mut self, cb: impl Fn() + 'static + Send + Sync) -> Self {
+        self.on_connect_callback = Box::new(cb);
+        self
+    }
+
+    pub fn with_on_disconnect_callback(mut self, cb: impl Fn() + 'static + Send + Sync) -> Self {
+        self.on_disconnect_callback = Box::new(cb);
+        self
+    }
+
+    pub fn with_on_connect_fail_callback(mut self, cb: impl Fn() + 'static + Send + Sync) -> Self {
+        self.on_connect_fail_callback = Box::new(cb);
+        self
+    }
+}
+
+fn get_standard_reconnect_strategy() -> DurationIterator {
+    let initial_attempts = vec![
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+        Duration::from_secs(20),
+        Duration::from_secs(30),
+        Duration::from_secs(40),
+        Duration::from_secs(50),
+        Duration::from_secs(60),
+        Duration::from_secs(60 * 2),
+        Duration::from_secs(60 * 5),
+        Duration::from_secs(60 * 10),
+        Duration::from_secs(60 * 20),
+    ];
+
+    let repeat = std::iter::repeat(Duration::from_secs(60 * 30));
+
+    let forever_iterator = initial_attempts.into_iter().chain(repeat);
+
+    Box::new(forever_iterator)
+}
+
+
+
+/// Trait that should be implemented for an [AsyncRead] and/or [AsyncWrite]
+/// item to enable it to work with the [StubbornIo] struct.
+pub trait UnderlyingIo<C>: Sized + Unpin
+where
+    C: Clone + Send + Unpin,
+{
+    /// The creation function is used by StubbornIo in order to establish both the initial IO connection
+    /// in addition to performing reconnects.
+    fn establish(ctor_arg: C) -> Pin<Box<dyn Future<Output = io::Result<Self>> + Send>>;
+
+    /// When IO items experience an [io::Error](io::Error) during operation, it does not necessarily mean
+    /// it is a disconnect/termination (ex: WouldBlock). This trait provides sensible defaults to classify
+    /// which errors are considered "disconnects", but this can be overridden based on the user's needs.
+    fn is_disconnect_error(&self, err: &io::Error) -> bool {
+        use std::io::ErrorKind::*;
+
+        match err.kind() {
+            NotFound | PermissionDenied | ConnectionRefused | ConnectionReset
+            | ConnectionAborted | NotConnected | AddrInUse | AddrNotAvailable | BrokenPipe
+            | AlreadyExists => true,
+            _ => false,
+        }
+    }
+
+    /// If the underlying IO item implements AsyncRead, this method allows the user to specify
+    /// if a technically successful read actually means that the connect is closed.
+    /// For example, tokio's TcpStream successfully performs a read of 0 bytes when closed.
+    fn is_final_read(&self, received_bytes: usize) -> bool {
+        received_bytes == 0 // definitely true for tcp, perhaps true for other io as well
+    }
+}
+
+struct AttemptsTracker {
+    attempt_num: usize,
+    retries_remaining: Box<dyn Iterator<Item = Duration> + Send>,
+}
+
+struct ReconnectStatus<T, C> {
+    attempts_tracker: AttemptsTracker,
+    reconnect_attempt: Pin<Box<dyn Future<Output = io::Result<T>> + Send>>,
+    _phantom_data: PhantomData<C>,
+}
+
+impl<T, C> ReconnectStatus<T, C>
+where
+    T: UnderlyingIo<C>,
+    C: Clone + Send + Unpin + 'static,
+{
+    pub fn new(options: &ReconnectOptions) -> Self {
+        ReconnectStatus {
+            attempts_tracker: AttemptsTracker {
+                attempt_num: 0,
+                retries_remaining: (options.retries_to_attempt_fn)(),
+            },
+            reconnect_attempt: Box::pin(async { unreachable!("Not going to happen") }),
+            _phantom_data: PhantomData,
+        }
+    }
+}
+
+/// The StubbornIo is a wrapper over a tokio AsyncRead/AsyncWrite item that will automatically
+/// invoke the [UnderlyingIo::establish] upon initialization and when a reconnect is needed.
+/// Because it implements deref, you are able to invoke all of the original methods on the wrapped IO.
+pub struct StubbornIo<T, C> {
+    status: Status<T, C>,
+    underlying_io: T,
+    options: ReconnectOptions,
+    ctor_arg: C,
+}
+
+enum Status<T, C> {
+    Connected,
+    Disconnected(ReconnectStatus<T, C>),
+    FailedAndExhausted, // the way one feels after programming in dynamically typed languages
+}
+
+fn exhausted_err<T>() -> Poll<io::Result<T>> {
+    let io_err = io::Error::new(
+        ErrorKind::NotConnected,
+        "Disconnected. Connection attempts have been exhausted.",
+    );
+    Poll::Ready(Err(io_err))
+}
+
+impl<T, C> Deref for StubbornIo<T, C> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.underlying_io
+    }
+}
+
+impl<T, C> DerefMut for StubbornIo<T, C> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.underlying_io
+    }
+}
+
+impl<T, C> StubbornIo<T, C>
+where
+    T: UnderlyingIo<C>,
+    C: Clone + Send + Unpin + 'static,
+{
+    /// Connects or creates a handle to the UnderlyingIo item,
+    /// using the default reconnect options.
+    pub async fn connect(ctor_arg: impl Borrow<C>) -> io::Result<Self> {
+        let options = ReconnectOptions::new();
+        Self::connect_with_options(ctor_arg, options).await
+    }
+
+    pub async fn connect_with_options(
+        ctor_arg: impl Borrow<C>,
+        options: ReconnectOptions,
+    ) -> io::Result<Self> {
+        let ctor_arg = ctor_arg.borrow().clone();
+
+        let tcp = match T::establish(ctor_arg.clone()).await {
+            Ok(tcp) => {
+                (options.on_connect_callback)();
+                tcp
+            }
+            Err(e) => {
+                (options.on_connect_fail_callback)();
+
+                if options.exit_if_first_connect_fails {
+                    return Err(e);
+                }
+
+                let mut result = Err(e);
+
+                for (i, duration) in (options.retries_to_attempt_fn)().enumerate() {
+                    let reconnect_num = i + 1;
+                    
+
+                    match T::establish(ctor_arg.clone()).await {
+                        Ok(tcp) => {
+                            result = Ok(tcp);
+                            (options.on_connect_callback)();
+                            break;
+                        }
+                        Err(e) => {
+                            (options.on_connect_fail_callback)();
+                            result = Err(e);
+                        }
+                    }
+                }
+
+                match result {
+                    Ok(tcp) => tcp,
+                    Err(e) => {
+                        return Err(e);
+                    }
+                }
+            }
+        };
+
+        Ok(StubbornIo {
+            status: Status::Connected,
+            ctor_arg,
+            underlying_io: tcp,
+            options,
+        })
+    }
+
+    fn on_disconnect(mut self: Pin<&mut Self>, cx: &mut Context) {
+        match &mut self.status {
+            // initial disconnect
+            Status::Connected => {
+                (self.options.on_disconnect_callback)();
+                self.status = Status::Disconnected(ReconnectStatus::new(&self.options));
+            }
+            Status::Disconnected(_) => {
+                (self.options.on_connect_fail_callback)();
+            }
+            Status::FailedAndExhausted => {
+                unreachable!("on_disconnect will not occur for already exhausted state.")
+            }
+        };
+
+        let ctor_arg = self.ctor_arg.clone();
+
+        // this is ensured to be true now
+        if let Status::Disconnected(reconnect_status) = &mut self.status {
+            let next_duration = match reconnect_status.attempts_tracker.retries_remaining.next() {
+                Some(duration) => duration,
+                None => {
+
+                    self.status = Status::FailedAndExhausted;
+                    cx.waker().wake_by_ref();
+                    return;
+                }
+            };
+
+            reconnect_status.attempts_tracker.attempt_num += 1;
+            let cur_num = reconnect_status.attempts_tracker.attempt_num;
+
+            let reconnect_attempt = async move {
+                T::establish(ctor_arg).await
+            };
+
+            reconnect_status.reconnect_attempt = Box::pin(reconnect_attempt);
+
+
+            cx.waker().wake_by_ref();
+        }
+    }
+
+    fn poll_disconnect(mut self: Pin<&mut Self>, cx: &mut Context) {
+        let (attempt, attempt_num) = match &mut self.status {
+            Status::Connected => unreachable!(),
+            Status::Disconnected(ref mut status) => (
+                Pin::new(&mut status.reconnect_attempt),
+                status.attempts_tracker.attempt_num,
+            ),
+            Status::FailedAndExhausted => unreachable!(),
+        };
+
+        match attempt.poll(cx) {
+            Poll::Ready(Ok(underlying_io)) => {
+                cx.waker().wake_by_ref();
+                self.status = Status::Connected;
+                (self.options.on_connect_callback)();
+                self.underlying_io = underlying_io;
+            }
+            Poll::Ready(Err(err)) => {
+                self.on_disconnect(cx);
+            }
+            Poll::Pending => {}
+        }
+    }
+
+    fn is_read_disconnect_detected(&self, poll_result: &Poll<io::Result<usize>>) -> bool {
+        match poll_result {
+            Poll::Ready(Ok(size)) if self.is_final_read(*size) => true,
+            Poll::Ready(Err(err)) => self.is_disconnect_error(err),
+            _ => false,
+        }
+    }
+
+    fn is_write_disconnect_detected<X>(&self, poll_result: &Poll<io::Result<X>>) -> bool {
+        match poll_result {
+            Poll::Ready(Err(err)) => self.is_disconnect_error(err),
+            _ => false,
+        }
+    }
+}
+
+
+
+impl<A> UnderlyingIo<A> for TcpStream
+where A: ToSocketAddrs + Sync + Send + Clone + Unpin + 'static {
+    fn establish(addr: A) -> Pin<Box<dyn Future<Output = io::Result<Self>> + Send>> {
+        Box::pin(TcpStream::connect(addr))
+    }
+}
+
+/// A drop in replacement for tokio's [TcpStream](tokio::net::TcpStream), with the
+/// distinction that it will automatically attempt to reconnect in the face of connectivity failures.
+///
+/// ```
+/// use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+/// use stubborn_io::StubbornTcpStream;
+///
+/// let addr = "127.0.0.1:8080";
+/// async {
+///     let tcp_stream = StubbornTcpStream::connect(&addr).await.unwrap();
+///     let regular_tokio_tcp_function_result = tcp_stream.peer_addr();
+/// };
+/// ```
+pub type StubbornTcpStream<A: ToSocketAddrs + Sync + Send + Clone + Unpin + 'static> = StubbornIo<TcpStream, A>;
+
+
+
+
+fn main() {
+    
+    println!("{}", 123);
+}

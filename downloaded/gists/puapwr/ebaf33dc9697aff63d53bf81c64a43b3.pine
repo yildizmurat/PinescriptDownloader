@@ -1,0 +1,893 @@
+// imbalance-alert-router v47 bundled — founder lock: 30Y omitted from median+rejection maps
+
+// ===== keys.ts =====
+
+function symbolKey(value: unknown) {
+  const raw = (String(value || "").toUpperCase().split(":").pop() || "").trim();
+  const root = raw.replace(/\d+!$/, "");
+  return ALIASES[root] || root;
+}
+
+function timeframeKey(value: unknown) {
+  const tf = String(value || "").toUpperCase().trim();
+  if (tf === "D" || tf === "1D" || tf === "D1") return "d1";
+  if (tf === "W" || tf === "1W" || tf === "W1") return "w1";
+  if (/^\d+$/.test(tf)) {
+    const minutes = Number(tf);
+    if (minutes === 1440) return "d1";
+    if (minutes === 10080) return "w1";
+    return minutes % 60 === 0 ? `h${minutes / 60}` : `m${minutes}`;
+  }
+  const match = tf.match(/^(\d+)(S|H|D|W|M)$/);
+  return match ? `${match[2].toLowerCase()}${match[1]}` : tf.toLowerCase();
+}
+
+function timeframeLabel(tf: string, raw: unknown) {
+  if (tf === "h1") return "1h";
+  if (tf === "h4") return "4h";
+  if (tf === "d1") return "Daily";
+  if (tf === "w1") return "Weekly";
+  return String(raw || tf);
+}
+
+// ===== helpers.ts =====
+
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+async function sha256(value: string) {
+  const bytes = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+const IMBALANCE_SCHEMA = "ponotrading.imbalance.v1";
+const MEDIAN_RECLAIM_SCHEMA = "ponotrading.median_reclaim.v1";
+
+function detectSchema(payload: any): "imbalance" | "median_reclaim" | null {
+  const schema = String(payload?.schema || "");
+  if (!Array.isArray(payload?.events)) return null;
+  if (schema === IMBALANCE_SCHEMA) return "imbalance";
+  if (schema === MEDIAN_RECLAIM_SCHEMA) return "median_reclaim";
+  return null;
+}
+
+/** Imbalance-only normalize (UW preview / back-compat). */
+function normalizePayload(payload: any) {
+  return detectSchema(payload) === "imbalance" ? payload : null;
+}
+
+const MR_EVENTS = new Set([
+  "dmr_median_tagged", "wmr_median_tagged",
+  "dmr_prior_hm_tagged", "dmr_prior_lm_tagged",
+  "wmr_prior_hm_tagged", "wmr_prior_lm_tagged",
+]);
+const MR_ARMS = new Set(["ll_reclaim", "hh_reclaim"]);
+const MR_WHICH = new Set(["current", "prior", "prior_hm", "prior_lm"]);
+const MR_TF = new Set(["d1", "w1"]);
+
+function validateMedianReclaimEvent(event: any) {
+  const ev = String(event?.event || "");
+  if (!MR_EVENTS.has(ev)) return "unsupported_event";
+  const tf = String(event?.tf || "").toLowerCase();
+  if (!MR_TF.has(tf)) return "invalid_tf";
+  event.tf = tf;
+  const arm = String(event?.arm || "");
+  if (!MR_ARMS.has(arm)) return "invalid_arm";
+  const which = String(event?.median_which || "");
+  if (!MR_WHICH.has(which)) return "invalid_median_which";
+  if (which === "prior_hm" && (arm !== "ll_reclaim" || !ev.includes("prior_hm"))) return "prior_hm_arm_mismatch";
+  if (which === "prior_lm" && (arm !== "hh_reclaim" || !ev.includes("prior_lm"))) return "prior_lm_arm_mismatch";
+  if (!Number.isFinite(Number(event?.median_price))) return "missing_median_price";
+  if (!Number.isFinite(Number(event?.event_time))) return "missing_event_time";
+  return null;
+}
+
+function parseTradingViewPayload(rawBody: string) {
+  try {
+    return { payload: JSON.parse(rawBody), repaired: false };
+  } catch {
+    const tickerMarker = ',"ticker_id":"';
+    const exchangeMarker = ',"exchange":';
+    const tickerStart = rawBody.indexOf(tickerMarker);
+    const exchangeStart = tickerStart < 0 ? -1 : rawBody.indexOf(exchangeMarker, tickerStart + tickerMarker.length);
+    if (tickerStart < 0 || exchangeStart < 0) return null;
+    const repairedBody = rawBody.slice(0, tickerStart) + rawBody.slice(exchangeStart);
+    try {
+      return { payload: JSON.parse(repairedBody), repaired: true };
+    } catch {
+      return null;
+    }
+  }
+}
+
+/** Accept uw_tapped | uw_created | uw_formed (concept still uw). */
+function validateUwEvent(event: any) {
+  const ev = String(event?.event || "");
+  const allowed = ev === "uw_tapped" || ev === "uw_created" || ev === "uw_formed";
+  if (event?.concept !== "uw" || !allowed) return "unsupported_event";
+  if (event?.direction !== "bullish" && event?.direction !== "bearish") return "invalid_direction";
+  if (!Number.isFinite(Number(event?.uw_level))) return "missing_uw_level";
+  if (!Number.isFinite(Number(event?.origin_time))) return "missing_origin_time";
+  if (!Number.isFinite(Number(event?.event_time))) return "missing_event_time";
+  if (Number(event.event_time) < Number(event.origin_time)) return "invalid_event_time";
+  return null;
+}
+
+/** Mutate event: uw_formed → uw_created before persist/route. */
+function normalizeCreateAlias(event: any) {
+  if (String(event?.event) === "uw_formed") {
+    event.event = "uw_created";
+  }
+  return event;
+}
+
+function isCreateEvent(event: any) {
+  return String(event?.event) === "uw_created";
+}
+
+function preview(payload: any) {
+  const instrument = symbolKey(payload.symbol || payload.ticker_id);
+  const results = (payload.events || []).map((rawEvent: any) => {
+    const event = { ...rawEvent };
+    const tf = timeframeKey(event.source_timeframe);
+    const validationError = validateUwEvent(event);
+    if (validationError) return { event: event.event, timeframe: tf, status: "rejected", reason: validationError };
+    normalizeCreateAlias(event);
+    if (isCreateEvent(event)) {
+      return {
+        event: event.event,
+        timeframe: tf,
+        status: "persisted_only",
+        reason: "create_quiet_default",
+      };
+    }
+    if (tf === "h4") return { event: event.event, timeframe: tf, status: "unrouted", reason: "h4_unmapped_until_leftover_4h_room" };
+    const snowflake = SNOWFLAKE_CHANNELS[instrument]?.[tf];
+    if (snowflake) {
+      return { event: event.event, timeframe: tf, channel: snowflake, status: "preview", message: embed(payload, event, instrument) };
+    }
+    if (!UW_CHANNELS[tf]) return { event: event.event, timeframe: tf, status: "filtered", reason: "unsupported_timeframe" };
+    return {
+      event: event.event,
+      timeframe: tf,
+      channel: UW_CHANNELS[tf],
+      status: "preview",
+      message: embed(payload, event, instrument),
+    };
+  });
+  return { instrument, results };
+}
+
+// ===== channels.ts =====
+import { createClient } from "npm:@supabase/supabase-js@2.45.4";
+
+const DISCORD_API = "https://discord.com/api/v10";
+const GUILD_ID = "1371514388955136191";
+const EXPECTED_BOT_ID = "1474413818858967174";
+const ROUTER_TOKEN_SHA256 = "00f64868a58ec774ab94e26e601da33dfb780cce8bc5a9ff65d0d7a9421d4035";
+const ROUTER_VERSION = 47;
+const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "";
+const SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+const supabase = SUPABASE_URL && SERVICE_ROLE_KEY
+  ? createClient(SUPABASE_URL, SERVICE_ROLE_KEY, { auth: { persistSession: false } })
+  : null;
+const SYMBOLS = ["ES", "NQ", "YM", "RTY", "GC", "CL", "NKD", "SI", "MBT", "DXY", "6E", "6J", "HG", "ZB", "ZN", "30Y", "10Y", "6B"] as const;
+const ALIASES: Record<string, string> = {
+  ES: "ES", MES: "ES", NQ: "NQ", MNQ: "NQ", YM: "YM", MYM: "YM",
+  RTY: "RTY", M2K: "RTY", GC: "GC", MGC: "GC", CL: "CL", MCL: "CL",
+  NKD: "NKD", SI: "SI", MBT: "MBT", DXY: "DXY", "6E": "6E", "6J": "6J",
+  HG: "HG", MHG: "HG",
+  ZB: "ZB",
+  ZN: "ZN",
+  "30Y": "30Y", US30Y: "30Y",
+  "10Y": "10Y", US10Y: "10Y",
+  "6B": "6B", B6: "6B",
+};
+// Live guild 2026-09-10: name-mapped categories use 1h-uw-taps / daily-uw-taps / weekly-uw-taps
+// (not literal "Daily"/"Weekly"/"4h-uw-taps"). IDs below are those live rooms.
+const UW_CHANNELS: Record<string, string> = {
+  h1: "1h-uw-taps",
+  d1: "daily-uw-taps",
+  w1: "weekly-uw-taps",
+};
+const SNOWFLAKE_CHANNELS: Record<string, Record<string, string>> = {
+  "ES": { h1: "1516077077034434571", d1: "1516077078645313659", w1: "1537378765263601705" },
+  "NQ": { h1: "1516077059015704596", d1: "1516077060039250021", w1: "1537378767641514034" },
+  "YM": { h1: "1516077095594492044", d1: "1516077096810577938", w1: "1537378769919152190" },
+  "RTY": { h1: "1516077110689534182", d1: "1516077112203804846", w1: "1537378771873697892" },
+  "GC": { h1: "1516077307952103496", d1: "1516077309558525983", w1: "1537378774096678923" },
+  "CL": { h1: "1516077325752602767", d1: "1516077327283392628", w1: "1537378776747479182" },
+  "NKD": { h1: "1539055468549505056", d1: "1539055470415712336", w1: "1539055471648833578" },
+  "SI": { h1: "1539055473561702511", d1: "1539055475545608203", w1: "1539055478124838945" },
+  "MBT": { h1: "1539055479815413780", d1: "1539055482227130429", w1: "1539055483946541238" },
+  "DXY": { h1: "1539071817803636786", d1: "1539071819330625627", w1: "1539071820915810416" },
+  "6E": { h1: "1539071822337933372", d1: "1539071823579193417", w1: "1539071825420484648" },
+  "6J": { h1: "1539071826800681031", d1: "1539071828272873565", w1: "1539071829925437550" },
+  HG: { h1: "1544711410062332115", d1: "1544711413216575578", w1: "1544711415829630996" },
+  ZB: { h1: "1544711431407272057", d1: "1544711435102199828", w1: "1544711437266587802" },
+  ZN: { h1: "1544711446133342298", d1: "1544711448473641001", w1: "1544711451275694110" },
+  "30Y": { h1: "1544711459043541042", d1: "1544711462273575568", w1: "1544711464621969439" },
+  "10Y": { h1: "1544711666074263616", d1: "1544711668829786284", w1: "1544711671170211990" },
+  "6B": { h1: "1544711680414716025", d1: "1544711682738356324", w1: "1544711685623779328" },
+};
+function siblingNames(channels: any[], categoryId: string) {
+  return channels.filter((c: any) => c.type === 0 && c.parent_id === categoryId).map((c: any) => String(c.name));
+}
+
+function resolveNameMappedChannel(channels: any[], categoryId: string, tf: string) {
+  const names = siblingNames(channels, categoryId);
+  const byName = (name: string) => channels.find((c: any) => c.type === 0 && c.parent_id === categoryId && c.name === name);
+  if (tf === "h1") return byName("1h-uw-taps") || null;
+  if (tf === "d1") {
+    return byName("daily-uw-taps") || byName("Daily") || byName("4h-uw-taps") || null;
+  }
+  if (tf === "w1") {
+    return byName("weekly-uw-taps") || byName("Weekly") || (
+      ((names.includes("Daily") || names.includes("4h-uw-taps")) && !names.includes("weekly-uw-taps"))
+        ? byName("daily-uw-taps")
+        : null
+    );
+  }
+  return null;
+}
+
+// Locked founder map 2026-09-16 — Concierge posts; snowflake only (no name-map).
+// Hermes map 2026-09-17 — current/prior body-median split; Concierge posts; snowflake only. 30Y omitted (founder lock).
+const MEDIAN_RECLAIM_CHANNELS: Record<string, { current: Record<string, string>; prior: Record<string, string> }> = {
+  "ES": {
+    current: { d1: "1550037850299568278", w1: "1550037854208655412" },
+    prior: { d1: "1550222448186630194", w1: "1550222458173263972" },
+  },
+  "NQ": {
+    current: { d1: "1550037860307173436", w1: "1550037863809155133" },
+    prior: { d1: "1550222470714490980", w1: "1550222479639707668" },
+  },
+  "YM": {
+    current: { d1: "1550037869564002365", w1: "1550037886848471150" },
+    prior: { d1: "1550222493615136968", w1: "1550222502368641104" },
+  },
+  "RTY": {
+    current: { d1: "1550037896197570670", w1: "1550037900002074634" },
+    prior: { d1: "1550222514582724782", w1: "1550222524586000564" },
+  },
+  "GC": {
+    current: { d1: "1550037906221961317", w1: "1550037910273916928" },
+    prior: { d1: "1550222533696028692", w1: "1550222649244917880" },
+  },
+  "CL": {
+    current: { d1: "1550037916280029294", w1: "1550037920080068628" },
+    prior: { d1: "1550222659277688913", w1: "1550222670715429027" },
+  },
+  "NKD": {
+    current: { d1: "1550038143594668082", w1: "1550038147147243563" },
+    prior: { d1: "1550222682270732398", w1: "1550222690298896434" },
+  },
+  "SI": {
+    current: { d1: "1550038154189476010", w1: "1550038160250114118" },
+    prior: { d1: "1550222701375918280", w1: "1550222711517614120" },
+  },
+  "MBT": {
+    current: { d1: "1550038168152186923", w1: "1550038172958728252" },
+    prior: { d1: "1550222721726812185", w1: "1550222734452064446" },
+  },
+  "DXY": {
+    current: { d1: "1550038393918984292", w1: "1550038400214503435" },
+    prior: { d1: "1550222743734063228", w1: "1550222903554084985" },
+  },
+  "6E": {
+    current: { d1: "1550038407143751742", w1: "1550038411635728394" },
+    prior: { d1: "1550222912567648478", w1: "1550222921459441764" },
+  },
+  "6J": {
+    current: { d1: "1550038419244195880", w1: "1550038422775660554" },
+    prior: { d1: "1550222939025051799", w1: "1550222948198256771" },
+  },
+  "HG": {
+    current: { d1: "1550038430057103381", w1: "1550038649943494728" },
+    prior: { d1: "1550222956972605440", w1: "1550222967076683856" },
+  },
+  "ZB": {
+    current: { d1: "1550038656360906903", w1: "1550038661360259186" },
+    prior: { d1: "1550222975901634740", w1: "1550222984185118811" },
+  },
+  "ZN": {
+    current: { d1: "1550038668327125003", w1: "1550038671959531573" },
+    prior: { d1: "1550222992917663774", w1: "1550223157967716506" },
+  },
+  "10Y": {
+    current: { d1: "1550038905083007066", w1: "1550038909910646866" },
+    prior: { d1: "1550223168168534019", w1: "1550223176754008244" },
+  },
+  "6B": {
+    current: { d1: "1550038916495581194", w1: "1550038921604243516" },
+    prior: { d1: "1550223184907735064", w1: "1550223192847818823" },
+  },
+};
+
+// Founder rejection-zone map 2026-09-17 — HM/LM / zone_family=rejection_zone. 30Y omitted (founder lock).
+const REJECTION_ZONE_CHANNELS: Record<string, Record<string, string>> = {
+  "ES": { d1: "1550070962022522880", w1: "1550070968238477355" },
+  "NQ": { d1: "1550070973972094978", w1: "1550070980372602941" },
+  "YM": { d1: "1550070986332704768", w1: "1550070992213123132" },
+  "RTY": { d1: "1550070998194331708", w1: "1550071004078800966" },
+  "GC": { d1: "1550071010185711726", w1: "1550071015730839584" },
+  "CL": { d1: "1550071022223495178", w1: "1550071028246511727" },
+  "NKD": { d1: "1550071034059694112", w1: "1550071040879763507" },
+  "SI": { d1: "1550071047213027372", w1: "1550071053693227138" },
+  "MBT": { d1: "1550071059586359326", w1: "1550071065319972885" },
+  "DXY": { d1: "1550071071045062726", w1: "1550071076954964028" },
+  "6E": { d1: "1550071082579660851", w1: "1550071088669790278" },
+  "6J": { d1: "1550071097117122650", w1: "1550071102741676148" },
+  "HG": { d1: "1550071109049655437", w1: "1550071115420934224" },
+  "ZB": { d1: "1550071121406332998", w1: "1550071127202594898" },
+  "ZN": { d1: "1550071132999262238", w1: "1550071138879807572" },
+  "10Y": { d1: "1550071157972279296", w1: "1550071163940773989" },
+  "6B": { d1: "1550071170714574898", w1: "1550071176624214136" },
+};
+
+/** Body median → current/prior rooms; HM/LM / rejection_zone → rejection rooms. */
+function resolveMedianChannelId(instrument: string, event: any): string | undefined {
+  const which = String(event?.median_which || "");
+  const tf = String(event?.tf || "").toLowerCase();
+  const zone = String(event?.zone_family || "");
+  const isRejection = which === "prior_hm" || which === "prior_lm" || zone === "rejection_zone";
+  if (isRejection) return REJECTION_ZONE_CHANNELS[instrument]?.[tf];
+  if (which === "current" || which === "prior") {
+    const side = MEDIAN_RECLAIM_CHANNELS[instrument]?.[which as "current" | "prior"];
+    return side?.[tf];
+  }
+  return undefined;
+}
+
+// ===== embed.ts =====
+
+function embed(payload: any, event: any, instrument: string) {
+  const filled = String(event.event) === "uw_tapped";
+  const verification = payload.verification === true;
+  const tf = timeframeKey(event.source_timeframe);
+  const label = timeframeLabel(tf, event.source_timeframe);
+  const eventLabel = String(event.event_label || "");
+  const direction = event.direction === "bullish" || event.direction === "bearish"
+    ? event.direction
+    : /bullish/i.test(eventLabel) ? "bullish" : /bearish/i.test(eventLabel) ? "bearish" : "neutral";
+  const color = direction === "bullish" ? 0x2ecc71 : direction === "bearish" ? 0xe74c3c : 0xf39c12;
+  const tapLevel = Number(event.uw_level);
+  const originZone = Number.isFinite(Number(event.origin_lower)) && Number.isFinite(Number(event.origin_upper))
+    ? `${event.origin_lower} - ${event.origin_upper}` : "";
+  const originTime = Number(event.origin_time);
+  const eventTime = Number(event.event_time);
+  const ageMs = Number.isFinite(Number(event.age_ms))
+    ? Math.max(Number(event.age_ms), 0)
+    : Number.isFinite(originTime) && Number.isFinite(eventTime) ? Math.max(eventTime - originTime, 0) : Number.NaN;
+  const ageText = String(event.age_text || (Number.isFinite(ageMs) ? formatAge(ageMs) : "Unknown"));
+  const originValue = Number.isFinite(originTime)
+    ? `<t:${Math.floor(originTime / 1000)}:F>\n<t:${Math.floor(originTime / 1000)}:R>`
+    : String(event.origin_time_text || "");
+  const fields = [
+    { name: "Symbol", value: `\`${payload.symbol}\``, inline: true },
+    { name: "Source timeframe", value: `\`${event.source_timeframe}\``, inline: true },
+    ...(tapLevel !== undefined ? [{ name: "Tap level", value: `\`${tapLevel}\``, inline: true }] : []),
+    ...(originZone ? [{ name: "Originating imbalance", value: `\`${originZone}\``, inline: true }] : []),
+  ];
+  if (originValue) fields.push({ name: "UW originated", value: originValue, inline: false });
+  if (ageText !== "Unknown") fields.push({ name: "Age when tapped", value: `\`${ageText}\``, inline: true });
+  const message = {
+    allowed_mentions: { parse: [] },
+    embeds: [{
+      title: `${instrument} | ${label} | ${filled ? "UW TAPPED" : String(event.event_label || event.event).toUpperCase()}${verification ? " | ROUTER TEST" : ""}`,
+      description: `${verification ? "**DELIVERY VERIFICATION**\n" : ""}**${direction.toUpperCase()}** untested wick tapped`,
+      color,
+      fields,
+      footer: { text: "ImbalancePro+ • PonoTrading Kahuna Alerts" },
+      timestamp: Number.isFinite(Number(event.event_time)) ? new Date(Number(event.event_time)).toISOString() : undefined,
+    }],
+  };
+  message.embeds[0].footer.text = "ImbalancePro+ | PonoTrading Kahuna Alerts";
+  return message;
+}
+
+function formatAge(ageMs: number) {
+  const totalMinutes = Math.floor(ageMs / 60_000);
+  const totalHours = Math.floor(totalMinutes / 60);
+  const totalDays = Math.floor(totalHours / 24);
+  if (totalDays >= 30) return `${Math.floor(totalDays / 30)}mo ${totalDays % 30}d`;
+  if (totalDays > 0) return `${totalDays}d ${totalHours % 24}h`;
+  if (totalHours > 0) return `${totalHours}h ${totalMinutes % 60}m`;
+  return `${totalMinutes}m`;
+}
+
+
+function medianReclaimEmbed(payload: any, event: any, instrument: string) {
+  const verification = payload.verification === true;
+  const tf = String(event.tf || "").toLowerCase();
+  const tfLabel = tf === "d1" || tf === "1d" ? "Daily" : tf === "w1" || tf === "1w" ? "Weekly" : tf.toUpperCase();
+  const arm = String(event.arm || "");
+  const armLabel = arm === "ll_reclaim" ? "LL RECLAIM" : arm === "hh_reclaim" ? "HH RECLAIM" : arm.toUpperCase();
+  const which = String(event.median_which || "");
+  const whichLabel = which === "current" ? "CURRENT MEDIAN"
+    : which === "prior" ? "PRIOR MEDIAN"
+    : which === "prior_hm" ? "PRIOR HM"
+    : which === "prior_lm" ? "PRIOR LM"
+    : which.toUpperCase();
+  const sweep = String(event.sweep_structure || "").toUpperCase();
+  const zone = String(event.zone_family || "");
+  const zoneLabel = zone === "rejection_zone" ? "REJECTION ZONE"
+    : zone === "body_median" ? "BODY MEDIAN"
+    : which === "prior_hm" || which === "prior_lm" ? "REJECTION ZONE"
+    : "BODY MEDIAN";
+  const color = sweep.endsWith("DN") || arm === "ll_reclaim" ? 0x2ecc71
+    : sweep.endsWith("UP") || arm === "hh_reclaim" ? 0xe74c3c
+    : 0xf39c12;
+  const medianPrice = Number(event.median_price);
+  const touchPrice = Number(event.touch_price);
+  const fields = [
+    { name: "Symbol", value: `\`${payload.symbol || instrument}\``, inline: true },
+    { name: "TF", value: `\`${tfLabel}\``, inline: true },
+    { name: "Sweep", value: `\`${sweep || "—"}\``, inline: true },
+    { name: "Zone", value: `\`${zoneLabel}\``, inline: true },
+    { name: "Arm", value: `\`${armLabel}\``, inline: true },
+    { name: "Level", value: `\`${whichLabel}\``, inline: true },
+    { name: "Median", value: `\`${medianPrice}\``, inline: true },
+    ...(Number.isFinite(touchPrice) ? [{ name: "Touch", value: `\`${touchPrice}\``, inline: true }] : []),
+  ];
+  const curH = Number(event.current_high), curL = Number(event.current_low);
+  const prH = Number(event.prior_high), prL = Number(event.prior_low);
+  if (Number.isFinite(curH) && Number.isFinite(curL)) {
+    fields.push({ name: "Current H/L", value: `\`${curH} / ${curL}\``, inline: true });
+  }
+  if (Number.isFinite(prH) && Number.isFinite(prL)) {
+    fields.push({ name: "Prior H/L", value: `\`${prH} / ${prL}\``, inline: true });
+  }
+  const eventTime = Number(event.event_time);
+  return {
+    allowed_mentions: { parse: [] as string[] },
+    embeds: [{
+      title: `${instrument} | ${tfLabel} | ${sweep || armLabel} | ${zoneLabel} | ${whichLabel}${verification ? " | ROUTER TEST" : ""}`,
+      description: verification ? "**DELIVERY VERIFICATION**\nMedian Reclaim" : (zoneLabel === "REJECTION ZONE" ? "Rejection-zone wick median tap" : "Body median reclaim tap"),
+      color,
+      fields,
+      footer: { text: "MedianReclaim | PonoTrading Kahuna Alerts" },
+      timestamp: Number.isFinite(eventTime) ? new Date(eventTime).toISOString() : undefined,
+    }],
+  };
+}
+
+// ===== persist.ts =====
+
+function msToIso(ms: unknown) {
+  const n = Number(ms);
+  return Number.isFinite(n) ? new Date(n).toISOString() : null;
+}
+
+async function persistUwEvent(payload: any, event: any, instrument: string, timeframe: string, route: {
+  status?: string | null;
+  reason?: string | null;
+  channel?: string | null;
+  message_id?: string | null;
+}) {
+  if (!supabase) {
+    console.log(JSON.stringify({ type: "uw_persist_skipped", version: ROUTER_VERSION, reason: "supabase_not_configured" }));
+    return;
+  }
+  const originTime = msToIso(event.origin_time);
+  const eventTime = msToIso(event.event_time);
+  if (!originTime || !eventTime) {
+    console.log(JSON.stringify({ type: "uw_persist_skipped", version: ROUTER_VERSION, reason: "bad_timestamps" }));
+    return;
+  }
+  const row = {
+    schema_name: String(payload.schema || "ponotrading.imbalance.v1"),
+    indicator: payload.indicator != null ? String(payload.indicator) : null,
+    symbol: String(payload.symbol || payload.ticker_id || instrument),
+    instrument,
+    exchange: payload.exchange != null ? String(payload.exchange) : null,
+    chart_timeframe: payload.chart_timeframe != null ? String(payload.chart_timeframe) : null,
+    timeframe,
+    source_timeframe: event.source_timeframe != null ? String(event.source_timeframe) : null,
+    concept: String(event.concept),
+    event: String(event.event),
+    event_label: event.event_label != null ? String(event.event_label) : null,
+    direction: String(event.direction),
+    uw_level: Number(event.uw_level),
+    origin_lower: Number.isFinite(Number(event.origin_lower)) ? Number(event.origin_lower) : null,
+    origin_upper: Number.isFinite(Number(event.origin_upper)) ? Number(event.origin_upper) : null,
+    origin_time: originTime,
+    origin_time_text: event.origin_time_text != null ? String(event.origin_time_text) : null,
+    age_ms: Number.isFinite(Number(event.age_ms)) ? Math.trunc(Number(event.age_ms)) : null,
+    age_text: event.age_text != null ? String(event.age_text) : null,
+    event_time: eventTime,
+    timezone: event.timezone != null ? String(event.timezone) : null,
+    detection_mode: event.detection_mode != null ? String(event.detection_mode) : null,
+    touch_price: Number.isFinite(Number(event.touch_price)) ? Number(event.touch_price) : null,
+    route_status: route.status ?? null,
+    route_reason: route.reason ?? null,
+    discord_channel: route.channel != null ? String(route.channel) : null,
+    discord_message_id: route.message_id != null ? String(route.message_id) : null,
+    payload: { ...payload, event },
+  };
+  try {
+    const { error } = await supabase.from("imbalance_uw_events").upsert(row, {
+      onConflict: "instrument,timeframe,direction,uw_level,origin_time,event_time",
+      ignoreDuplicates: false,
+    });
+    if (error) {
+      console.log(JSON.stringify({
+        type: "uw_persist_error",
+        version: ROUTER_VERSION,
+        instrument,
+        timeframe,
+        code: error.code,
+        message: error.message,
+      }));
+      return;
+    }
+    console.log(JSON.stringify({
+      type: "uw_persist_ok",
+      version: ROUTER_VERSION,
+      instrument,
+      timeframe,
+      event: row.event,
+      direction: row.direction,
+      uw_level: row.uw_level,
+      touch_price: row.touch_price,
+      route_status: row.route_status,
+    }));
+  } catch (err) {
+    console.log(JSON.stringify({
+      type: "uw_persist_error",
+      version: ROUTER_VERSION,
+      instrument,
+      timeframe,
+      message: err instanceof Error ? err.message : String(err),
+    }));
+  }
+}
+
+
+async function persistMedianReclaimEvent(payload: any, event: any, instrument: string, route: {
+  status?: string | null;
+  reason?: string | null;
+  channel?: string | null;
+  message_id?: string | null;
+}) {
+  if (!supabase) {
+    console.log(JSON.stringify({ type: "mr_persist_skipped", version: ROUTER_VERSION, reason: "supabase_not_configured" }));
+    return;
+  }
+  const eventTime = msToIso(event.event_time);
+  if (!eventTime) {
+    console.log(JSON.stringify({ type: "mr_persist_skipped", version: ROUTER_VERSION, reason: "bad_timestamps" }));
+    return;
+  }
+  const row = {
+    schema_name: String(payload.schema || "ponotrading.median_reclaim.v1"),
+    indicator: payload.indicator != null ? String(payload.indicator) : "MedianReclaim",
+    symbol: String(payload.symbol || payload.ticker_id || instrument),
+    instrument,
+    exchange: payload.exchange != null ? String(payload.exchange) : null,
+    chart_timeframe: payload.chart_timeframe != null ? String(payload.chart_timeframe) : null,
+    tf: String(event.tf),
+    event: String(event.event),
+    arm: String(event.arm),
+    median_which: String(event.median_which),
+    median_price: Number(event.median_price),
+    touch_price: Number.isFinite(Number(event.touch_price)) ? Number(event.touch_price) : null,
+    current_high: Number.isFinite(Number(event.current_high)) ? Number(event.current_high) : null,
+    current_low: Number.isFinite(Number(event.current_low)) ? Number(event.current_low) : null,
+    prior_high: Number.isFinite(Number(event.prior_high)) ? Number(event.prior_high) : null,
+    prior_low: Number.isFinite(Number(event.prior_low)) ? Number(event.prior_low) : null,
+    event_time: eventTime,
+    timezone: event.timezone != null ? String(event.timezone) : null,
+    detection_mode: event.detection_mode != null ? String(event.detection_mode) : "realtime_wick",
+    route_status: route.status ?? null,
+    route_reason: route.reason ?? null,
+    discord_channel: route.channel != null ? String(route.channel) : null,
+    discord_message_id: route.message_id != null ? String(route.message_id) : null,
+    payload: { ...payload, event },
+  };
+  try {
+    const { error } = await supabase.from("median_reclaim_events").upsert(row, {
+      onConflict: "instrument,tf,arm,median_which,event_time",
+      ignoreDuplicates: false,
+    });
+    if (error) {
+      console.log(JSON.stringify({
+        type: "mr_persist_error",
+        version: ROUTER_VERSION,
+        instrument,
+        tf: row.tf,
+        code: error.code,
+        message: error.message,
+      }));
+      return;
+    }
+    console.log(JSON.stringify({
+      type: "mr_persist_ok",
+      version: ROUTER_VERSION,
+      instrument,
+      tf: row.tf,
+      event: row.event,
+      arm: row.arm,
+      median_which: row.median_which,
+      median_price: row.median_price,
+      route_status: row.route_status,
+    }));
+  } catch (err) {
+    console.log(JSON.stringify({
+      type: "mr_persist_error",
+      version: ROUTER_VERSION,
+      instrument,
+      message: err instanceof Error ? err.message : String(err),
+    }));
+  }
+}
+
+// ===== index.ts =====
+
+const MR_DEDUP_MS = 60_000;
+const recentMrSends = new Map<string, number>();
+
+function mrDedupKey(instrument: string, event: any) {
+  return [instrument, String(event?.tf || ""), String(event?.arm || ""), String(event?.median_which || ""), String(event?.event || "")].join("|");
+}
+
+function markMrSent(instrument: string, event: any) {
+  recentMrSends.set(mrDedupKey(instrument, event), Date.now());
+}
+
+async function isMrDuplicate(instrument: string, event: any) {
+  const key = mrDedupKey(instrument, event);
+  const now = Date.now();
+  const localAt = recentMrSends.get(key);
+  if (localAt && now - localAt < MR_DEDUP_MS) return true;
+  if (!supabase) return false;
+  const since = new Date(now - MR_DEDUP_MS).toISOString();
+  const { data, error } = await supabase
+    .from("median_reclaim_events")
+    .select("id")
+    .eq("instrument", instrument)
+    .eq("tf", String(event.tf))
+    .eq("arm", String(event.arm))
+    .eq("median_which", String(event.median_which))
+    .eq("event", String(event.event))
+    .eq("route_status", "sent")
+    .gte("received_at", since)
+    .limit(1);
+  if (error) {
+    console.log(JSON.stringify({ type: "mr_dedup_lookup_error", message: error.message }));
+    return false;
+  }
+  return Array.isArray(data) && data.length > 0;
+}
+
+async function discord(path: string, token: string, init: RequestInit = {}) {
+  const response = await fetch(`${DISCORD_API}${path}`, {
+    ...init,
+    headers: {
+      Authorization: `Bot ${token}`,
+      "content-type": "application/json",
+      ...(init.headers || {}),
+    },
+  });
+  const body = await response.text();
+  if (!response.ok) throw new Error(`Discord ${path} failed (${response.status})`);
+  return body ? JSON.parse(body) : null;
+}
+
+Deno.serve(async (request) => {
+  try {
+    const requestUrl = new URL(request.url);
+    const supplied = requestUrl.searchParams.get("token") || "";
+    if (!supplied || await sha256(supplied) !== ROUTER_TOKEN_SHA256) return json({ error: "unauthorized" }, 401);
+
+    const botToken = Deno.env.get("DISCORD_BOT_TOKEN") || "";
+    if (!botToken) return json({ error: "discord_not_configured" }, 503);
+    const bot = await discord("/users/@me", botToken);
+    if (bot.id !== EXPECTED_BOT_ID) {
+      return json({ error: "wrong_bot_identity", bot: { id: bot.id, username: bot.username } }, 503);
+    }
+
+    if (request.method === "GET") {
+      return json({
+        ok: true,
+        version: ROUTER_VERSION,
+        routing_changed: true,
+        median_route: "current|prior + d1|w1; HM/LM → rejection_zone",
+        median_symbols: 17,
+        omit_30y: true,
+        bot: { id: bot.id, username: bot.username },
+        guild_id: GUILD_ID,
+        schemas: ["ponotrading.imbalance.v1", "ponotrading.median_reclaim.v1"],
+        schema: "ponotrading.imbalance.v1",
+      });
+    }
+    if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+
+    const rawBody = await request.text();
+    const parsedPayload = parseTradingViewPayload(rawBody);
+    if (!parsedPayload) {
+      console.log(JSON.stringify({
+        type: "invalid_json",
+        version: ROUTER_VERSION,
+        content_length: rawBody.length,
+        starts_with: rawBody.slice(0, 80),
+      }));
+      return json({ error: "invalid_json", hint: "TradingView alert body is not valid JSON; recreate the alert from the current ImbalancePro+ script snapshot." }, 400);
+    }
+    if (parsedPayload.repaired) {
+      console.log(JSON.stringify({ type: "watchlist_ticker_id_repaired", version: ROUTER_VERSION, content_length: rawBody.length }));
+    }
+    const schemaKind = detectSchema(parsedPayload.payload);
+    if (!schemaKind) {
+      return json({ error: "invalid_payload" }, 400);
+    }
+    const payload = parsedPayload.payload;
+    if (payload.dry_run === true) {
+      if (schemaKind === "imbalance") return json({ version: ROUTER_VERSION, ...preview(payload) });
+      return json({ version: ROUTER_VERSION, schema: schemaKind, dry_run: true, events: payload.events?.length ?? 0 });
+    }
+    const instrument = symbolKey(payload.symbol || payload.instrument || payload.ticker_id);
+    if (!SYMBOLS.includes(instrument as typeof SYMBOLS[number])) {
+      console.log(JSON.stringify({ type: "route_result", version: ROUTER_VERSION, instrument, status: "filtered", reason: "unsupported_symbol", schema: schemaKind }));
+      return json({ instrument, status: "filtered", reason: "unsupported_symbol" });
+    }
+
+    // Median Reclaim: snowflake map only — no guild channel name scan required.
+    if (schemaKind === "median_reclaim") {
+      const results = [];
+      for (const event of payload.events) {
+        const validationError = validateMedianReclaimEvent(event);
+        const tf = String(event?.tf || "").toLowerCase();
+        if (validationError) {
+          results.push({ event: event?.event, timeframe: tf, status: "rejected", reason: validationError });
+          continue;
+        }
+        const channelId = resolveMedianChannelId(instrument, event);
+        let routeResult: {
+          event: any;
+          timeframe: string;
+          status: string;
+          reason?: string;
+          channel?: string;
+          message_id?: string;
+        };
+        if (!channelId) {
+          routeResult = { event: event.event, timeframe: tf, status: "unrouted", reason: "median_channel_missing" };
+        } else if (await isMrDuplicate(instrument, event)) {
+          routeResult = { event: event.event, timeframe: tf, channel: channelId, status: "deduped", reason: "median_reclaim_60s_dedupe" };
+          console.log(JSON.stringify({ type: "mr_deduped", version: ROUTER_VERSION, instrument, tf, event: event.event, arm: event.arm, median_which: event.median_which }));
+        } else {
+          const sent = await discord(`/channels/${channelId}/messages`, botToken, {
+            method: "POST",
+            body: JSON.stringify(medianReclaimEmbed(payload, event, instrument)),
+          });
+          markMrSent(instrument, event);
+          routeResult = { event: event.event, timeframe: tf, channel: channelId, message_id: sent.id, status: "sent" };
+        }
+        await persistMedianReclaimEvent(payload, event, instrument, {
+          status: routeResult.status,
+          reason: routeResult.reason ?? null,
+          channel: routeResult.channel ?? null,
+          message_id: routeResult.message_id ?? null,
+        });
+        results.push(routeResult);
+      }
+      console.log(JSON.stringify({ type: "route_result", version: ROUTER_VERSION, schema: "median_reclaim", instrument, results }));
+      return json({ version: ROUTER_VERSION, schema: "median_reclaim", instrument, results }, results.some((r) => r.status === "unrouted") ? 207 : 200);
+    }
+
+    const channels = await discord(`/guilds/${GUILD_ID}/channels`, botToken);
+    const snowflakeInstrument = Boolean(SNOWFLAKE_CHANNELS[instrument]);
+    const category = channels.find((c: any) => c.type === 4 && String(c.name).toUpperCase().endsWith(`${instrument} ALERTS`));
+    if (!snowflakeInstrument && !category) return json({ error: "category_not_found", instrument }, 503);
+
+    const results = [];
+    for (const event of payload.events) {
+      const tf = timeframeKey(event.source_timeframe);
+      console.log(JSON.stringify({
+        type: "imbalance_event_received",
+        version: ROUTER_VERSION,
+        instrument,
+        event: event.event,
+        timeframe: tf,
+        has_origin_time: Number.isFinite(Number(event.origin_time)),
+        has_age: Boolean(event.age_text) || Number.isFinite(Number(event.age_ms)),
+        has_touch_price: Number.isFinite(Number(event.touch_price)),
+      }));
+      const validationError = validateUwEvent(event);
+      if (validationError) {
+        results.push({ event: event.event, timeframe: tf, status: "rejected", reason: validationError });
+        continue;
+      }
+
+      // Normalize uw_formed → uw_created before persist/route
+      normalizeCreateAlias(event);
+
+      let routeResult: {
+        event: any;
+        timeframe: string;
+        status: string;
+        reason?: string;
+        channel?: string;
+        message_id?: string;
+        available?: string[];
+        message?: unknown;
+      } | null = null;
+
+      // Creates: quiet path — persist only, never Discord
+      if (isCreateEvent(event)) {
+        routeResult = {
+          event: event.event,
+          timeframe: tf,
+          status: "persisted_only",
+          reason: "create_quiet_default",
+        };
+        await persistUwEvent(payload, event, instrument, tf, {
+          status: routeResult.status,
+          reason: routeResult.reason ?? null,
+          channel: null,
+          message_id: null,
+        });
+        results.push(routeResult);
+        continue;
+      }
+
+      // Taps: Discord first, then persist (persist errors must not block Discord)
+      const snowflakeId = SNOWFLAKE_CHANNELS[instrument]?.[tf];
+      if (snowflakeId) {
+        const sent = await discord(`/channels/${snowflakeId}/messages`, botToken, { method: "POST", body: JSON.stringify(embed(payload, event, instrument)) });
+        routeResult = { event: event.event, timeframe: tf, channel: snowflakeId, message_id: sent.id, status: "sent" };
+      } else if (tf === "h4") {
+        const dailyRenamed = category && channels.some((c: any) => c.type === 0 && c.parent_id === category.id && c.name === "Daily");
+        const leftover4h = category && channels.find((c: any) => c.type === 0 && c.parent_id === category.id && c.name === "4h-uw-taps");
+        if (!(dailyRenamed && leftover4h)) {
+          console.log(JSON.stringify({ type: "h4_unrouted", version: ROUTER_VERSION, instrument, reason: dailyRenamed ? "no_leftover_4h_room" : "h4_not_mapped_onto_daily_rooms" }));
+          routeResult = { event: event.event, timeframe: tf, status: "unrouted", reason: "h4_unmapped" };
+        } else {
+          const sent = await discord(`/channels/${leftover4h.id}/messages`, botToken, { method: "POST", body: JSON.stringify(embed(payload, event, instrument)) });
+          routeResult = { event: event.event, timeframe: tf, channel: leftover4h.name, message_id: sent.id, status: "sent" };
+        }
+      } else if (!UW_CHANNELS[tf]) {
+        routeResult = { event: event.event, timeframe: tf, status: "filtered", reason: "unsupported_timeframe" };
+      } else {
+        const channel = resolveNameMappedChannel(channels, category.id, tf);
+        if (!channel) {
+          const available = siblingNames(channels, category.id);
+          console.log(JSON.stringify({
+            type: "channel_unrouted",
+            version: ROUTER_VERSION,
+            instrument,
+            timeframe: tf,
+            wanted: tf === "d1" ? ["daily-uw-taps", "Daily", "4h-uw-taps"] : tf === "w1" ? ["weekly-uw-taps", "Weekly", "daily-uw-taps(if Daily/4h)"] : ["1h-uw-taps"],
+            available,
+          }));
+          routeResult = { event: event.event, timeframe: tf, status: "unrouted", reason: "channel_name_miss", available };
+        } else {
+          const sent = await discord(`/channels/${channel.id}/messages`, botToken, { method: "POST", body: JSON.stringify(embed(payload, event, instrument)) });
+          routeResult = { event: event.event, timeframe: tf, channel: channel.name, message_id: sent.id, status: "sent" };
+        }
+      }
+
+      if (routeResult) {
+        // Persist after Discord (or unrouted/filtered). Errors are logged inside persistUwEvent only.
+        await persistUwEvent(payload, event, instrument, tf, {
+          status: routeResult.status,
+          reason: routeResult.reason ?? null,
+          channel: routeResult.channel ?? null,
+          message_id: routeResult.message_id ?? null,
+        });
+        results.push(routeResult);
+      }
+    }
+    console.log(JSON.stringify({ type: "route_result", version: ROUTER_VERSION, instrument, results }));
+    return json({ version: ROUTER_VERSION, instrument, results }, results.some((r) => r.status === "unrouted") ? 207 : 200);
+  } catch (error) {
+    console.error("imbalance-alert-router", error instanceof Error ? error.message : String(error));
+    return json({ error: "internal_error" }, 500);
+  }
+});

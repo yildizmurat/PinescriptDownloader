@@ -1,0 +1,581 @@
+# bot.py
+# MT5 scalper orchestrator with:
+# - Live MT5 init/teardown
+# - Dynamic direction from midprice delta + strategies
+# - Dummy SL/TP parachute
+# - Pack creation and soft-TP auto-close
+# - Watchdog + reconnect + resync
+# - Metrics (PnL, duration, spread)
+# - Dash dashboard (decisions, packs, metrics)
+# - Stage 7 risk caps (packs, lots, drawdown)
+# - Netting-safe execution & IOC filling
+# - Manual trade follow-through (aggressive scalps after user entries)
+# - Cooldown/backoff on server rejections
+
+import argparse
+import time
+import threading
+import MetaTrader5 as mt5
+
+# ---------- Dash dashboard ----------
+import dash
+from dash import dcc, html, dash_table
+from dash.dependencies import Input, Output
+
+# Shared state for interface (simple in-memory store)
+decisions_feed = []  # list[dict]
+packs_data = []      # list[dict]
+metrics_summary = {} # dict
+
+app = dash.Dash(__name__)
+app.layout = html.Div([
+    html.H1("MT5 Scalper Bot Dashboard"),
+    html.Div([
+        html.H2("Decision feed"),
+        html.Ul(id="decisions-feed")
+    ], style={"marginBottom": "24px"}),
+    html.Div([
+        html.H2("Active packs"),
+        dash_table.DataTable(
+            id="packs-table",
+            columns=[
+                {"name": "Pack ID", "id": "pack_id"},
+                {"name": "Symbol", "id": "symbol"},
+                {"name": "Direction", "id": "direction"},
+                {"name": "Tickets", "id": "tickets"},
+                {"name": "Age (s)", "id": "age"},
+                {"name": "PnL ($)", "id": "pnl"},
+                {"name": "Status", "id": "status"},
+            ],
+            data=[],
+            page_size=10,
+            style_cell={"textAlign": "left", "padding": "6px"},
+            style_header={"fontWeight": "bold"}
+        )
+    ], style={"marginBottom": "24px"}),
+    html.Div([
+        html.H2("Metrics summary"),
+        html.Pre(id="metrics-summary", style={"whiteSpace": "pre-wrap"})
+    ]),
+    dcc.Interval(id="refresh-interval", interval=1000, n_intervals=0)
+])
+
+@app.callback(Output("decisions-feed", "children"), Input("refresh-interval", "n_intervals"))
+def update_decisions(_):
+    items = decisions_feed[-50:]
+    return [
+        html.Li(f"{d['time']} | {d['symbol']} | {d['strategy']} | {d['direction']} | conf={d['confidence']} | reason={d['reason']}")
+        for d in items
+    ]
+
+@app.callback(Output("packs-table", "data"), Input("refresh-interval", "n_intervals"))
+def update_packs(_):
+    return packs_data
+
+@app.callback(Output("metrics-summary", "children"), Input("refresh-interval", "n_intervals"))
+def update_metrics(_):
+    return str(metrics_summary)
+
+def run_dashboard():
+    app.run(debug=False, port=8050)
+
+
+# ---------- Bot dependencies ----------
+from mt5_io.connect import init_mt5, shutdown_mt5
+from core.config_loader import load_settings, load_symbols_json, resolve_watchlist
+from monitoring.logger import setup_logger
+from core.state_store import StateStore
+from signal_hub import momentum_scalp, pullback_scalp  # add your StructureScalp auto-loader separately
+from risk_engine.guards import can_trade_now
+from risk_engine.sizing import compute_lots_each
+from core.models import EntryPlan
+from mt5_io.symbols import fetch_symbol_constraints, fetch_tick, ensure_symbol_visible
+from mt5_io.account import get_account_snapshot
+from execution_engine.pack_manager import PackManager
+from execution_engine.soft_tp import soft_tp_loop
+from mt5_io.positions import get_positions_by_tickets
+from failsafe.watchdog import Watchdog
+from failsafe.dummy_stops import plan_dummy_stops
+from execution_engine.pack_resync import resync_packs
+from monitoring.metrics import MetricsCollector
+
+
+# ----- High-speed datarization hooks -----
+class Datarizer:
+    """
+    Lightweight hooks for per-tick snapshots and per-candle OHLC context.
+    Designed to feed advanced structure/order-block strategies without slowing decisions.
+    """
+    def __init__(self, store: StateStore, logger):
+        self.store = store
+        self.logger = logger
+
+    def cache_prev_mid(self, symbol: str, mid: float):
+        self.store.set(f"prev_mid_{symbol}", mid)
+
+    def get_prev_mid(self, symbol: str):
+        return self.store.get(f"prev_mid_{symbol}")
+
+    def on_tick(self, symbol: str, bid: float, ask: float, ts_ms: int):
+        mid = (bid + ask) / 2.0
+        prev_mid = self.get_prev_mid(symbol)
+        delta = 0.0 if prev_mid is None else (mid - prev_mid)
+        self.cache_prev_mid(symbol, mid)
+
+        key = f"tick_buf_{symbol}"
+        buf = self.store.get(key) or []
+        buf.append({"t": ts_ms, "bid": bid, "ask": ask, "mid": mid, "dmid": delta})
+        if len(buf) > 256:
+            buf.pop(0)
+        self.store.set(key, buf)
+        return delta, mid
+
+    def inject_candle_ohlc(self, symbol: str, timeframe: int = mt5.TIMEFRAME_M1, bars: int = 60):
+        rates = mt5.copy_rates_from_pos(symbol, timeframe, 0, bars)
+        if rates is None or len(rates) == 0:
+            return
+        ohlc = [{"t": r["time"], "o": r["open"], "h": r["high"], "l": r["low"], "c": r["close"]} for r in rates]
+        self.store.set(f"ohlc_{symbol}_{timeframe}", ohlc)
+
+    def get_context(self, symbol: str, timeframe: int = mt5.TIMEFRAME_M1):
+        ticks = self.store.get(f"tick_buf_{symbol}") or []
+        ohlc = self.store.get(f"ohlc_{symbol}_{timeframe}") or []
+        return {"ticks": ticks, "ohlc": ohlc}
+
+
+# ----- Execution helpers -----
+def order_check(request: dict) -> dict:
+    result = mt5.order_check(request)
+    if result is None:
+        return {"ok": False, "details": f"order_check failed: {mt5.last_error()}"}
+    retcode = getattr(result, "retcode", None)
+    comment = str(getattr(result, "comment", "")).lower()
+    ok_codes = {
+        getattr(mt5, "TRADE_RETCODE_DONE", -1),
+        getattr(mt5, "TRADE_RETCODE_PLACED", -1),
+        getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", -1),
+    }
+    ok = (retcode in ok_codes) or (retcode == 0) or ("done" in comment)
+    return {"ok": ok, "details": result}
+
+def order_send(request: dict) -> int:
+    result = mt5.order_send(request)
+    if result is None or result.retcode not in {
+        getattr(mt5, "TRADE_RETCODE_DONE", -1),
+        getattr(mt5, "TRADE_RETCODE_PLACED", -1),
+        getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", -1),
+    }:
+        raise RuntimeError(f"order_send failed: {result}")
+    return result.deal if getattr(result, "deal", 0) else getattr(result, "order", 0)
+
+def is_netting_account():
+    ti = mt5.terminal_info()
+    # If your MT5 environment exposes trade_mode: 0=demo, 1=real; hedging detection varies.
+    # Conservative default: treat as netting (single net position per symbol).
+    return True
+
+def live_positions_count(symbol: str) -> int:
+    pos = mt5.positions_get(symbol=symbol)
+    return 0 if pos is None else len(pos)
+
+
+# ----- Strategies loader -----
+def load_strategies():
+    # Extend to auto-load StructureScalp if present
+    return [momentum_scalp.StrategyImpl(), pullback_scalp.StrategyImpl()]
+
+
+# ----- Risk caps (Stage 7) -----
+def count_packs_symbol(pack_mgr: PackManager, symbol: str) -> int:
+    return sum(1 for p in pack_mgr.list_packs() if p.symbol == symbol)
+
+def count_packs_total(pack_mgr: PackManager) -> int:
+    return len(pack_mgr.list_packs())
+
+def total_lots_active(pack_mgr: PackManager) -> float:
+    total = 0.0
+    seen = set()
+    for pack in pack_mgr.list_packs():
+        for t in pack.ticket_ids:
+            if t in seen: 
+                continue
+            seen.add(t)
+        pos = get_positions_by_tickets(list(seen))
+        for p in pos:
+            total += float(getattr(p, "volume", 0.0))
+    return total
+
+def current_drawdown_percent(balance: float, equity: float) -> float:
+    if balance <= 0:
+        return 0.0
+    return max(0.0, (balance - equity) / balance * 100.0)
+
+
+# ----- Request builder -----
+def build_requests(entry_plan: EntryPlan, constraints, price_buy: float, price_sell: float):
+    type_map = {"buy": mt5.ORDER_TYPE_BUY, "sell": mt5.ORDER_TYPE_SELL}
+    reqs = []
+    for _ in range(entry_plan.count):
+        is_buy = entry_plan.direction == "buy"
+        price = price_buy if is_buy else price_sell
+        req = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": entry_plan.symbol,
+            "type": type_map[entry_plan.direction],
+            "volume": entry_plan.lots_each,
+            "price": price,
+            "deviation": 10,
+            "magic": 0,
+            "comment": "mt5_scalper_bot",
+            "type_filling": mt5.ORDER_FILLING_IOC,  # IOC for fast-moving scalps
+            "type_time": mt5.ORDER_TIME_GTC,
+        }
+        if entry_plan.use_dummy_sl_tp and constraints.point > 0:
+            pt = constraints.point
+            if is_buy:
+                req["sl"] = price - entry_plan.dummy_sl_points * pt
+                req["tp"] = price + entry_plan.dummy_tp_points * pt
+            else:
+                req["sl"] = price + entry_plan.dummy_sl_points * pt
+                req["tp"] = price - entry_plan.dummy_tp_points * pt
+        reqs.append(req)
+    return reqs
+
+
+# ----- Manual trade follow-through -----
+def detect_user_positions(symbols: list, bot_comment: str = "mt5_scalper_bot") -> dict:
+    """
+    Returns a map symbol -> {'buy': volume, 'sell': volume} for positions
+    NOT created by this bot (comment differs), to treat as user entries.
+    """
+    user_map = {s: {"buy": 0.0, "sell": 0.0} for s in symbols}
+    pos = mt5.positions_get()
+    if pos is None:
+        return user_map
+    for p in pos:
+        s = getattr(p, "symbol", "")
+        if s not in user_map:
+            continue
+        comment = str(getattr(p, "comment", "") or "")
+        volume = float(getattr(p, "volume", 0.0))
+        ptype = int(getattr(p, "type", 0))  # 0 buy, 1 sell
+        # Treat positions without our comment as user entries
+        if bot_comment not in comment:
+            if ptype == mt5.POSITION_TYPE_BUY:
+                user_map[s]["buy"] += volume
+            elif ptype == mt5.POSITION_TYPE_SELL:
+                user_map[s]["sell"] += volume
+    return user_map
+
+
+# ----- Main orchestrator -----
+def main(cli_watchlist=None, terminal_path=None, login=None, password=None, server=None):
+    settings = load_settings()
+    logger = setup_logger(settings["monitoring"]["log_level"])
+    store = StateStore()
+    pack_mgr = PackManager(store, logger)
+    watchdog = Watchdog(logger)
+    metrics = MetricsCollector()
+    datarizer = Datarizer(store, logger)
+
+    # Initialize MT5
+    init_mt5(terminal_path=terminal_path, login=login, password=password, server=server)
+    try:
+        symbols_json = load_symbols_json()
+        watchlist = resolve_watchlist(settings, symbols_json, cli_watchlist)
+        # NOTE: To trade more than EURUSD/XAUUSD, add symbols in settings.yaml or pass via --symbols
+        logger.info(f"Mode: {settings['mode']}, Watchlist: {watchlist}")
+
+        account = get_account_snapshot()
+        logger.info(f"Account: balance={account.balance:.2f} equity={account.equity:.2f} "
+                    f"margin_level={account.margin_level:.1f}% trade_allowed={account.trade_allowed}")
+
+        strategies = load_strategies()
+        logger.info(f"Loaded strategies: {[s.name for s in strategies]}")
+
+        # Preload candle context for each symbol
+        for sym in watchlist:
+            datarizer.inject_candle_ohlc(sym, timeframe=mt5.TIMEFRAME_M1, bars=60)
+
+        # Manual trade detection (user entries)
+        user_positions = detect_user_positions(watchlist)
+
+        # Ensure terminal alive
+        watchdog.ensure_alive()
+        if watchdog.frozen:
+            logger.warning("Watchdog frozen; skipping entry phase.")
+        else:
+            ts_ms = int(time.time() * 1000)
+            for sym in watchlist:
+                ensure_symbol_visible(sym)
+
+                # Cooldown after server rejection
+                cool = store.get(f"cooldown_{sym}")
+                if cool and cool > int(time.time() * 1000):
+                    logger.info(f"{sym} in cooldown due to recent server rejection.")
+                    continue
+
+                constraints = fetch_symbol_constraints(sym)
+                tick = fetch_tick(sym)
+                bid, ask = tick["bid"], tick["ask"]
+                delta, mid = datarizer.on_tick(sym, bid, ask, ts_ms)
+                spread_pts = abs(ask - bid) / constraints.point if constraints.point else 0.0
+
+                ok, reason = can_trade_now(
+                    account, constraints,
+                    settings["account"]["margin_level_floor"],
+                    settings["symbols"]["max_spread_points"]
+                )
+
+                decisions_feed.append({
+                    "time": time.strftime("%H:%M:%S"),
+                    "symbol": sym,
+                    "strategy": "Orchestrator",
+                    "direction": "buy" if delta >= 0 else "sell",
+                    "confidence": round(min(0.99, abs(delta) / (mid if mid else 1.0)), 2),
+                    "reason": f"spread={spread_pts:.1f}, margin_ok={ok}"
+                })
+
+                if not ok:
+                    logger.warning(f"{sym} skipped: {reason} | spread_pts={spread_pts:.1f}")
+                    continue
+
+                # Exposure caps
+                max_per_symbol = settings["risk"]["max_packs_per_symbol"]
+                max_total_packs = settings["risk"]["max_total_packs"]
+                max_total_lots = settings["risk"]["max_total_lots"]
+                max_dd_pct = settings["risk"]["max_drawdown_percent"]
+
+                if count_packs_symbol(pack_mgr, sym) >= max_per_symbol:
+                    logger.warning(f"{sym} skipped: max packs per symbol reached ({max_per_symbol})")
+                    decisions_feed.append({
+                        "time": time.strftime("%H:%M:%S"), "symbol": sym,
+                        "strategy": "RiskCaps", "direction": "-", "confidence": 0.0,
+                        "reason": f"max_packs_per_symbol={max_per_symbol}"
+                    })
+                    continue
+
+                if count_packs_total(pack_mgr) >= max_total_packs:
+                    logger.warning(f"Skipped: max total packs reached ({max_total_packs})")
+                    decisions_feed.append({
+                        "time": time.strftime("%H:%M:%S"), "symbol": sym,
+                        "strategy": "RiskCaps", "direction": "-", "confidence": 0.0,
+                        "reason": f"max_total_packs={max_total_packs}"
+                    })
+                    continue
+
+                dd = current_drawdown_percent(account.balance, account.equity)
+                if dd > max_dd_pct:
+                    logger.warning(f"Skipped: drawdown {dd:.1f}% exceeds limit ({max_dd_pct}%)")
+                    decisions_feed.append({
+                        "time": time.strftime("%H:%M:%S"), "symbol": sym,
+                        "strategy": "RiskCaps", "direction": "-", "confidence": 0.0,
+                        "reason": f"drawdown={dd:.1f}%>limit"
+                    })
+                    continue
+
+                # Market data with context
+                ctx = datarizer.get_context(sym, timeframe=mt5.TIMEFRAME_M1)
+                md = {
+                    "symbol": sym,
+                    "tick_delta": delta,
+                    "trend_dir": "buy" if delta >= 0 else "sell",
+                    "soft_tp_points": settings["symbols"]["soft_tp_points"],
+                    "price": ask,
+                    "context": ctx,
+                    "account": account,
+                }
+
+                # Determine entry count: netting-safe
+                # Base on strategy entry_mode, but clamp to 1 on netting
+                base_burst = settings["execution"]["max_burst_count"]
+                # If user has a manual position on this symbol, allow aggressive follow-through
+                user_buy_vol = user_positions.get(sym, {}).get("buy", 0.0)
+                user_sell_vol = user_positions.get(sym, {}).get("sell", 0.0)
+                user_bias = "buy" if user_buy_vol > user_sell_vol else ("sell" if user_sell_vol > user_buy_vol else None)
+                aggressive_follow = user_bias is not None and (user_buy_vol + user_sell_vol) > 0.0
+
+                for strat in strategies:
+                    decision = strat.decide(md, {"account": account})
+
+                    # If there's a user bias, nudge decision toward it
+                    if aggressive_follow and user_bias:
+                        decision.direction = user_bias
+                        # push confidence up slightly to trigger entries
+                        if hasattr(decision, "confidence"):
+                            decision.confidence = min(0.99, max(decision.confidence, 0.7))
+
+                    # Risk per pack
+                    risk_dollars = account.balance * (settings["account"]["risk_percent_per_pack"] / 100.0)
+                    base_sl_points = settings["symbols"]["default_sl_points"]
+                    sl_points, tp_points = plan_dummy_stops(decision.direction, base_sl_points, constraints, spread_pts)
+
+                    # Entry count logic
+                    count = base_burst if decision.entry_mode == "burst" else 1
+                    if is_netting_account():
+                        count = 1  # netting cannot stack multiple net positions
+
+                    # If user manually entered, allow quick sequential adds (but still respect caps)
+                    if aggressive_follow and not is_netting_account():
+                        count = min(count + 1, base_burst)
+
+                    lots_each = compute_lots_each(constraints, risk_dollars, sl_points, count)
+                    if lots_each <= 0.0:
+                        logger.warning(f"{sym} skipped: computed lots_each=0.0 (balance too small or sl too large)")
+                        continue
+
+                    planned_total_lots = total_lots_active(pack_mgr) + (lots_each * count)
+                    if planned_total_lots > max_total_lots:
+                        logger.warning(f"Skipped: max total lots exceeded ({planned_total_lots:.2f} > {max_total_lots})")
+                        decisions_feed.append({
+                            "time": time.strftime("%H:%M:%S"), "symbol": sym,
+                            "strategy": "RiskCaps", "direction": "-", "confidence": 0.0,
+                            "reason": f"planned_lots={planned_total_lots:.2f}>cap"
+                        })
+                        continue
+
+                    # Broker positions cap guard (netting default 1)
+                    max_positions_per_symbol = settings["risk"].get("max_positions_per_symbol", 1 if is_netting_account() else 3)
+                    if live_positions_count(sym) >= max_positions_per_symbol:
+                        logger.warning(f"{sym} skipped: broker/account position cap reached ({max_positions_per_symbol})")
+                        decisions_feed.append({
+                            "time": time.strftime("%H:%M:%S"), "symbol": sym,
+                            "strategy": "RiskCaps", "direction": "-", "confidence": 0.0,
+                            "reason": f"positions_cap={max_positions_per_symbol}"
+                        })
+                        continue
+
+                    entry_plan = EntryPlan(
+                        symbol=sym,
+                        direction=decision.direction,
+                        lots_each=lots_each,
+                        count=count,
+                        use_dummy_sl_tp=settings["failsafe"]["use_dummy_sl_tp"],
+                        dummy_sl_points=sl_points,
+                        dummy_tp_points=tp_points,
+                    )
+                    requests = build_requests(entry_plan, constraints, price_buy=ask, price_sell=bid)
+
+                    decisions_feed.append({
+                        "time": time.strftime("%H:%M:%S"),
+                        "symbol": sym,
+                        "strategy": strat.name,
+                        "direction": entry_plan.direction,
+                        "confidence": round(getattr(decision, "confidence", 0.5), 2),
+                        "reason": f"entry_mode={decision.entry_mode} soft_tp={decision.soft_tp_points} "
+                                  f"lots_each={lots_each:.2f} count={count} user_follow={aggressive_follow}"
+                    })
+
+                    if settings["mode"] == "dry_run":
+                        for req in requests:
+                            logger.info(
+                                f"[DRY-RUN] {strat.name} | {sym} | dir={entry_plan.direction} "
+                                f"vol={req['volume']} price={req['price']:.{constraints.digits}f} "
+                                f"SL={req.get('sl','-')} TP={req.get('tp','-')} spread_pts={spread_pts:.1f}"
+                            )
+                        continue
+
+                    tickets = []
+                    for req in requests:
+                        chk = order_check(req)
+                        if not chk.get("ok"):
+                            logger.warning(f"{sym} order_check failed: {chk['details']}")
+                            time.sleep(0.2)  # short backoff
+                            # Cooldown symbol to avoid server hammer
+                            store.set(f"cooldown_{sym}", int(time.time() * 1000) + 10_000)
+                            break
+                        try:
+                            ticket = order_send(req)
+                            tickets.append(ticket)
+                            logger.info(
+                                f"[LIVE] {strat.name} | {sym} ticket={ticket} dir={entry_plan.direction} "
+                                f"vol={req['volume']} price={req['price']:.{constraints.digits}f} "
+                                f"SL={req.get('sl','-')} TP={req.get('tp','-')}"
+                            )
+                        except Exception as e:
+                            logger.error(f"{sym} order_send error: {e}")
+                            time.sleep(0.2)
+                            store.set(f"cooldown_{sym}", int(time.time() * 1000) + 10_000)
+                            break
+
+                    if tickets:
+                        metrics.record_entry(strat.name, sym, spread_pts)
+                        soft_timeout_sec = 15 if entry_plan.dummy_tp_points <= 50 else 30
+                        pack = pack_mgr.create_pack(
+                            symbol=sym,
+                            direction=entry_plan.direction,
+                            ticket_ids=tickets,
+                            soft_tp_points=entry_plan.dummy_tp_points,
+                            soft_timeout_sec=soft_timeout_sec,
+                        )
+                        packs_data.append({
+                            "pack_id": pack.pack_id,
+                            "symbol": pack.symbol,
+                            "direction": pack.direction,
+                            "tickets": pack.ticket_ids,
+                            "age": 0,
+                            "pnl": 0.0,
+                            "status": "active"
+                        })
+
+        # MANAGEMENT PHASE
+        iterations = 300  # ~5 min demo; extend for daemon
+        sleep_ms = 1000
+        for _ in range(iterations):
+            watchdog.ensure_alive()
+            if watchdog.frozen:
+                resync_packs(pack_mgr, logger)
+
+            packs = pack_mgr.list_packs()
+            if not packs:
+                logger.info("No active packs to manage.")
+                metrics_summary = metrics.summary()
+                time.sleep(sleep_ms / 1000.0)
+                continue
+
+            now_ms = int(time.time() * 1000)
+            for p in packs:
+                for ui in packs_data:
+                    if ui["pack_id"] == p.pack_id:
+                        ui["age"] = int((now_ms - p.open_time_ms) / 1000)
+
+            for action, pack_id, pnl in soft_tp_loop(packs, logger, min_positive=0.01, extend_if_momentum=False):
+                if action in ("closed", "remove"):
+                    pack = pack_mgr.get_pack(pack_id)
+                    if pack:
+                        duration_sec = int((time.time()*1000 - pack.open_time_ms)/1000)
+                        metrics.record_close(strategy_name=pack.symbol, pnl=pnl, duration_sec=duration_sec)
+                    pack_mgr.remove_pack(pack_id)
+                    for ui in packs_data:
+                        if ui["pack_id"] == pack_id:
+                            ui["status"] = "closed" if action == "closed" else "removed"
+                            ui["pnl"] = round(pnl, 2)
+
+            metrics_summary = metrics.summary()
+            time.sleep(sleep_ms / 1000.0)
+
+        metrics_summary = metrics.summary()
+
+    finally:
+        shutdown_mt5()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--symbols", nargs="*", help="Override watchlist (e.g., EURUSD XAUUSD USDJPY GBPUSD)")
+    parser.add_argument("--terminal_path", help="Path to terminal64.exe (optional)")
+    parser.add_argument("--login", type=int, help="Account login (optional)")
+    parser.add_argument("--password", help="Account password (optional)")
+    parser.add_argument("--server", help="Broker server name (optional)")
+    args = parser.parse_args()
+
+    # Start dashboard first
+    threading.Thread(target=run_dashboard, daemon=True).start()
+
+    main(
+        cli_watchlist=args.symbols,
+        terminal_path=args.terminal_path,
+        login=args.login,
+        password=args.password,
+        server=args.server
+    )

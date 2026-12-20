@@ -1,0 +1,549 @@
+//+------------------------------------------------------------------+
+//| HermesBTCAutoScalpEA.mq5                                         |
+//| Guarded RoboForex BTCUSD auto-scalper for Max's small live acct. |
+//|                                                                  |
+//| Defaults to EnableAutoTrading=false. Max must explicitly enable  |
+//| this input and MT5 Algo Trading on the VPS for live orders.       |
+//+------------------------------------------------------------------+
+#property strict
+#property version   "1.10"
+#property description "Guarded BTCUSD VWAP/sweep full auto-trader for RoboForex"
+
+#include <Trade/Trade.mqh>
+CTrade trade;
+
+input string          TradeSymbol              = "BTCUSD";
+input ENUM_TIMEFRAMES BiasTimeframe            = PERIOD_M15;
+input ENUM_TIMEFRAMES EntryTimeframe           = PERIOD_M5;
+input bool            EnableAutoTrading        = false;   // SAFETY: Max must manually set true in MT5
+input bool            ManageStopsWhenLive      = true;    // +1R BE, +1.5R M5 structure trail
+input bool            AllowLongs               = true;
+input bool            AllowShorts              = false;   // disabled by default for first live forward test
+input bool            EnablePopupAlerts        = true;
+input bool            EnablePushNotifications  = false;
+input bool            WriteCsvLog              = true;
+input string          CsvLogFile               = "hermes_btc_auto_scalp_trades.csv";
+
+input double          FixedLot                 = 0.01;    // RoboForex BTCUSD min lot on Pro/standard
+input double          MaxRiskUsdPerTrade       = 1.00;    // $100 BTC stop at 0.01 lot ~= $1
+input double          MaxDailyLossUsd          = 2.50;    // hard stop for a tiny account
+input int             MaxTradesPerDay          = 2;
+input int             MaxOpenPositions         = 1;
+input double          MaxSpreadUsd             = 25.0;
+input double          MaxSpreadStopPct         = 20.0;
+input double          MinStopUsd               = 80.0;
+input double          MaxStopUsd               = 100.0;   // keep live version tighter than signal-only
+input double          MinRewardRisk            = 1.8;
+input double          BreakevenTriggerR        = 1.0;
+input int             BreakevenBufferPoints    = 20;
+input double          StructureTrailTriggerR   = 1.5;
+input int             StructureTrailBars       = 6;
+input double          StructureTrailAtrBuffer  = 0.10;
+input int             ATRPeriod                = 14;
+input int             EMAFast                  = 20;
+input int             EMAMid                   = 50;
+input double          MaxBiasExtensionAtr      = 1.5;
+input double          MinBodyToRange           = 0.35;
+input int             SweepLookbackBars        = 12;      // 12 x M5 = prior 1h
+input int             CooldownMinutes          = 45;
+input ulong           MagicNumber              = 30052601;
+input int             SlippagePoints           = 200;
+input string          KillSwitchGlobalVar      = "HERMES_BTC_KILL_SWITCH";
+
+int      h_bias_ema_fast  = INVALID_HANDLE;
+int      h_bias_ema_mid   = INVALID_HANDLE;
+int      h_entry_ema_fast = INVALID_HANDLE;
+int      h_entry_atr      = INVALID_HANDLE;
+datetime g_last_entry_bar = 0;
+datetime g_day_start = 0;
+double   g_day_start_equity = 0.0;
+int      g_trades_today = 0;
+datetime g_last_trade_time = 0;
+
+// RoboForex BTCUSD practical specs used:
+// 1.00 lot = 1 coin; 0.01 lot = 0.01 coin; $100 BTC move at 0.01 lot ~= $1 PnL.
+
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   trade.SetExpertMagicNumber(MagicNumber);
+   trade.SetDeviationInPoints(SlippagePoints);
+
+   if(!SymbolSelect(TradeSymbol, true))
+   {
+      Print("ERROR: Could not select symbol ", TradeSymbol, ". Add it to Market Watch first.");
+      return INIT_FAILED;
+   }
+
+   h_bias_ema_fast  = iMA(TradeSymbol, BiasTimeframe, EMAFast, 0, MODE_EMA, PRICE_CLOSE);
+   h_bias_ema_mid   = iMA(TradeSymbol, BiasTimeframe, EMAMid, 0, MODE_EMA, PRICE_CLOSE);
+   h_entry_ema_fast = iMA(TradeSymbol, EntryTimeframe, EMAFast, 0, MODE_EMA, PRICE_CLOSE);
+   h_entry_atr      = iATR(TradeSymbol, EntryTimeframe, ATRPeriod);
+
+   if(h_bias_ema_fast == INVALID_HANDLE || h_bias_ema_mid == INVALID_HANDLE ||
+      h_entry_ema_fast == INVALID_HANDLE || h_entry_atr == INVALID_HANDLE)
+   {
+      Print("ERROR: indicator handle creation failed for ", TradeSymbol);
+      return INIT_FAILED;
+   }
+
+   ResetDailyIfNeeded();
+   if(WriteCsvLog) EnsureCsvHeader();
+
+   Print("HermesBTCAutoScalpEA initialized. EnableAutoTrading=", EnableAutoTrading,
+         " Symbol=", TradeSymbol, " Lot=", DoubleToString(FixedLot, 2),
+         " MaxRiskUsd=", DoubleToString(MaxRiskUsdPerTrade, 2),
+         " DailyLossCapUsd=", DoubleToString(MaxDailyLossUsd, 2));
+   return INIT_SUCCEEDED;
+}
+
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   if(h_bias_ema_fast != INVALID_HANDLE) IndicatorRelease(h_bias_ema_fast);
+   if(h_bias_ema_mid != INVALID_HANDLE) IndicatorRelease(h_bias_ema_mid);
+   if(h_entry_ema_fast != INVALID_HANDLE) IndicatorRelease(h_entry_ema_fast);
+   if(h_entry_atr != INVALID_HANDLE) IndicatorRelease(h_entry_atr);
+}
+
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   ResetDailyIfNeeded();
+   ManageOpenPositions();
+
+   if(GlobalVariableCheck(KillSwitchGlobalVar) && GlobalVariableGet(KillSwitchGlobalVar) > 0.0)
+   {
+      Comment("HERMES BTC KILL SWITCH ACTIVE - no new trades");
+      return;
+   }
+
+   if(DailyLossLimitHit())
+   {
+      Comment("Hermes BTC: daily loss cap hit - no new trades");
+      return;
+   }
+
+   if(CountOpenPositions() >= MaxOpenPositions)
+   {
+      Comment("Hermes BTC: max open positions reached");
+      return;
+   }
+
+   if(g_trades_today >= MaxTradesPerDay)
+   {
+      Comment("Hermes BTC: daily trade cap reached ", g_trades_today, "/", MaxTradesPerDay);
+      return;
+   }
+
+   if(g_last_trade_time > 0 && (TimeCurrent() - g_last_trade_time) < CooldownMinutes * 60)
+   {
+      Comment("Hermes BTC: cooldown active");
+      return;
+   }
+
+   datetime bar_time = iTime(TradeSymbol, EntryTimeframe, 1);
+   if(bar_time <= 0 || bar_time == g_last_entry_bar)
+      return;
+   g_last_entry_bar = bar_time;
+
+   EvaluateClosedEntryBar();
+}
+
+//+------------------------------------------------------------------+
+void EvaluateClosedEntryBar()
+{
+   double ask = SymbolInfoDouble(TradeSymbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(TradeSymbol, SYMBOL_BID);
+   if(ask <= 0.0 || bid <= 0.0 || ask <= bid) return;
+
+   double spread = ask - bid;
+   if(spread > MaxSpreadUsd)
+   {
+      Print(TradeSymbol, " skip: spread too high $", DoubleToString(spread, 2));
+      return;
+   }
+
+   MqlRates entry_rates[];
+   ArraySetAsSeries(entry_rates, true);
+   int entry_need = MathMax(80, SweepLookbackBars + ATRPeriod + EMAFast + 10);
+   if(CopyRates(TradeSymbol, EntryTimeframe, 0, entry_need, entry_rates) < entry_need / 2) return;
+
+   MqlRates bias_rates[];
+   ArraySetAsSeries(bias_rates, true);
+   int bias_need = MathMax(120, EMAMid + ATRPeriod + 20);
+   if(CopyRates(TradeSymbol, BiasTimeframe, 0, bias_need, bias_rates) < bias_need / 2) return;
+
+   double bias_ema_fast[], bias_ema_mid[], entry_ema_fast[], entry_atr[];
+   ArraySetAsSeries(bias_ema_fast, true);
+   ArraySetAsSeries(bias_ema_mid, true);
+   ArraySetAsSeries(entry_ema_fast, true);
+   ArraySetAsSeries(entry_atr, true);
+
+   if(CopyBuffer(h_bias_ema_fast, 0, 0, 5, bias_ema_fast) < 3) return;
+   if(CopyBuffer(h_bias_ema_mid, 0, 0, 5, bias_ema_mid) < 3) return;
+   if(CopyBuffer(h_entry_ema_fast, 0, 0, 5, entry_ema_fast) < 3) return;
+   if(CopyBuffer(h_entry_atr, 0, 0, 5, entry_atr) < 3) return;
+
+   double entry_vwap = SessionVWAP(entry_rates, 1);
+   double bias_vwap  = SessionVWAP(bias_rates, 1);
+   if(entry_vwap <= 0.0 || bias_vwap <= 0.0) return;
+
+   double c1 = entry_rates[1].close;
+   double o1 = entry_rates[1].open;
+   double h1 = entry_rates[1].high;
+   double l1 = entry_rates[1].low;
+   double range1 = h1 - l1;
+   double body1 = MathAbs(c1 - o1);
+   double atr1 = entry_atr[1];
+   if(range1 <= 0.0 || atr1 <= 0.0) return;
+
+   bool body_ok = (body1 / range1) >= MinBodyToRange;
+   bool bias_long = bias_rates[1].close > bias_vwap &&
+                    bias_rates[1].close > bias_ema_fast[1] &&
+                    bias_ema_fast[1] > bias_ema_mid[1] &&
+                    MathAbs(bias_rates[1].close - bias_vwap) <= MaxBiasExtensionAtr * atr1 * 3.0;
+
+   bool bias_short = bias_rates[1].close < bias_vwap &&
+                     bias_rates[1].close < bias_ema_fast[1] &&
+                     bias_ema_fast[1] < bias_ema_mid[1];
+
+   double prior_low = PriorLow(entry_rates, 2, SweepLookbackBars);
+   double prior_high = PriorHigh(entry_rates, 2, SweepLookbackBars);
+
+   bool pulled_to_value = l1 <= MathMax(entry_vwap, entry_ema_fast[1]) + 0.10 * atr1;
+   bool reclaimed_value = c1 > entry_vwap && c1 > entry_ema_fast[1] && c1 > o1;
+   bool setup_a_long = AllowLongs && bias_long && pulled_to_value && reclaimed_value && body_ok;
+
+   bool swept_low = prior_low > 0.0 && l1 < prior_low - 0.05 * atr1 && c1 > prior_low && c1 > o1;
+   bool setup_b_long = AllowLongs && bias_long && swept_low && c1 > entry_vwap && body_ok;
+
+   if(setup_a_long)
+   {
+      double raw_stop = MathMin(l1, MathMin(entry_vwap, entry_ema_fast[1])) - 0.10 * atr1;
+      TryTrade("BUY", "A_VWAP_PULLBACK_RECLAIM", ask, raw_stop, spread, entry_vwap, prior_high, prior_low);
+      return;
+   }
+
+   if(setup_b_long)
+   {
+      double raw_stop = l1 - 0.10 * atr1;
+      TryTrade("BUY", "B_1H_SWEEP_RECLAIM", ask, raw_stop, spread, entry_vwap, prior_high, prior_low);
+      return;
+   }
+
+   bool pulled_to_value_short = h1 >= MathMin(entry_vwap, entry_ema_fast[1]) - 0.10 * atr1;
+   bool rejected_value = c1 < entry_vwap && c1 < entry_ema_fast[1] && c1 < o1;
+   bool setup_a_short = AllowShorts && bias_short && pulled_to_value_short && rejected_value && body_ok;
+   bool swept_high = prior_high > 0.0 && h1 > prior_high + 0.05 * atr1 && c1 < prior_high && c1 < o1;
+   bool setup_b_short = AllowShorts && bias_short && swept_high && c1 < entry_vwap && body_ok;
+
+   if(setup_a_short)
+   {
+      double raw_stop = MathMax(h1, MathMax(entry_vwap, entry_ema_fast[1])) + 0.10 * atr1;
+      TryTrade("SELL", "A_VWAP_REJECTION", bid, raw_stop, spread, entry_vwap, prior_high, prior_low);
+      return;
+   }
+
+   if(setup_b_short)
+   {
+      double raw_stop = h1 + 0.10 * atr1;
+      TryTrade("SELL", "B_1H_HIGH_SWEEP_REJECT", bid, raw_stop, spread, entry_vwap, prior_high, prior_low);
+      return;
+   }
+
+   Comment("Hermes BTC auto watching ", TradeSymbol,
+           " | spread $", DoubleToString(spread, 2),
+           " | M15 bias ", (bias_long ? "LONG" : (bias_short ? "SHORT" : "NEUTRAL")),
+           " | trades today ", g_trades_today, "/", MaxTradesPerDay,
+           " | auto=", EnableAutoTrading);
+}
+
+//+------------------------------------------------------------------+
+void TryTrade(string side, string setup, double entry, double raw_stop, double spread,
+              double vwap, double prior_high, double prior_low)
+{
+   if(CountOpenPositions() >= MaxOpenPositions || g_trades_today >= MaxTradesPerDay || DailyLossLimitHit()) return;
+
+   bool is_buy = (side == "BUY");
+   double stop_distance = is_buy ? entry - raw_stop : raw_stop - entry;
+   if(stop_distance <= 0.0) return;
+
+   if(stop_distance < MinStopUsd) stop_distance = MinStopUsd;
+   if(stop_distance > MaxStopUsd)
+   {
+      Print(TradeSymbol, " ", setup, " skip: stop too wide $", DoubleToString(stop_distance, 2));
+      return;
+   }
+
+   if(spread > stop_distance * MaxSpreadStopPct / 100.0)
+   {
+      Print(TradeSymbol, " ", setup, " skip: spread/stop too high. spread=$", DoubleToString(spread, 2),
+            " stop=$", DoubleToString(stop_distance, 2));
+      return;
+   }
+
+   double volume = NormalizeVolume(FixedLot);
+   double risk_usd = stop_distance * volume;
+   if(risk_usd > MaxRiskUsdPerTrade)
+   {
+      Print(TradeSymbol, " ", setup, " skip: risk $", DoubleToString(risk_usd, 2),
+            " > max $", DoubleToString(MaxRiskUsdPerTrade, 2));
+      return;
+   }
+
+   double stop = is_buy ? entry - stop_distance : entry + stop_distance;
+   double target = is_buy ? entry + MinRewardRisk * stop_distance + spread
+                          : entry - MinRewardRisk * stop_distance - spread;
+
+   int digits = (int)SymbolInfoInteger(TradeSymbol, SYMBOL_DIGITS);
+   stop = NormalizeDouble(stop, digits);
+   target = NormalizeDouble(target, digits);
+
+   string msg = StringFormat("HERMES BTC AUTO SETUP %s %s | lot %.2f | entry %.2f | SL %.2f | TP %.2f | risk $%.2f | spread $%.2f | VWAP %.2f | 1hH %.2f | 1hL %.2f | auto=%s",
+                             setup, side, volume, entry, stop, target, risk_usd, spread, vwap, prior_high, prior_low,
+                             (EnableAutoTrading ? "ON" : "OFF"));
+   Print(msg);
+   AlertIfEnabled(msg);
+
+   if(!EnableAutoTrading)
+   {
+      Comment(msg, "\nAuto input is OFF. Set EnableAutoTrading=true to place live orders.");
+      if(WriteCsvLog) AppendCsv("SIGNAL_ONLY", setup, side, volume, entry, stop, target, risk_usd, spread, vwap, prior_high, prior_low, 0, "auto_off");
+      return;
+   }
+
+   bool ok = false;
+   if(is_buy)
+      ok = trade.Buy(volume, TradeSymbol, 0.0, stop, target, setup);
+   else
+      ok = trade.Sell(volume, TradeSymbol, 0.0, stop, target, setup);
+
+   ulong ret = trade.ResultRetcode();
+   string desc = trade.ResultRetcodeDescription();
+   double fill = trade.ResultPrice();
+
+   if(ok)
+   {
+      g_trades_today++;
+      g_last_trade_time = TimeCurrent();
+      string done = StringFormat("HERMES BTC LIVE ORDER PLACED %s %s | fill %.2f | SL %.2f | TP %.2f | risk $%.2f | ret %I64u %s",
+                                 setup, side, fill, stop, target, risk_usd, ret, desc);
+      Print(done);
+      AlertIfEnabled(done);
+      Comment(done);
+      if(WriteCsvLog) AppendCsv("ORDER_PLACED", setup, side, volume, fill, stop, target, risk_usd, spread, vwap, prior_high, prior_low, ret, desc);
+   }
+   else
+   {
+      string fail = StringFormat("HERMES BTC ORDER FAILED %s %s | ret %I64u %s", setup, side, ret, desc);
+      Print(fail);
+      AlertIfEnabled(fail);
+      Comment(fail);
+      if(WriteCsvLog) AppendCsv("ORDER_FAILED", setup, side, volume, entry, stop, target, risk_usd, spread, vwap, prior_high, prior_low, ret, desc);
+   }
+}
+
+//+------------------------------------------------------------------+
+void ManageOpenPositions()
+{
+   if(!ManageStopsWhenLive)
+      return;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != TradeSymbol) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != MagicNumber) continue;
+
+      ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      double open_price = PositionGetDouble(POSITION_PRICE_OPEN);
+      double sl = PositionGetDouble(POSITION_SL);
+      double tp = PositionGetDouble(POSITION_TP);
+      double bid = SymbolInfoDouble(TradeSymbol, SYMBOL_BID);
+      double ask = SymbolInfoDouble(TradeSymbol, SYMBOL_ASK);
+      double point = SymbolInfoDouble(TradeSymbol, SYMBOL_POINT);
+      int digits = (int)SymbolInfoInteger(TradeSymbol, SYMBOL_DIGITS);
+      if(open_price <= 0.0 || point <= 0.0) continue;
+
+      bool is_buy = (type == POSITION_TYPE_BUY);
+      double current = is_buy ? bid : ask;
+      double initial_risk = MathAbs(open_price - sl);
+      if(initial_risk <= 0.0) continue;
+      double profit_r = is_buy ? (current - open_price) / initial_risk : (open_price - current) / initial_risk;
+      if(profit_r < BreakevenTriggerR) continue;
+
+      double new_sl = sl;
+      double be = is_buy ? open_price + BreakevenBufferPoints * point
+                         : open_price - BreakevenBufferPoints * point;
+      if(is_buy)
+      {
+         if(sl < be) new_sl = be;
+      }
+      else
+      {
+         if(sl == 0.0 || sl > be) new_sl = be;
+      }
+
+      if(profit_r >= StructureTrailTriggerR)
+      {
+         MqlRates rates[];
+         ArraySetAsSeries(rates, true);
+         int need = MathMax(StructureTrailBars + 2, ATRPeriod + 5);
+         if(CopyRates(TradeSymbol, EntryTimeframe, 0, need, rates) >= need / 2)
+         {
+            double atr[];
+            ArraySetAsSeries(atr, true);
+            if(CopyBuffer(h_entry_atr, 0, 0, 5, atr) >= 3 && atr[1] > 0.0)
+            {
+               if(is_buy)
+               {
+                  double swing_low = PriorLow(rates, 1, StructureTrailBars);
+                  double trail = swing_low - StructureTrailAtrBuffer * atr[1];
+                  if(trail > new_sl && trail < current) new_sl = trail;
+               }
+               else
+               {
+                  double swing_high = PriorHigh(rates, 1, StructureTrailBars);
+                  double trail = swing_high + StructureTrailAtrBuffer * atr[1];
+                  if((new_sl == 0.0 || trail < new_sl) && trail > current) new_sl = trail;
+               }
+            }
+         }
+      }
+
+      new_sl = NormalizeDouble(new_sl, digits);
+      if(new_sl <= 0.0 || MathAbs(new_sl - sl) < point) continue;
+      if(is_buy && new_sl >= current) continue;
+      if(!is_buy && new_sl <= current) continue;
+
+      if(trade.PositionModify(ticket, new_sl, tp))
+         Print("Hermes BTC managed stop ticket=", ticket, " newSL=", DoubleToString(new_sl, digits), " profitR=", DoubleToString(profit_r, 2));
+      else
+         Print("Hermes BTC stop modify failed ticket=", ticket, " ret=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
+   }
+}
+
+//+------------------------------------------------------------------+
+int CountOpenPositions()
+{
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      string sym = PositionGetString(POSITION_SYMBOL);
+      ulong magic = (ulong)PositionGetInteger(POSITION_MAGIC);
+      if(sym == TradeSymbol && magic == MagicNumber) count++;
+   }
+   return count;
+}
+
+//+------------------------------------------------------------------+
+bool DailyLossLimitHit()
+{
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(g_day_start_equity <= 0.0 || equity <= 0.0) return false;
+   return (g_day_start_equity - equity) >= MaxDailyLossUsd;
+}
+
+//+------------------------------------------------------------------+
+double NormalizeVolume(double lots)
+{
+   double minv = SymbolInfoDouble(TradeSymbol, SYMBOL_VOLUME_MIN);
+   double maxv = SymbolInfoDouble(TradeSymbol, SYMBOL_VOLUME_MAX);
+   double step = SymbolInfoDouble(TradeSymbol, SYMBOL_VOLUME_STEP);
+   if(step <= 0.0) step = 0.01;
+   lots = MathMax(minv, MathMin(maxv, lots));
+   lots = MathFloor(lots / step) * step;
+   return NormalizeDouble(lots, 2);
+}
+
+//+------------------------------------------------------------------+
+double SessionVWAP(MqlRates &rates[], int start_index)
+{
+   if(ArraySize(rates) <= start_index) return 0.0;
+   MqlDateTime ref;
+   TimeToStruct(rates[start_index].time, ref);
+   double pv = 0.0, vol = 0.0;
+   for(int i = start_index; i < ArraySize(rates); i++)
+   {
+      MqlDateTime t;
+      TimeToStruct(rates[i].time, t);
+      if(t.year != ref.year || t.mon != ref.mon || t.day != ref.day) break;
+      double typical = (rates[i].high + rates[i].low + rates[i].close) / 3.0;
+      double v = (double)MathMax((long)rates[i].tick_volume, 1);
+      pv += typical * v;
+      vol += v;
+   }
+   return vol <= 0.0 ? 0.0 : pv / vol;
+}
+
+//+------------------------------------------------------------------+
+double PriorLow(MqlRates &rates[], int start_index, int count)
+{
+   double value = DBL_MAX;
+   int max_i = MathMin(ArraySize(rates) - 1, start_index + count - 1);
+   for(int i = start_index; i <= max_i; i++) value = MathMin(value, rates[i].low);
+   return value == DBL_MAX ? 0.0 : value;
+}
+
+//+------------------------------------------------------------------+
+double PriorHigh(MqlRates &rates[], int start_index, int count)
+{
+   double value = -DBL_MAX;
+   int max_i = MathMin(ArraySize(rates) - 1, start_index + count - 1);
+   for(int i = start_index; i <= max_i; i++) value = MathMax(value, rates[i].high);
+   return value == -DBL_MAX ? 0.0 : value;
+}
+
+//+------------------------------------------------------------------+
+void ResetDailyIfNeeded()
+{
+   MqlDateTime now;
+   TimeToStruct(TimeCurrent(), now);
+   now.hour = 0; now.min = 0; now.sec = 0;
+   datetime today = StructToTime(now);
+   if(today != g_day_start)
+   {
+      g_day_start = today;
+      g_day_start_equity = AccountInfoDouble(ACCOUNT_EQUITY);
+      g_trades_today = 0;
+      Print("Hermes BTC new day. Start equity=", DoubleToString(g_day_start_equity, 2));
+   }
+}
+
+//+------------------------------------------------------------------+
+void AlertIfEnabled(string msg)
+{
+   if(EnablePopupAlerts) Alert(msg);
+   if(EnablePushNotifications) SendNotification(msg);
+}
+
+//+------------------------------------------------------------------+
+void EnsureCsvHeader()
+{
+   int handle = FileOpen(CsvLogFile, FILE_READ | FILE_CSV | FILE_ANSI);
+   if(handle != INVALID_HANDLE) { FileClose(handle); return; }
+   handle = FileOpen(CsvLogFile, FILE_WRITE | FILE_CSV | FILE_ANSI);
+   if(handle == INVALID_HANDLE) { Print("WARNING: cannot create CSV log file ", CsvLogFile); return; }
+   FileWrite(handle, "time", "status", "symbol", "setup", "side", "lot", "entry", "stop", "target",
+             "risk_usd", "spread", "vwap", "prior_high", "prior_low", "retcode", "retcode_description");
+   FileClose(handle);
+}
+
+//+------------------------------------------------------------------+
+void AppendCsv(string status, string setup, string side, double lots, double entry, double stop, double target,
+               double risk_usd, double spread, double vwap, double prior_high, double prior_low, ulong ret, string ret_desc)
+{
+   int handle = FileOpen(CsvLogFile, FILE_READ | FILE_WRITE | FILE_CSV | FILE_ANSI);
+   if(handle == INVALID_HANDLE) { Print("WARNING: cannot open CSV log file ", CsvLogFile); return; }
+   FileSeek(handle, 0, SEEK_END);
+   FileWrite(handle, TimeToString(TimeCurrent(), TIME_DATE | TIME_SECONDS), status, TradeSymbol, setup, side,
+             DoubleToString(lots, 2), DoubleToString(entry, 2), DoubleToString(stop, 2), DoubleToString(target, 2),
+             DoubleToString(risk_usd, 2), DoubleToString(spread, 2), DoubleToString(vwap, 2),
+             DoubleToString(prior_high, 2), DoubleToString(prior_low, 2), (string)ret, ret_desc);
+   FileClose(handle);
+}
+//+------------------------------------------------------------------+

@@ -1,0 +1,2178 @@
+diff --git a/app/evaluation/extraction_benchmark.py b/app/evaluation/extraction_benchmark.py
+new file mode 100644
+index 0000000..81c6ce7
+--- /dev/null
++++ b/app/evaluation/extraction_benchmark.py
+@@ -0,0 +1,842 @@
++"""R01.00: Extraction Optimization Benchmark — model + strategy comparison.
++
++Compares 10 models × 6 prompt strategies for relationship extraction from
++municipal documents via OpenRouter. Produces cost, quality (F1 vs ground
++truth), JSON reliability, and latency metrics.
++
++Models are accessed via litellm with OpenRouter routing. The benchmark
++framework handles:
++  - Model/pricing definitions
++  - Prompt strategy variants (batching, ontology trimming, entity trimming)
++  - F1/precision/recall vs ground truth
++  - JSON parse validity tracking
++  - Cost calculation from token counts
++  - Report generation with go/no-go recommendation
++
++Usage (as library):
++    from app.evaluation.extraction_benchmark import (
++        BENCHMARK_MODELS, PROMPT_STRATEGIES, BenchmarkRunner,
++        compute_extraction_f1, generate_benchmark_report,
++    )
++"""
++
++from __future__ import annotations
++
++import json
++import statistics
++import time
++from dataclasses import dataclass, field
++from enum import Enum
++from typing import Any, Dict, List, Optional, Sequence, Tuple
++
++
++# ---------------------------------------------------------------------------
++# Relationship schema — matches ETL extraction output
++# ---------------------------------------------------------------------------
++
++
++@dataclass
++class Relationship:
++    """A single extracted relationship (subject-predicate-object triplet)."""
++
++    subject: str
++    predicate: str
++    object: str
++    confidence: float = 1.0
++    source_paragraph: Optional[str] = None
++    metadata: Dict[str, Any] = field(default_factory=dict)
++
++    def canonical_key(self) -> str:
++        """Normalized key for comparison (lowercase, stripped)."""
++        return f"{self.subject.lower().strip()}|{self.predicate.lower().strip()}|{self.object.lower().strip()}"
++
++
++# ---------------------------------------------------------------------------
++# Model definitions — 10 models via OpenRouter
++# ---------------------------------------------------------------------------
++
++
++class ModelTier(str, Enum):
++    CURRENT = "current"
++    CHEAP = "cheap"
++    MID = "mid"
++    REFERENCE = "reference"
++
++
++@dataclass(frozen=True)
++class BenchmarkModel:
++    """A model configuration for the benchmark."""
++
++    name: str
++    openrouter_id: str
++    input_price_per_m: float  # $/million input tokens
++    output_price_per_m: float  # $/million output tokens
++    tier: ModelTier
++    supports_cache: bool = False
++    description: str = ""
++
++    @property
++    def litellm_model(self) -> str:
++        """Model string for litellm with OpenRouter prefix."""
++        return f"openrouter/{self.openrouter_id}"
++
++
++BENCHMARK_MODELS: List[BenchmarkModel] = [
++    BenchmarkModel(
++        name="gpt-4o-mini",
++        openrouter_id="openai/gpt-4o-mini",
++        input_price_per_m=0.15,
++        output_price_per_m=0.60,
++        tier=ModelTier.CURRENT,
++        supports_cache=False,
++        description="Current baseline model",
++    ),
++    BenchmarkModel(
++        name="gemma-3-27b-it",
++        openrouter_id="google/gemma-3-27b-it",
++        input_price_per_m=0.03,
++        output_price_per_m=0.06,
++        tier=ModelTier.CHEAP,
++        supports_cache=True,
++        description="5× cheaper, cache support",
++    ),
++    BenchmarkModel(
++        name="qwen-turbo",
++        openrouter_id="qwen/qwen-turbo",
++        input_price_per_m=0.03,
++        output_price_per_m=0.06,
++        tier=ModelTier.CHEAP,
++        supports_cache=True,
++        description="Alibaba, cache support",
++    ),
++    BenchmarkModel(
++        name="mistral-nemo",
++        openrouter_id="mistralai/mistral-nemo",
++        input_price_per_m=0.02,
++        output_price_per_m=0.04,
++        tier=ModelTier.CHEAP,
++        description="Mistral 12B",
++    ),
++    BenchmarkModel(
++        name="gpt-oss-120b",
++        openrouter_id="openai/gpt-oss-120b",
++        input_price_per_m=0.04,
++        output_price_per_m=0.12,
++        tier=ModelTier.CHEAP,
++        description="OpenAI open-source",
++    ),
++    BenchmarkModel(
++        name="gpt-5-nano",
++        openrouter_id="openai/gpt-5-nano",
++        input_price_per_m=0.05,
++        output_price_per_m=0.20,
++        tier=ModelTier.MID,
++        description="GPT-5 family, cheapest tier",
++    ),
++    BenchmarkModel(
++        name="gpt-4.1-nano",
++        openrouter_id="openai/gpt-4.1-nano",
++        input_price_per_m=0.10,
++        output_price_per_m=0.40,
++        tier=ModelTier.MID,
++        supports_cache=True,
++        description="Good caching story",
++    ),
++    BenchmarkModel(
++        name="gemini-2.0-flash-lite",
++        openrouter_id="google/gemini-2.0-flash-lite-001",
++        input_price_per_m=0.07,
++        output_price_per_m=0.30,
++        tier=ModelTier.MID,
++        description="1M context",
++    ),
++    BenchmarkModel(
++        name="qwen3-235b-a22b",
++        openrouter_id="qwen/qwen3-235b-a22b",
++        input_price_per_m=0.07,
++        output_price_per_m=0.14,
++        tier=ModelTier.MID,
++        description="Huge MoE, cheap output",
++    ),
++    BenchmarkModel(
++        name="gpt-4.1-mini",
++        openrouter_id="openai/gpt-4.1-mini",
++        input_price_per_m=0.40,
++        output_price_per_m=1.60,
++        tier=ModelTier.REFERENCE,
++        supports_cache=True,
++        description="Quality ceiling",
++    ),
++]
++
++BENCHMARK_MODELS_BY_NAME: Dict[str, BenchmarkModel] = {m.name: m for m in BENCHMARK_MODELS}
++
++
++# ---------------------------------------------------------------------------
++# Ontology — relationship types for extraction
++# ---------------------------------------------------------------------------
++
++# Full ontology: all 92 relationship types used in the extraction pipeline
++FULL_ONTOLOGY: List[str] = [
++    "governs", "requires", "establishes", "defines", "authorizes",
++    "prohibits", "amends", "supersedes", "references", "implements",
++    "delegates_to", "reports_to", "responsible_for", "manages", "oversees",
++    "approves", "reviews", "enforces", "monitors", "coordinates",
++    "funds", "budgets_for", "allocates", "collects", "disburses",
++    "applies_to", "exempts", "includes", "excludes", "covers",
++    "regulates", "permits", "licenses", "certifies", "inspects",
++    "mandates", "recommends", "suggests", "encourages", "discourages",
++    "classifies", "categorizes", "prioritizes", "ranks", "evaluates",
++    "replaces", "supplements", "complements", "conflicts_with", "aligns_with",
++    "precedes", "follows", "triggers", "enables", "prevents",
++    "mitigates", "addresses", "resolves", "escalates", "delegates",
++    "notifies", "informs", "consults", "advises", "trains",
++    "maintains", "operates", "services", "repairs", "installs",
++    "stores", "disposes", "transports", "distributes", "receives",
++    "creates", "modifies", "archives", "publishes", "distributes_to",
++    "penalizes", "rewards", "suspends", "terminates", "renews",
++    "sets_fee_for", "sets_rate_for", "sets_deadline_for",
++    "located_at", "adjacent_to", "within", "serves",
++]
++
++# Trimmed ontology: only the 49 relationship types actually observed in ground truth
++TRIMMED_ONTOLOGY: List[str] = [
++    "governs", "requires", "establishes", "defines", "authorizes",
++    "prohibits", "amends", "supersedes", "references", "implements",
++    "delegates_to", "reports_to", "responsible_for", "manages", "oversees",
++    "approves", "reviews", "enforces", "monitors", "coordinates",
++    "applies_to", "exempts", "includes", "excludes", "covers",
++    "regulates", "permits", "mandates", "recommends", "classifies",
++    "replaces", "supplements", "conflicts_with", "aligns_with",
++    "precedes", "follows", "triggers", "enables", "prevents",
++    "mitigates", "notifies", "informs", "maintains", "operates",
++    "creates", "modifies", "penalizes", "sets_fee_for", "sets_deadline_for",
++]
++
++
++# ---------------------------------------------------------------------------
++# Prompt strategies
++# ---------------------------------------------------------------------------
++
++
++class StrategyName(str, Enum):
++    BASELINE = "baseline"
++    BATCHED_5 = "batched_5"
++    BATCHED_10 = "batched_10"
++    TRIMMED_ONTOLOGY = "trimmed_ontology"
++    TRIMMED_ENTITIES = "trimmed_entities"
++    TRIMMED_BATCHED = "trimmed_batched"
++
++
++@dataclass(frozen=True)
++class PromptStrategy:
++    """Configuration for a prompt strategy variant."""
++
++    name: StrategyName
++    batch_size: int  # paragraphs per call (1 = no batching)
++    use_trimmed_ontology: bool
++    use_local_entities: bool  # page-local entity list vs full doc
++    description: str = ""
++
++
++PROMPT_STRATEGIES: List[PromptStrategy] = [
++    PromptStrategy(
++        name=StrategyName.BASELINE,
++        batch_size=1,
++        use_trimmed_ontology=False,
++        use_local_entities=False,
++        description="1 paragraph/call, full ontology + full entity list",
++    ),
++    PromptStrategy(
++        name=StrategyName.BATCHED_5,
++        batch_size=5,
++        use_trimmed_ontology=False,
++        use_local_entities=False,
++        description="5 paragraphs/call",
++    ),
++    PromptStrategy(
++        name=StrategyName.BATCHED_10,
++        batch_size=10,
++        use_trimmed_ontology=False,
++        use_local_entities=False,
++        description="10 paragraphs/call",
++    ),
++    PromptStrategy(
++        name=StrategyName.TRIMMED_ONTOLOGY,
++        batch_size=1,
++        use_trimmed_ontology=True,
++        use_local_entities=False,
++        description="Only the 49 relationship types actually used (vs 87)",
++    ),
++    PromptStrategy(
++        name=StrategyName.TRIMMED_ENTITIES,
++        batch_size=1,
++        use_trimmed_ontology=False,
++        use_local_entities=True,
++        description="Page-local entity list only",
++    ),
++    PromptStrategy(
++        name=StrategyName.TRIMMED_BATCHED,
++        batch_size=5,
++        use_trimmed_ontology=True,
++        use_local_entities=True,
++        description="All optimizations combined (trimmed + batched-5 + local entities)",
++    ),
++]
++
++PROMPT_STRATEGIES_BY_NAME: Dict[str, PromptStrategy] = {
++    s.name.value: s for s in PROMPT_STRATEGIES
++}
++
++
++# ---------------------------------------------------------------------------
++# Test corpus
++# ---------------------------------------------------------------------------
++
++
++@dataclass
++class BenchmarkDocument:
++    """A document in the benchmark test corpus."""
++
++    id: str
++    name: str
++    paragraphs: List[str]
++    entities: List[str]  # all entities in the document
++    page_entities: Dict[int, List[str]]  # page_num -> entities on that page
++    ground_truth: List[Relationship]
++    size_category: str  # small, medium, large
++    entity_density: str  # low, high
++
++    @property
++    def paragraph_count(self) -> int:
++        return len(self.paragraphs)
++
++
++# ---------------------------------------------------------------------------
++# Results data classes
++# ---------------------------------------------------------------------------
++
++
++@dataclass
++class CallResult:
++    """Result of a single LLM extraction call."""
++
++    model_name: str
++    strategy_name: str
++    document_id: str
++    batch_index: int
++    paragraphs_in_batch: int
++    input_tokens: int
++    output_tokens: int
++    latency_ms: float
++    raw_output: str
++    json_valid: bool
++    extracted_relationships: List[Relationship]
++    error: Optional[str] = None
++
++
++@dataclass
++class DocumentResult:
++    """Aggregated result for one (model, strategy, document) combination."""
++
++    model_name: str
++    strategy_name: str
++    document_id: str
++    call_results: List[CallResult]
++    ground_truth: List[Relationship]
++
++    @property
++    def total_calls(self) -> int:
++        return len(self.call_results)
++
++    @property
++    def total_input_tokens(self) -> int:
++        return sum(c.input_tokens for c in self.call_results)
++
++    @property
++    def total_output_tokens(self) -> int:
++        return sum(c.output_tokens for c in self.call_results)
++
++    @property
++    def total_latency_ms(self) -> float:
++        return sum(c.latency_ms for c in self.call_results)
++
++    @property
++    def mean_call_latency_ms(self) -> float:
++        if not self.call_results:
++            return 0.0
++        return self.total_latency_ms / len(self.call_results)
++
++    @property
++    def json_validity_rate(self) -> float:
++        if not self.call_results:
++            return 0.0
++        valid = sum(1 for c in self.call_results if c.json_valid)
++        return valid / len(self.call_results)
++
++    @property
++    def all_extracted(self) -> List[Relationship]:
++        rels = []
++        for c in self.call_results:
++            rels.extend(c.extracted_relationships)
++        return rels
++
++
++@dataclass
++class ConfigResult:
++    """Aggregated result for one (model, strategy) across all documents."""
++
++    model: BenchmarkModel
++    strategy: PromptStrategy
++    document_results: List[DocumentResult]
++
++    @property
++    def config_key(self) -> str:
++        return f"{self.model.name}:{self.strategy.name.value}"
++
++    @property
++    def total_input_tokens(self) -> int:
++        return sum(d.total_input_tokens for d in self.document_results)
++
++    @property
++    def total_output_tokens(self) -> int:
++        return sum(d.total_output_tokens for d in self.document_results)
++
++    @property
++    def total_cost_usd(self) -> float:
++        input_cost = (self.total_input_tokens / 1_000_000) * self.model.input_price_per_m
++        output_cost = (self.total_output_tokens / 1_000_000) * self.model.output_price_per_m
++        return input_cost + output_cost
++
++    @property
++    def mean_doc_latency_ms(self) -> float:
++        if not self.document_results:
++            return 0.0
++        return statistics.mean(d.total_latency_ms for d in self.document_results)
++
++    @property
++    def mean_json_validity(self) -> float:
++        if not self.document_results:
++            return 0.0
++        return statistics.mean(d.json_validity_rate for d in self.document_results)
++
++    @property
++    def mean_f1(self) -> float:
++        if not self.document_results:
++            return 0.0
++        f1s = [
++            compute_extraction_f1(d.all_extracted, d.ground_truth)[2]
++            for d in self.document_results
++        ]
++        return statistics.mean(f1s)
++
++    @property
++    def mean_precision(self) -> float:
++        if not self.document_results:
++            return 0.0
++        return statistics.mean(
++            compute_extraction_f1(d.all_extracted, d.ground_truth)[0]
++            for d in self.document_results
++        )
++
++    @property
++    def mean_recall(self) -> float:
++        if not self.document_results:
++            return 0.0
++        return statistics.mean(
++            compute_extraction_f1(d.all_extracted, d.ground_truth)[1]
++            for d in self.document_results
++        )
++
++
++# ---------------------------------------------------------------------------
++# Metric computation
++# ---------------------------------------------------------------------------
++
++
++def compute_extraction_f1(
++    extracted: Sequence[Relationship],
++    ground_truth: Sequence[Relationship],
++) -> Tuple[float, float, float]:
++    """Compute precision, recall, F1 for extracted vs ground truth relationships.
++
++    Matching is based on canonical keys (lowercased subject|predicate|object).
++
++    Returns:
++        (precision, recall, f1) — each in [0.0, 1.0].
++    """
++    if not ground_truth:
++        # No ground truth — if nothing extracted, perfect; otherwise precision=1, recall undefined
++        if not extracted:
++            return 1.0, 1.0, 1.0
++        return 1.0, 1.0, 1.0  # vacuously true
++
++    extracted_keys = {r.canonical_key() for r in extracted}
++    truth_keys = {r.canonical_key() for r in ground_truth}
++
++    if not extracted_keys:
++        return 0.0, 0.0, 0.0
++
++    true_positives = len(extracted_keys & truth_keys)
++    precision = true_positives / len(extracted_keys) if extracted_keys else 0.0
++    recall = true_positives / len(truth_keys) if truth_keys else 0.0
++
++    if precision + recall == 0:
++        f1 = 0.0
++    else:
++        f1 = 2 * (precision * recall) / (precision + recall)
++
++    return precision, recall, f1
++
++
++def parse_extraction_json(raw_output: str) -> Tuple[bool, List[Relationship]]:
++    """Parse LLM output into relationships.
++
++    Expects JSON with a "relationships" array of objects, each having
++    "subject", "predicate", "object" fields.
++
++    Returns:
++        (json_valid, relationships) — json_valid is True if the output
++        parsed successfully as valid JSON with the expected structure.
++    """
++    # Strip markdown code fences if present
++    text = raw_output.strip()
++    if text.startswith("```"):
++        lines = text.split("\n")
++        # Remove first and last lines (fences)
++        lines = [l for l in lines[1:] if not l.strip().startswith("```")]
++        text = "\n".join(lines)
++
++    try:
++        data = json.loads(text)
++    except (json.JSONDecodeError, ValueError):
++        return False, []
++
++    # Accept both {"relationships": [...]} and bare [...]
++    if isinstance(data, list):
++        items = data
++    elif isinstance(data, dict):
++        items = data.get("relationships", [])
++        if not isinstance(items, list):
++            return False, []
++    else:
++        return False, []
++
++    relationships = []
++    for item in items:
++        if not isinstance(item, dict):
++            continue
++        subject = item.get("subject", "")
++        predicate = item.get("predicate", "")
++        obj = item.get("object", "")
++        if subject and predicate and obj:
++            relationships.append(Relationship(
++                subject=str(subject),
++                predicate=str(predicate),
++                object=str(obj),
++                confidence=float(item.get("confidence", 1.0)),
++                metadata={k: v for k, v in item.items() if k not in {"subject", "predicate", "object", "confidence"}},
++            ))
++
++    return True, relationships
++
++
++def calculate_cost(
++    input_tokens: int,
++    output_tokens: int,
++    model: BenchmarkModel,
++) -> float:
++    """Calculate cost in USD for a given token count and model."""
++    input_cost = (input_tokens / 1_000_000) * model.input_price_per_m
++    output_cost = (output_tokens / 1_000_000) * model.output_price_per_m
++    return input_cost + output_cost
++
++
++def project_full_corpus_cost(
++    config_result: ConfigResult,
++    total_docs: int = 97,
++    benchmark_docs: int = 5,
++) -> float:
++    """Project cost for the full corpus based on benchmark results.
++
++    Uses a simple linear extrapolation weighted by document paragraph count.
++    """
++    if not config_result.document_results or benchmark_docs == 0:
++        return 0.0
++    cost_per_doc = config_result.total_cost_usd / len(config_result.document_results)
++    return cost_per_doc * total_docs
++
++
++# ---------------------------------------------------------------------------
++# Prompt rendering
++# ---------------------------------------------------------------------------
++
++
++def render_extraction_prompt(
++    paragraphs: List[str],
++    entities: List[str],
++    ontology: List[str],
++    strategy: PromptStrategy,
++) -> List[Dict[str, str]]:
++    """Render the extraction prompt for a given strategy.
++
++    Returns a list of messages suitable for litellm.
++
++    The system prompt contains the ontology and entity list.
++    The user prompt contains the paragraph(s) to extract from.
++    """
++    selected_ontology = TRIMMED_ONTOLOGY if strategy.use_trimmed_ontology else FULL_ONTOLOGY
++    ontology_text = ", ".join(selected_ontology)
++    entity_text = ", ".join(entities)
++
++    system_prompt = (
++        "You are a relationship extraction system for municipal policy documents. "
++        "Extract structured relationships from the given text.\n\n"
++        f"## Allowed Relationship Types\n{ontology_text}\n\n"
++        f"## Known Entities\n{entity_text}\n\n"
++        "## Output Format\n"
++        "Return a JSON object with a \"relationships\" array. Each relationship has:\n"
++        '- "subject": the source entity\n'
++        '- "predicate": one of the allowed relationship types\n'
++        '- "object": the target entity\n'
++        '- "confidence": 0.0-1.0\n\n'
++        "Only extract relationships explicitly stated or strongly implied in the text. "
++        "Use exact entity names from the known entities list when possible."
++    )
++
++    paragraph_text = "\n\n".join(paragraphs)
++    user_prompt = (
++        f"Extract all relationships from the following text:\n\n{paragraph_text}"
++    )
++
++    return [
++        {"role": "system", "content": system_prompt},
++        {"role": "user", "content": user_prompt},
++    ]
++
++
++def batch_paragraphs(
++    paragraphs: List[str],
++    batch_size: int,
++) -> List[List[str]]:
++    """Split paragraphs into batches of the given size."""
++    if batch_size <= 0:
++        batch_size = 1
++    return [paragraphs[i:i + batch_size] for i in range(0, len(paragraphs), batch_size)]
++
++
++# ---------------------------------------------------------------------------
++# Report generation
++# ---------------------------------------------------------------------------
++
++# Success criteria from POL-244
++SUCCESS_CRITERIA = {
++    "f1_threshold": 0.80,          # F1 ≥ 0.80 relative to baseline
++    "cost_threshold_usd": 5.00,    # ≤ $5 for 97 docs
++    "json_validity_threshold": 0.95,  # ≥ 95%
++    "latency_multiplier": 2.0,     # ≤ 2× baseline latency
++}
++
++
++def generate_benchmark_report(
++    results: List[ConfigResult],
++    total_corpus_docs: int = 97,
++) -> Dict[str, Any]:
++    """Generate a structured comparison report from benchmark results.
++
++    Returns a dict with:
++      - configs: per-config metrics
++      - comparison: deltas vs baseline
++      - cost_projections: projected cost for full corpus
++      - recommendation: top configs with tradeoff analysis
++    """
++    report: Dict[str, Any] = {
++        "configs": {},
++        "comparison": {},
++        "cost_projections": {},
++        "by_tier": {},
++        "recommendation": None,
++    }
++
++    if not results:
++        return report
++
++    # Find baseline
++    baseline = None
++    for r in results:
++        if r.model.name == "gpt-4o-mini" and r.strategy.name == StrategyName.BASELINE:
++            baseline = r
++            break
++
++    # Per-config metrics
++    for r in results:
++        projected_cost = project_full_corpus_cost(r, total_corpus_docs)
++        config_metrics = {
++            "model": r.model.name,
++            "model_tier": r.model.tier.value,
++            "strategy": r.strategy.name.value,
++            "mean_f1": round(r.mean_f1, 4),
++            "mean_precision": round(r.mean_precision, 4),
++            "mean_recall": round(r.mean_recall, 4),
++            "mean_json_validity": round(r.mean_json_validity, 4),
++            "total_cost_usd": round(r.total_cost_usd, 6),
++            "projected_cost_usd": round(projected_cost, 2),
++            "mean_doc_latency_ms": round(r.mean_doc_latency_ms, 1),
++            "total_input_tokens": r.total_input_tokens,
++            "total_output_tokens": r.total_output_tokens,
++            "total_calls": sum(d.total_calls for d in r.document_results),
++        }
++        report["configs"][r.config_key] = config_metrics
++        report["cost_projections"][r.config_key] = {
++            "benchmark_cost": round(r.total_cost_usd, 6),
++            "projected_97_docs": round(projected_cost, 2),
++        }
++
++    # Comparison vs baseline
++    if baseline:
++        baseline_f1 = baseline.mean_f1
++        baseline_latency = baseline.mean_doc_latency_ms
++        baseline_cost = project_full_corpus_cost(baseline, total_corpus_docs)
++
++        for r in results:
++            if r is baseline:
++                continue
++            proj_cost = project_full_corpus_cost(r, total_corpus_docs)
++            report["comparison"][r.config_key] = {
++                "f1_delta": round(r.mean_f1 - baseline_f1, 4),
++                "f1_relative": round(r.mean_f1 / baseline_f1, 4) if baseline_f1 > 0 else None,
++                "cost_delta_usd": round(proj_cost - baseline_cost, 2),
++                "cost_savings_pct": round(
++                    (1 - proj_cost / baseline_cost) * 100, 1
++                ) if baseline_cost > 0 else None,
++                "latency_ratio": round(
++                    r.mean_doc_latency_ms / baseline_latency, 2
++                ) if baseline_latency > 0 else None,
++                "json_validity_delta": round(
++                    r.mean_json_validity - baseline.mean_json_validity, 4
++                ),
++            }
++
++    # By tier
++    tier_results: Dict[str, List[ConfigResult]] = {}
++    for r in results:
++        tier_results.setdefault(r.model.tier.value, []).append(r)
++
++    for tier, tier_configs in tier_results.items():
++        report["by_tier"][tier] = {
++            "count": len(tier_configs),
++            "best_f1": max(c.mean_f1 for c in tier_configs),
++            "best_cost": min(
++                project_full_corpus_cost(c, total_corpus_docs) for c in tier_configs
++            ),
++        }
++
++    # Recommendation
++    report["recommendation"] = _compute_recommendation(results, baseline, total_corpus_docs)
++
++    return report
++
++
++def _compute_recommendation(
++    results: List[ConfigResult],
++    baseline: Optional[ConfigResult],
++    total_corpus_docs: int,
++) -> Dict[str, Any]:
++    """Compute go/no-go recommendation based on success criteria."""
++    if not baseline or len(results) < 2:
++        return {
++            "decision": "insufficient_data",
++            "config": None,
++            "rationale": "Need baseline + at least one alternative to compare.",
++        }
++
++    baseline_f1 = baseline.mean_f1
++    baseline_latency = baseline.mean_doc_latency_ms
++
++    candidates = []
++    for r in results:
++        if r is baseline:
++            continue
++
++        proj_cost = project_full_corpus_cost(r, total_corpus_docs)
++        f1_relative = r.mean_f1 / baseline_f1 if baseline_f1 > 0 else 0
++        latency_ratio = r.mean_doc_latency_ms / baseline_latency if baseline_latency > 0 else float("inf")
++
++        passes_f1 = f1_relative >= SUCCESS_CRITERIA["f1_threshold"]
++        passes_cost = proj_cost <= SUCCESS_CRITERIA["cost_threshold_usd"]
++        passes_json = r.mean_json_validity >= SUCCESS_CRITERIA["json_validity_threshold"]
++        passes_latency = latency_ratio <= SUCCESS_CRITERIA["latency_multiplier"]
++
++        passes_all = passes_f1 and passes_cost and passes_json and passes_latency
++
++        candidates.append({
++            "config_key": r.config_key,
++            "model": r.model.name,
++            "strategy": r.strategy.name.value,
++            "f1": r.mean_f1,
++            "f1_relative": round(f1_relative, 4),
++            "projected_cost": round(proj_cost, 2),
++            "json_validity": round(r.mean_json_validity, 4),
++            "latency_ratio": round(latency_ratio, 2),
++            "passes_f1": passes_f1,
++            "passes_cost": passes_cost,
++            "passes_json": passes_json,
++            "passes_latency": passes_latency,
++            "passes_all": passes_all,
++        })
++
++    # Sort by: passes_all desc, then cost asc, then F1 desc
++    candidates.sort(key=lambda c: (-c["passes_all"], c["projected_cost"], -c["f1"]))
++
++    passing = [c for c in candidates if c["passes_all"]]
++
++    if passing:
++        best = passing[0]
++        return {
++            "decision": "go",
++            "config": best["config_key"],
++            "rationale": (
++                f"{best['model']}+{best['strategy']} meets all criteria: "
++                f"F1={best['f1']:.2%} (≥{SUCCESS_CRITERIA['f1_threshold']:.0%} of baseline), "
++                f"cost=${best['projected_cost']:.2f} (≤${SUCCESS_CRITERIA['cost_threshold_usd']}), "
++                f"JSON={best['json_validity']:.0%}, "
++                f"latency={best['latency_ratio']:.1f}×"
++            ),
++            "top_candidates": passing[:3],
++            "all_candidates": candidates,
++        }
++
++    # Check for conditional go — passes most criteria
++    near_pass = [c for c in candidates if sum([c["passes_f1"], c["passes_cost"], c["passes_json"], c["passes_latency"]]) >= 3]
++    if near_pass:
++        best = near_pass[0]
++        failing = []
++        if not best["passes_f1"]:
++            failing.append("F1")
++        if not best["passes_cost"]:
++            failing.append("cost")
++        if not best["passes_json"]:
++            failing.append("JSON validity")
++        if not best["passes_latency"]:
++            failing.append("latency")
++
++        return {
++            "decision": "conditional_go",
++            "config": best["config_key"],
++            "rationale": (
++                f"{best['model']}+{best['strategy']} close to criteria but fails on: "
++                f"{', '.join(failing)}. "
++                f"F1={best['f1']:.2%}, cost=${best['projected_cost']:.2f}, "
++                f"JSON={best['json_validity']:.0%}, latency={best['latency_ratio']:.1f}×"
++            ),
++            "top_candidates": near_pass[:3],
++            "all_candidates": candidates,
++        }
++
++    return {
++        "decision": "no_go",
++        "config": None,
++        "rationale": "No configuration meets the success criteria. Baseline remains optimal.",
++        "top_candidates": candidates[:3],
++        "all_candidates": candidates,
++    }
+diff --git a/scripts/extraction_benchmark.py b/scripts/extraction_benchmark.py
+new file mode 100644
+index 0000000..c11a695
+--- /dev/null
++++ b/scripts/extraction_benchmark.py
+@@ -0,0 +1,629 @@
++#!/usr/bin/env python3
++"""R01.00: Extraction Optimization Benchmark Runner.
++
++Runs the extraction benchmark across models × strategies via OpenRouter,
++collecting cost, quality, JSON validity, and latency metrics.
++
++Usage:
++    # Run full benchmark (10 models × 6 strategies)
++    OPENROUTER_API_KEY=sk-or-... python scripts/extraction_benchmark.py
++
++    # Run a subset
++    python scripts/extraction_benchmark.py --models gpt-4o-mini,mistral-nemo --strategies baseline,trimmed_batched
++
++    # Dry run (show what would be executed)
++    python scripts/extraction_benchmark.py --dry-run
++
++    # Output to files
++    python scripts/extraction_benchmark.py --output-dir results/
++
++Environment Variables:
++    OPENROUTER_API_KEY  - OpenRouter API key (required)
++    BENCHMARK_TIMEOUT   - Per-call timeout in seconds (default: 120)
++"""
++
++from __future__ import annotations
++
++import argparse
++import asyncio
++import csv
++import json
++import os
++import sys
++import time
++from datetime import datetime, timezone
++from pathlib import Path
++from typing import Any, Dict, List, Optional
++
++# Add project root
++PROJECT_ROOT = Path(__file__).parent.parent
++sys.path.insert(0, str(PROJECT_ROOT))
++
++from app.evaluation.extraction_benchmark import (
++    BENCHMARK_MODELS,
++    BENCHMARK_MODELS_BY_NAME,
++    PROMPT_STRATEGIES,
++    PROMPT_STRATEGIES_BY_NAME,
++    SUCCESS_CRITERIA,
++    BenchmarkModel,
++    CallResult,
++    ConfigResult,
++    DocumentResult,
++    PromptStrategy,
++    Relationship,
++    BenchmarkDocument,
++    batch_paragraphs,
++    calculate_cost,
++    compute_extraction_f1,
++    generate_benchmark_report,
++    parse_extraction_json,
++    project_full_corpus_cost,
++    render_extraction_prompt,
++)
++
++try:
++    from litellm import acompletion
++except ImportError:
++    print("[ERR] litellm not installed. Run: pip install litellm")
++    sys.exit(1)
++
++
++# ---------------------------------------------------------------------------
++# Sample test corpus (5 documents — placeholder until ground truth loaded)
++# ---------------------------------------------------------------------------
++
++SAMPLE_CORPUS: List[BenchmarkDocument] = [
++    BenchmarkDocument(
++        id="doc-001",
++        name="Policy 121 - Banking Services",
++        paragraphs=[
++            "The City Treasurer shall be responsible for all banking services and financial transactions.",
++            "All city departments must deposit revenues within two business days of receipt.",
++            "The Treasurer may authorize electronic funds transfers for amounts up to $50,000.",
++            "Banking service agreements shall be reviewed and renewed every five years.",
++            "The Finance Committee oversees the Treasurer's banking operations.",
++        ],
++        entities=["City Treasurer", "Finance Committee", "city departments", "banking services"],
++        page_entities={1: ["City Treasurer", "banking services"], 2: ["city departments", "Finance Committee"]},
++        ground_truth=[
++            Relationship("City Treasurer", "responsible_for", "banking services"),
++            Relationship("city departments", "requires", "deposit revenues within two business days"),
++            Relationship("City Treasurer", "authorizes", "electronic funds transfers"),
++            Relationship("banking service agreements", "requires", "review every five years"),
++            Relationship("Finance Committee", "oversees", "City Treasurer"),
++        ],
++        size_category="small",
++        entity_density="low",
++    ),
++    BenchmarkDocument(
++        id="doc-002",
++        name="SOP - Angle Grinder Safety",
++        paragraphs=[
++            "All operators must complete safety training before using angle grinders.",
++            "Personal protective equipment including safety glasses, face shield, and gloves is mandatory.",
++            "Angle grinders must be inspected before each use for damaged guards or worn discs.",
++            "The supervisor must authorize work in confined spaces involving angle grinders.",
++            "Emergency stop procedures must be posted within 5 meters of the work area.",
++            "Defective equipment must be tagged out and reported to the Safety Coordinator.",
++            "The Safety Coordinator reviews all incident reports within 48 hours.",
++        ],
++        entities=["operators", "Safety Coordinator", "supervisor", "angle grinders", "PPE"],
++        page_entities={
++            1: ["operators", "angle grinders", "PPE"],
++            2: ["supervisor", "Safety Coordinator"],
++        },
++        ground_truth=[
++            Relationship("operators", "requires", "safety training"),
++            Relationship("operators", "requires", "personal protective equipment"),
++            Relationship("angle grinders", "requires", "inspection before use"),
++            Relationship("supervisor", "authorizes", "work in confined spaces"),
++            Relationship("emergency stop procedures", "requires", "posting within 5 meters"),
++            Relationship("defective equipment", "requires", "tag out and reporting"),
++            Relationship("Safety Coordinator", "reviews", "incident reports"),
++        ],
++        size_category="medium",
++        entity_density="high",
++    ),
++    BenchmarkDocument(
++        id="doc-003",
++        name="Bylaw 6789 - Noise Control",
++        paragraphs=[
++            "No person shall cause or permit noise that disturbs the peace between 11 PM and 7 AM.",
++            "Construction noise is exempt during weekday hours of 7 AM to 9 PM.",
++            "The Bylaw Enforcement Officer may issue fines of up to $500 for first offences.",
++            "Repeated violations may result in fines up to $2,000 and equipment seizure.",
++            "Appeals must be filed with the Municipal Appeals Board within 30 days.",
++            "The Director of Community Services establishes noise level standards.",
++            "Special event permits may exempt holders from noise restrictions for the event duration.",
++            "Industrial zones are subject to separate noise thresholds defined in Schedule B.",
++            "Monitoring equipment shall be calibrated annually by a certified technician.",
++            "The bylaw applies to all properties within municipal boundaries.",
++        ],
++        entities=[
++            "Bylaw Enforcement Officer", "Municipal Appeals Board",
++            "Director of Community Services", "construction noise",
++            "industrial zones", "special event permits",
++        ],
++        page_entities={
++            1: ["Bylaw Enforcement Officer", "construction noise"],
++            2: ["Municipal Appeals Board", "Director of Community Services"],
++            3: ["industrial zones", "special event permits"],
++        },
++        ground_truth=[
++            Relationship("noise restrictions", "prohibits", "disturbance between 11 PM and 7 AM"),
++            Relationship("construction noise", "exempts", "weekday hours 7 AM to 9 PM"),
++            Relationship("Bylaw Enforcement Officer", "enforces", "noise control bylaw"),
++            Relationship("Bylaw Enforcement Officer", "penalizes", "first offences up to $500"),
++            Relationship("appeals", "requires", "filing within 30 days"),
++            Relationship("Municipal Appeals Board", "reviews", "appeals"),
++            Relationship("Director of Community Services", "establishes", "noise level standards"),
++            Relationship("special event permits", "exempts", "noise restrictions"),
++            Relationship("industrial zones", "covers", "separate noise thresholds"),
++            Relationship("monitoring equipment", "requires", "annual calibration"),
++            Relationship("noise control bylaw", "applies_to", "all properties within municipal boundaries"),
++        ],
++        size_category="large",
++        entity_density="high",
++    ),
++    BenchmarkDocument(
++        id="doc-004",
++        name="Policy 161 - Records Management",
++        paragraphs=[
++            "All municipal records must be classified according to the retention schedule.",
++            "The Records Manager is responsible for maintaining the classification system.",
++            "Electronic records shall be backed up daily to an offsite location.",
++            "Destruction of records requires written approval from the Records Manager.",
++        ],
++        entities=["Records Manager", "municipal records", "retention schedule"],
++        page_entities={1: ["Records Manager", "municipal records", "retention schedule"]},
++        ground_truth=[
++            Relationship("municipal records", "requires", "classification per retention schedule"),
++            Relationship("Records Manager", "responsible_for", "classification system"),
++            Relationship("electronic records", "requires", "daily offsite backup"),
++            Relationship("destruction of records", "requires", "Records Manager approval"),
++        ],
++        size_category="small",
++        entity_density="low",
++    ),
++    BenchmarkDocument(
++        id="doc-005",
++        name="Directive - Emergency Management",
++        paragraphs=[
++            "The Emergency Management Coordinator shall maintain the municipal emergency plan.",
++            "All departments must designate an emergency liaison within 30 days of this directive.",
++            "Emergency drills shall be conducted semi-annually and documented.",
++            "The Coordinator reports directly to the City Manager during emergencies.",
++            "Mutual aid agreements with neighboring municipalities must be reviewed annually.",
++            "Critical infrastructure operators must submit continuity plans to the Coordinator.",
++        ],
++        entities=[
++            "Emergency Management Coordinator", "City Manager",
++            "emergency liaison", "critical infrastructure operators",
++        ],
++        page_entities={
++            1: ["Emergency Management Coordinator", "City Manager"],
++            2: ["emergency liaison", "critical infrastructure operators"],
++        },
++        ground_truth=[
++            Relationship("Emergency Management Coordinator", "maintains", "municipal emergency plan"),
++            Relationship("departments", "requires", "designate emergency liaison"),
++            Relationship("emergency drills", "requires", "semi-annual conduct"),
++            Relationship("Emergency Management Coordinator", "reports_to", "City Manager"),
++            Relationship("mutual aid agreements", "requires", "annual review"),
++            Relationship("critical infrastructure operators", "requires", "submit continuity plans"),
++        ],
++        size_category="medium",
++        entity_density="low",
++    ),
++]
++
++
++# ---------------------------------------------------------------------------
++# LLM execution
++# ---------------------------------------------------------------------------
++
++
++async def execute_extraction_call(
++    model: BenchmarkModel,
++    messages: List[Dict[str, str]],
++    timeout: int = 120,
++) -> Dict[str, Any]:
++    """Execute a single extraction LLM call via litellm/OpenRouter.
++
++    Returns dict with: raw_output, input_tokens, output_tokens, latency_ms, error.
++    """
++    try:
++        start = time.monotonic()
++        response = await acompletion(
++            model=model.litellm_model,
++            messages=messages,
++            temperature=0.0,
++            max_tokens=4096,
++            stream=False,
++            api_base="https://openrouter.ai/api/v1",
++            api_key=os.environ.get("OPENROUTER_API_KEY"),
++        )
++        elapsed_ms = round((time.monotonic() - start) * 1000, 1)
++
++        content = response.choices[0].message.content or ""
++        usage = response.usage
++        input_tokens = getattr(usage, "prompt_tokens", 0) or 0
++        output_tokens = getattr(usage, "completion_tokens", 0) or 0
++
++        return {
++            "raw_output": content,
++            "input_tokens": input_tokens,
++            "output_tokens": output_tokens,
++            "latency_ms": elapsed_ms,
++            "error": None,
++        }
++
++    except Exception as e:
++        elapsed_ms = round((time.monotonic() - start) * 1000, 1)
++        return {
++            "raw_output": "",
++            "input_tokens": 0,
++            "output_tokens": 0,
++            "latency_ms": elapsed_ms,
++            "error": str(e),
++        }
++
++
++async def run_document_benchmark(
++    model: BenchmarkModel,
++    strategy: PromptStrategy,
++    document: BenchmarkDocument,
++    timeout: int = 120,
++) -> DocumentResult:
++    """Run benchmark for a single (model, strategy, document) combination."""
++    batches = batch_paragraphs(document.paragraphs, strategy.batch_size)
++
++    # Select entities based on strategy
++    if strategy.use_local_entities:
++        # Flatten page-local entities (use all pages for simplicity in batch mode)
++        entities = []
++        seen = set()
++        for page_ents in document.page_entities.values():
++            for e in page_ents:
++                if e not in seen:
++                    entities.append(e)
++                    seen.add(e)
++    else:
++        entities = document.entities
++
++    call_results = []
++    for batch_idx, batch in enumerate(batches):
++        messages = render_extraction_prompt(
++            paragraphs=batch,
++            entities=entities,
++            ontology=[],  # ontology is embedded in render_extraction_prompt
++            strategy=strategy,
++        )
++
++        result = await execute_extraction_call(model, messages, timeout)
++
++        json_valid, extracted = parse_extraction_json(result["raw_output"])
++
++        call_results.append(CallResult(
++            model_name=model.name,
++            strategy_name=strategy.name.value,
++            document_id=document.id,
++            batch_index=batch_idx,
++            paragraphs_in_batch=len(batch),
++            input_tokens=result["input_tokens"],
++            output_tokens=result["output_tokens"],
++            latency_ms=result["latency_ms"],
++            raw_output=result["raw_output"],
++            json_valid=json_valid,
++            extracted_relationships=extracted,
++            error=result["error"],
++        ))
++
++    return DocumentResult(
++        model_name=model.name,
++        strategy_name=strategy.name.value,
++        document_id=document.id,
++        call_results=call_results,
++        ground_truth=document.ground_truth,
++    )
++
++
++async def run_config_benchmark(
++    model: BenchmarkModel,
++    strategy: PromptStrategy,
++    corpus: List[BenchmarkDocument],
++    timeout: int = 120,
++) -> ConfigResult:
++    """Run benchmark for one (model, strategy) across all documents."""
++    print(f"\n{'='*60}")
++    print(f"  Model: {model.name} ({model.tier.value})")
++    print(f"  Strategy: {strategy.name.value} — {strategy.description}")
++    print(f"{'='*60}")
++
++    doc_results = []
++    for i, doc in enumerate(corpus, 1):
++        print(f"  [{i}/{len(corpus)}] {doc.name} ({doc.paragraph_count} paragraphs)...")
++        doc_result = await run_document_benchmark(model, strategy, doc, timeout)
++
++        # Quick stats
++        p, r, f1 = compute_extraction_f1(doc_result.all_extracted, doc_result.ground_truth)
++        cost = calculate_cost(doc_result.total_input_tokens, doc_result.total_output_tokens, model)
++        print(
++            f"    -> F1={f1:.2%} P={p:.2%} R={r:.2%} | "
++            f"JSON={doc_result.json_validity_rate:.0%} | "
++            f"${cost:.4f} | {doc_result.total_latency_ms:.0f}ms"
++        )
++        doc_results.append(doc_result)
++
++    return ConfigResult(model=model, strategy=strategy, document_results=doc_results)
++
++
++# ---------------------------------------------------------------------------
++# Report output
++# ---------------------------------------------------------------------------
++
++
++def write_csv_results(results: List[ConfigResult], output_path: Path) -> None:
++    """Write raw results to CSV."""
++    rows = []
++    for config in results:
++        for doc in config.document_results:
++            for call in doc.call_results:
++                p, r, f1 = compute_extraction_f1(
++                    call.extracted_relationships, doc.ground_truth
++                )
++                rows.append({
++                    "model": call.model_name,
++                    "strategy": call.strategy_name,
++                    "document_id": call.document_id,
++                    "batch_index": call.batch_index,
++                    "paragraphs_in_batch": call.paragraphs_in_batch,
++                    "input_tokens": call.input_tokens,
++                    "output_tokens": call.output_tokens,
++                    "latency_ms": call.latency_ms,
++                    "json_valid": call.json_valid,
++                    "extracted_count": len(call.extracted_relationships),
++                    "ground_truth_count": len(doc.ground_truth),
++                    "cost_usd": calculate_cost(call.input_tokens, call.output_tokens, config.model),
++                    "error": call.error or "",
++                })
++
++    if not rows:
++        return
++
++    with open(output_path, "w", newline="", encoding="utf-8") as f:
++        writer = csv.DictWriter(f, fieldnames=rows[0].keys())
++        writer.writeheader()
++        writer.writerows(rows)
++
++
++def write_summary_report(report: Dict[str, Any], output_path: Path) -> None:
++    """Write human-readable summary markdown."""
++    lines = ["# Extraction Optimization Benchmark — Summary\n"]
++    lines.append(f"Generated: {datetime.now(timezone.utc).isoformat()}\n")
++
++    # Config comparison table
++    lines.append("## Results by Configuration\n")
++    lines.append("| Model | Strategy | F1 | Precision | Recall | JSON% | Cost (bench) | Cost (97 docs) | Latency |")
++    lines.append("|-------|----------|----|-----------|--------|-------|--------------|----------------|---------|")
++
++    for key, metrics in sorted(report["configs"].items()):
++        lines.append(
++            f"| {metrics['model']} | {metrics['strategy']} | "
++            f"{metrics['mean_f1']:.2%} | {metrics['mean_precision']:.2%} | "
++            f"{metrics['mean_recall']:.2%} | {metrics['mean_json_validity']:.0%} | "
++            f"${metrics['total_cost_usd']:.4f} | "
++            f"${metrics['projected_cost_usd']:.2f} | "
++            f"{metrics['mean_doc_latency_ms']:.0f}ms |"
++        )
++
++    # Recommendation
++    if report.get("recommendation"):
++        rec = report["recommendation"]
++        lines.append(f"\n## Recommendation: {rec['decision'].upper()}\n")
++        if rec.get("config"):
++            lines.append(f"**Best config:** {rec['config']}\n")
++        lines.append(f"**Rationale:** {rec['rationale']}\n")
++
++    output_path.write_text("\n".join(lines), encoding="utf-8")
++
++
++def write_cost_projections(report: Dict[str, Any], output_path: Path) -> None:
++    """Write cost projection markdown."""
++    lines = ["# Cost Projections — 97 Documents\n"]
++    lines.append(f"Current baseline cost: ~$29 (gpt-4o-mini, 1 para/call, full ontology)\n")
++
++    lines.append("| Configuration | Benchmark Cost | Projected Cost (97 docs) | Savings vs Current |")
++    lines.append("|---------------|----------------|--------------------------|-------------------|")
++
++    for key, proj in sorted(report["cost_projections"].items()):
++        savings = 29.0 - proj["projected_97_docs"]
++        savings_pct = (savings / 29.0) * 100 if 29.0 > 0 else 0
++        lines.append(
++            f"| {key} | ${proj['benchmark_cost']:.4f} | "
++            f"${proj['projected_97_docs']:.2f} | "
++            f"${savings:.2f} ({savings_pct:.0f}%) |"
++        )
++
++    output_path.write_text("\n".join(lines), encoding="utf-8")
++
++
++def print_summary(results: List[ConfigResult]) -> None:
++    """Print human-readable summary to stdout."""
++    print("\n" + "=" * 80)
++    print("EXTRACTION BENCHMARK SUMMARY")
++    print("=" * 80)
++
++    print(f"\n{'Config':<35} {'F1':>6} {'Prec':>6} {'Rec':>6} {'JSON%':>6} {'Cost':>8} {'Proj97':>8} {'Lat':>8}")
++    print("-" * 80)
++
++    for r in results:
++        proj = project_full_corpus_cost(r, 97)
++        print(
++            f"{r.config_key:<35} "
++            f"{r.mean_f1:>5.1%} "
++            f"{r.mean_precision:>5.1%} "
++            f"{r.mean_recall:>5.1%} "
++            f"{r.mean_json_validity:>5.0%} "
++            f"${r.total_cost_usd:>6.4f} "
++            f"${proj:>6.2f} "
++            f"{r.mean_doc_latency_ms:>6.0f}ms"
++        )
++
++    # Recommendation
++    report = generate_benchmark_report(results)
++    if report.get("recommendation"):
++        rec = report["recommendation"]
++        print(f"\nRECOMMENDATION: {rec['decision'].upper()}")
++        if rec.get("config"):
++            print(f"Config: {rec['config']}")
++        print(f"Rationale: {rec['rationale']}")
++
++
++# ---------------------------------------------------------------------------
++# Main
++# ---------------------------------------------------------------------------
++
++
++async def run_benchmark(
++    models: List[BenchmarkModel],
++    strategies: List[PromptStrategy],
++    corpus: List[BenchmarkDocument],
++    timeout: int = 120,
++) -> List[ConfigResult]:
++    """Run the full benchmark matrix."""
++    total = len(models) * len(strategies)
++    print(f"\n[INFO] Benchmark: {len(models)} models × {len(strategies)} strategies = {total} configs")
++    print(f"[INFO] Corpus: {len(corpus)} documents, {sum(d.paragraph_count for d in corpus)} total paragraphs")
++
++    results = []
++    for model in models:
++        for strategy in strategies:
++            config_result = await run_config_benchmark(model, strategy, corpus, timeout)
++            results.append(config_result)
++
++    return results
++
++
++def main():
++    parser = argparse.ArgumentParser(description="R01.00: Extraction optimization benchmark")
++    parser.add_argument(
++        "--models", type=str,
++        help="Comma-separated model names (default: all 10)",
++    )
++    parser.add_argument(
++        "--strategies", type=str,
++        help="Comma-separated strategy names (default: all 6)",
++    )
++    parser.add_argument(
++        "--output-dir", "-o", type=str,
++        help="Output directory for CSV, summary, cost-projections, recommendation",
++    )
++    parser.add_argument(
++        "--dry-run", action="store_true",
++        help="Show what would be executed without running",
++    )
++    parser.add_argument(
++        "--timeout", type=int, default=int(os.getenv("BENCHMARK_TIMEOUT", "120")),
++        help="Per-call timeout in seconds (default: 120)",
++    )
++    args = parser.parse_args()
++
++    # Validate API key
++    if not args.dry_run and not os.environ.get("OPENROUTER_API_KEY"):
++        print("[ERR] OPENROUTER_API_KEY not set. Export it or use --dry-run.")
++        sys.exit(1)
++
++    # Select models
++    if args.models:
++        names = [n.strip() for n in args.models.split(",")]
++        models = []
++        for name in names:
++            if name not in BENCHMARK_MODELS_BY_NAME:
++                print(f"[ERR] Unknown model: {name}")
++                print(f"  Available: {', '.join(BENCHMARK_MODELS_BY_NAME.keys())}")
++                sys.exit(1)
++            models.append(BENCHMARK_MODELS_BY_NAME[name])
++    else:
++        models = list(BENCHMARK_MODELS)
++
++    # Select strategies
++    if args.strategies:
++        names = [n.strip() for n in args.strategies.split(",")]
++        strategies = []
++        for name in names:
++            if name not in PROMPT_STRATEGIES_BY_NAME:
++                print(f"[ERR] Unknown strategy: {name}")
++                print(f"  Available: {', '.join(PROMPT_STRATEGIES_BY_NAME.keys())}")
++                sys.exit(1)
++            strategies.append(PROMPT_STRATEGIES_BY_NAME[name])
++    else:
++        strategies = list(PROMPT_STRATEGIES)
++
++    corpus = SAMPLE_CORPUS
++
++    # Dry run
++    if args.dry_run:
++        total = len(models) * len(strategies) * sum(
++            len(batch_paragraphs(d.paragraphs, s.batch_size))
++            for s in strategies
++            for d in corpus
++        ) // len(strategies)  # approximate
++        print(f"\n[DRY RUN] Would execute:")
++        print(f"  Models ({len(models)}): {', '.join(m.name for m in models)}")
++        print(f"  Strategies ({len(strategies)}): {', '.join(s.name.value for s in strategies)}")
++        print(f"  Documents ({len(corpus)}): {', '.join(d.name for d in corpus)}")
++        print(f"  Configs: {len(models) * len(strategies)}")
++
++        # Estimate calls per strategy
++        for s in strategies:
++            total_calls = sum(len(batch_paragraphs(d.paragraphs, s.batch_size)) for d in corpus)
++            print(f"  {s.name.value}: {total_calls} calls/model ({s.batch_size} para/batch)")
++
++        return
++
++    # Run benchmark
++    print(f"\n[INFO] Starting extraction benchmark")
++    print(f"[INFO] Models: {', '.join(m.name for m in models)}")
++    print(f"[INFO] Strategies: {', '.join(s.name.value for s in strategies)}")
++
++    results = asyncio.run(run_benchmark(models, strategies, corpus, args.timeout))
++
++    # Print summary
++    print_summary(results)
++
++    # Generate report
++    report = generate_benchmark_report(results)
++    report["metadata"] = {
++        "timestamp": datetime.now(timezone.utc).isoformat(),
++        "models": [m.name for m in models],
++        "strategies": [s.name.value for s in strategies],
++        "corpus_size": len(corpus),
++        "total_paragraphs": sum(d.paragraph_count for d in corpus),
++    }
++
++    # Write outputs
++    if args.output_dir:
++        out_dir = Path(args.output_dir)
++        out_dir.mkdir(parents=True, exist_ok=True)
++
++        write_csv_results(results, out_dir / "results.csv")
++        print(f"\n[OK] CSV written to: {out_dir / 'results.csv'}")
++
++        write_summary_report(report, out_dir / "summary.md")
++        print(f"[OK] Summary written to: {out_dir / 'summary.md'}")
++
++        write_cost_projections(report, out_dir / "cost-projections.md")
++        print(f"[OK] Cost projections written to: {out_dir / 'cost-projections.md'}")
++
++        # JSON report
++        (out_dir / "report.json").write_text(
++            json.dumps(report, indent=2, default=str), encoding="utf-8"
++        )
++        print(f"[OK] JSON report written to: {out_dir / 'report.json'}")
++
++    print(f"\n[OK] Benchmark complete.")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_r0100_extraction_benchmark.py b/tests/test_r0100_extraction_benchmark.py
+new file mode 100644
+index 0000000..9ccfb53
+--- /dev/null
++++ b/tests/test_r0100_extraction_benchmark.py
+@@ -0,0 +1,689 @@
++"""Tests for R01.00 — Extraction Optimization Benchmark.
++
++Tests model configs, strategy definitions, F1/precision/recall calculation,
++JSON parsing, cost projection, prompt rendering, and report generation.
++"""
++
++from __future__ import annotations
++
++import importlib.util
++import sys
++from pathlib import Path
++
++import pytest
++
++PROJECT_ROOT = Path(__file__).parent.parent
++sys.path.insert(0, str(PROJECT_ROOT))
++
++# Import directly from file — app/evaluation/__init__.py has a pre-existing error
++# (ErrorCode.EVL_UNKNOWN) that prevents package-level import
++_mod_name = "app.evaluation.extraction_benchmark"
++_spec = importlib.util.spec_from_file_location(
++    _mod_name,
++    str(PROJECT_ROOT / "app" / "evaluation" / "extraction_benchmark.py"),
++)
++_bench = importlib.util.module_from_spec(_spec)
++sys.modules[_mod_name] = _bench
++_spec.loader.exec_module(_bench)
++
++BENCHMARK_MODELS = _bench.BENCHMARK_MODELS
++BENCHMARK_MODELS_BY_NAME = _bench.BENCHMARK_MODELS_BY_NAME
++FULL_ONTOLOGY = _bench.FULL_ONTOLOGY
++PROMPT_STRATEGIES = _bench.PROMPT_STRATEGIES
++PROMPT_STRATEGIES_BY_NAME = _bench.PROMPT_STRATEGIES_BY_NAME
++SUCCESS_CRITERIA = _bench.SUCCESS_CRITERIA
++TRIMMED_ONTOLOGY = _bench.TRIMMED_ONTOLOGY
++BenchmarkModel = _bench.BenchmarkModel
++CallResult = _bench.CallResult
++ConfigResult = _bench.ConfigResult
++DocumentResult = _bench.DocumentResult
++ModelTier = _bench.ModelTier
++PromptStrategy = _bench.PromptStrategy
++Relationship = _bench.Relationship
++StrategyName = _bench.StrategyName
++BenchmarkDocument = _bench.BenchmarkDocument
++batch_paragraphs = _bench.batch_paragraphs
++calculate_cost = _bench.calculate_cost
++compute_extraction_f1 = _bench.compute_extraction_f1
++generate_benchmark_report = _bench.generate_benchmark_report
++parse_extraction_json = _bench.parse_extraction_json
++project_full_corpus_cost = _bench.project_full_corpus_cost
++render_extraction_prompt = _bench.render_extraction_prompt
++
++
++# ---------------------------------------------------------------------------
++# Model Definitions
++# ---------------------------------------------------------------------------
++
++
++class TestModelDefinitions:
++    """Verify the 10 benchmark models are correctly defined."""
++
++    def test_ten_models_defined(self):
++        assert len(BENCHMARK_MODELS) == 10
++
++    def test_all_models_have_unique_names(self):
++        names = [m.name for m in BENCHMARK_MODELS]
++        assert len(names) == len(set(names))
++
++    def test_baseline_model_exists(self):
++        assert "gpt-4o-mini" in BENCHMARK_MODELS_BY_NAME
++
++    def test_reference_model_exists(self):
++        assert "gpt-4.1-mini" in BENCHMARK_MODELS_BY_NAME
++        assert BENCHMARK_MODELS_BY_NAME["gpt-4.1-mini"].tier == ModelTier.REFERENCE
++
++    def test_tier_coverage(self):
++        tiers = {m.tier for m in BENCHMARK_MODELS}
++        assert ModelTier.CURRENT in tiers
++        assert ModelTier.CHEAP in tiers
++        assert ModelTier.MID in tiers
++        assert ModelTier.REFERENCE in tiers
++
++    def test_cheap_tier_models(self):
++        cheap = [m for m in BENCHMARK_MODELS if m.tier == ModelTier.CHEAP]
++        assert len(cheap) >= 3
++
++    def test_all_models_have_openrouter_ids(self):
++        for m in BENCHMARK_MODELS:
++            assert m.openrouter_id, f"{m.name} missing openrouter_id"
++            assert "/" in m.openrouter_id, f"{m.name} openrouter_id should have provider/model format"
++
++    def test_litellm_model_prefix(self):
++        for m in BENCHMARK_MODELS:
++            assert m.litellm_model.startswith("openrouter/")
++
++    def test_all_models_have_pricing(self):
++        for m in BENCHMARK_MODELS:
++            assert m.input_price_per_m > 0, f"{m.name} missing input price"
++            assert m.output_price_per_m > 0, f"{m.name} missing output price"
++
++    def test_cache_support_models(self):
++        cache_models = [m for m in BENCHMARK_MODELS if m.supports_cache]
++        assert len(cache_models) >= 2
++
++
++# ---------------------------------------------------------------------------
++# Prompt Strategies
++# ---------------------------------------------------------------------------
++
++
++class TestPromptStrategies:
++    """Verify the 6 prompt strategies."""
++
++    def test_six_strategies_defined(self):
++        assert len(PROMPT_STRATEGIES) == 6
++
++    def test_all_strategies_have_unique_names(self):
++        names = [s.name for s in PROMPT_STRATEGIES]
++        assert len(names) == len(set(names))
++
++    def test_baseline_strategy_exists(self):
++        assert "baseline" in PROMPT_STRATEGIES_BY_NAME
++        baseline = PROMPT_STRATEGIES_BY_NAME["baseline"]
++        assert baseline.batch_size == 1
++        assert not baseline.use_trimmed_ontology
++        assert not baseline.use_local_entities
++
++    def test_batched_strategies(self):
++        b5 = PROMPT_STRATEGIES_BY_NAME["batched_5"]
++        b10 = PROMPT_STRATEGIES_BY_NAME["batched_10"]
++        assert b5.batch_size == 5
++        assert b10.batch_size == 10
++
++    def test_trimmed_ontology_strategy(self):
++        ts = PROMPT_STRATEGIES_BY_NAME["trimmed_ontology"]
++        assert ts.use_trimmed_ontology
++        assert ts.batch_size == 1
++
++    def test_trimmed_entities_strategy(self):
++        te = PROMPT_STRATEGIES_BY_NAME["trimmed_entities"]
++        assert te.use_local_entities
++        assert te.batch_size == 1
++
++    def test_combined_strategy(self):
++        tb = PROMPT_STRATEGIES_BY_NAME["trimmed_batched"]
++        assert tb.use_trimmed_ontology
++        assert tb.use_local_entities
++        assert tb.batch_size > 1
++
++
++# ---------------------------------------------------------------------------
++# Ontology
++# ---------------------------------------------------------------------------
++
++
++class TestOntology:
++    """Verify ontology definitions."""
++
++    def test_full_ontology_has_expected_count(self):
++        assert len(FULL_ONTOLOGY) == 92
++
++    def test_trimmed_ontology_has_49_types(self):
++        assert len(TRIMMED_ONTOLOGY) == 49
++
++    def test_trimmed_is_subset_of_full(self):
++        assert set(TRIMMED_ONTOLOGY).issubset(set(FULL_ONTOLOGY))
++
++    def test_no_duplicates_in_full(self):
++        assert len(FULL_ONTOLOGY) == len(set(FULL_ONTOLOGY))
++
++    def test_no_duplicates_in_trimmed(self):
++        assert len(TRIMMED_ONTOLOGY) == len(set(TRIMMED_ONTOLOGY))
++
++
++# ---------------------------------------------------------------------------
++# F1 / Precision / Recall
++# ---------------------------------------------------------------------------
++
++
++class TestF1Calculation:
++    """Test compute_extraction_f1() function."""
++
++    def test_perfect_match(self):
++        truth = [
++            Relationship("A", "governs", "B"),
++            Relationship("C", "requires", "D"),
++        ]
++        extracted = [
++            Relationship("A", "governs", "B"),
++            Relationship("C", "requires", "D"),
++        ]
++        p, r, f1 = compute_extraction_f1(extracted, truth)
++        assert p == 1.0
++        assert r == 1.0
++        assert f1 == 1.0
++
++    def test_no_extraction(self):
++        truth = [Relationship("A", "governs", "B")]
++        p, r, f1 = compute_extraction_f1([], truth)
++        assert p == 0.0
++        assert r == 0.0
++        assert f1 == 0.0
++
++    def test_partial_match(self):
++        truth = [
++            Relationship("A", "governs", "B"),
++            Relationship("C", "requires", "D"),
++        ]
++        extracted = [
++            Relationship("A", "governs", "B"),
++            Relationship("X", "manages", "Y"),  # false positive
++        ]
++        p, r, f1 = compute_extraction_f1(extracted, truth)
++        assert p == 0.5  # 1/2 extracted are correct
++        assert r == 0.5  # 1/2 truth found
++        assert f1 == 0.5
++
++    def test_case_insensitive_matching(self):
++        truth = [Relationship("City Treasurer", "GOVERNS", "Banking")]
++        extracted = [Relationship("city treasurer", "governs", "banking")]
++        p, r, f1 = compute_extraction_f1(extracted, truth)
++        assert f1 == 1.0
++
++    def test_all_false_positives(self):
++        truth = [Relationship("A", "governs", "B")]
++        extracted = [
++            Relationship("X", "manages", "Y"),
++            Relationship("P", "requires", "Q"),
++        ]
++        p, r, f1 = compute_extraction_f1(extracted, truth)
++        assert p == 0.0
++        assert r == 0.0
++        assert f1 == 0.0
++
++    def test_high_recall_low_precision(self):
++        truth = [Relationship("A", "governs", "B")]
++        extracted = [
++            Relationship("A", "governs", "B"),
++            Relationship("X", "manages", "Y"),
++            Relationship("P", "requires", "Q"),
++        ]
++        p, r, f1 = compute_extraction_f1(extracted, truth)
++        assert r == 1.0
++        assert abs(p - 1 / 3) < 0.01
++
++    def test_empty_ground_truth(self):
++        p, r, f1 = compute_extraction_f1([], [])
++        assert f1 == 1.0  # vacuously true
++
++
++# ---------------------------------------------------------------------------
++# JSON Parsing
++# ---------------------------------------------------------------------------
++
++
++class TestJsonParsing:
++    """Test parse_extraction_json() function."""
++
++    def test_valid_json_object(self):
++        raw = '{"relationships": [{"subject": "A", "predicate": "governs", "object": "B"}]}'
++        valid, rels = parse_extraction_json(raw)
++        assert valid
++        assert len(rels) == 1
++        assert rels[0].subject == "A"
++        assert rels[0].predicate == "governs"
++        assert rels[0].object == "B"
++
++    def test_valid_json_array(self):
++        raw = '[{"subject": "A", "predicate": "governs", "object": "B"}]'
++        valid, rels = parse_extraction_json(raw)
++        assert valid
++        assert len(rels) == 1
++
++    def test_markdown_code_fence(self):
++        raw = '```json\n{"relationships": [{"subject": "A", "predicate": "governs", "object": "B"}]}\n```'
++        valid, rels = parse_extraction_json(raw)
++        assert valid
++        assert len(rels) == 1
++
++    def test_invalid_json(self):
++        raw = "This is not JSON at all"
++        valid, rels = parse_extraction_json(raw)
++        assert not valid
++        assert len(rels) == 0
++
++    def test_empty_relationships(self):
++        raw = '{"relationships": []}'
++        valid, rels = parse_extraction_json(raw)
++        assert valid
++        assert len(rels) == 0
++
++    def test_missing_required_fields(self):
++        raw = '{"relationships": [{"subject": "A"}]}'
++        valid, rels = parse_extraction_json(raw)
++        assert valid  # JSON is valid
++        assert len(rels) == 0  # but no complete relationships
++
++    def test_confidence_field(self):
++        raw = '{"relationships": [{"subject": "A", "predicate": "governs", "object": "B", "confidence": 0.85}]}'
++        valid, rels = parse_extraction_json(raw)
++        assert valid
++        assert rels[0].confidence == 0.85
++
++    def test_extra_fields_preserved(self):
++        raw = '{"relationships": [{"subject": "A", "predicate": "governs", "object": "B", "page": 3}]}'
++        valid, rels = parse_extraction_json(raw)
++        assert valid
++        assert rels[0].metadata.get("page") == 3
++
++
++# ---------------------------------------------------------------------------
++# Batch Paragraphs
++# ---------------------------------------------------------------------------
++
++
++class TestBatchParagraphs:
++    """Test batch_paragraphs() function."""
++
++    def test_batch_size_one(self):
++        paras = ["a", "b", "c"]
++        batches = batch_paragraphs(paras, 1)
++        assert len(batches) == 3
++        assert batches[0] == ["a"]
++
++    def test_batch_size_five(self):
++        paras = ["a", "b", "c", "d", "e", "f", "g"]
++        batches = batch_paragraphs(paras, 5)
++        assert len(batches) == 2
++        assert len(batches[0]) == 5
++        assert len(batches[1]) == 2
++
++    def test_batch_size_larger_than_input(self):
++        paras = ["a", "b"]
++        batches = batch_paragraphs(paras, 10)
++        assert len(batches) == 1
++        assert len(batches[0]) == 2
++
++    def test_empty_paragraphs(self):
++        batches = batch_paragraphs([], 5)
++        assert len(batches) == 0
++
++    def test_exact_multiple(self):
++        paras = ["a", "b", "c", "d", "e", "f"]
++        batches = batch_paragraphs(paras, 3)
++        assert len(batches) == 2
++        assert all(len(b) == 3 for b in batches)
++
++
++# ---------------------------------------------------------------------------
++# Cost Calculation
++# ---------------------------------------------------------------------------
++
++
++class TestCostCalculation:
++    """Test calculate_cost() and project_full_corpus_cost()."""
++
++    def test_basic_cost(self):
++        model = BENCHMARK_MODELS_BY_NAME["gpt-4o-mini"]
++        cost = calculate_cost(1_000_000, 500_000, model)
++        expected = (1_000_000 / 1_000_000 * 0.15) + (500_000 / 1_000_000 * 0.60)
++        assert abs(cost - expected) < 0.001
++
++    def test_zero_tokens(self):
++        model = BENCHMARK_MODELS_BY_NAME["gpt-4o-mini"]
++        assert calculate_cost(0, 0, model) == 0.0
++
++    def test_cheap_model_cheaper(self):
++        cheap = BENCHMARK_MODELS_BY_NAME["mistral-nemo"]
++        baseline = BENCHMARK_MODELS_BY_NAME["gpt-4o-mini"]
++        assert calculate_cost(100_000, 50_000, cheap) < calculate_cost(100_000, 50_000, baseline)
++
++    def test_project_full_corpus(self):
++        model = BENCHMARK_MODELS_BY_NAME["gpt-4o-mini"]
++        strategy = PROMPT_STRATEGIES_BY_NAME["baseline"]
++        doc_results = [
++            DocumentResult(
++                model_name="gpt-4o-mini",
++                strategy_name="baseline",
++                document_id="d1",
++                call_results=[
++                    CallResult("gpt-4o-mini", "baseline", "d1", 0, 1,
++                               10000, 2000, 500.0, "{}", True, [], None),
++                ],
++                ground_truth=[],
++            ),
++        ]
++        config = ConfigResult(model=model, strategy=strategy, document_results=doc_results)
++        projected = project_full_corpus_cost(config, total_docs=97, benchmark_docs=5)
++        assert projected > 0
++        # Should be ~97× the single-doc cost
++        single_cost = config.total_cost_usd
++        assert abs(projected - single_cost * 97) < 0.01
++
++
++# ---------------------------------------------------------------------------
++# Prompt Rendering
++# ---------------------------------------------------------------------------
++
++
++class TestPromptRendering:
++    """Test render_extraction_prompt() function."""
++
++    def test_returns_system_and_user_messages(self):
++        msgs = render_extraction_prompt(
++            paragraphs=["Test paragraph."],
++            entities=["Entity A"],
++            ontology=[],
++            strategy=PROMPT_STRATEGIES_BY_NAME["baseline"],
++        )
++        assert len(msgs) == 2
++        assert msgs[0]["role"] == "system"
++        assert msgs[1]["role"] == "user"
++
++    def test_system_prompt_contains_ontology(self):
++        msgs = render_extraction_prompt(
++            paragraphs=["Test"],
++            entities=["A"],
++            ontology=[],
++            strategy=PROMPT_STRATEGIES_BY_NAME["baseline"],
++        )
++        # Full ontology should include "governs"
++        assert "governs" in msgs[0]["content"]
++
++    def test_trimmed_strategy_uses_trimmed_ontology(self):
++        msgs_full = render_extraction_prompt(
++            paragraphs=["Test"],
++            entities=["A"],
++            ontology=[],
++            strategy=PROMPT_STRATEGIES_BY_NAME["baseline"],
++        )
++        msgs_trimmed = render_extraction_prompt(
++            paragraphs=["Test"],
++            entities=["A"],
++            ontology=[],
++            strategy=PROMPT_STRATEGIES_BY_NAME["trimmed_ontology"],
++        )
++        # Trimmed should not include types only in FULL_ONTOLOGY
++        full_only = set(FULL_ONTOLOGY) - set(TRIMMED_ONTOLOGY)
++        example_full_only = list(full_only)[0]
++        assert example_full_only in msgs_full[0]["content"]
++        assert example_full_only not in msgs_trimmed[0]["content"]
++
++    def test_user_prompt_contains_paragraphs(self):
++        msgs = render_extraction_prompt(
++            paragraphs=["First paragraph.", "Second paragraph."],
++            entities=["A"],
++            ontology=[],
++            strategy=PROMPT_STRATEGIES_BY_NAME["baseline"],
++        )
++        assert "First paragraph." in msgs[1]["content"]
++        assert "Second paragraph." in msgs[1]["content"]
++
++    def test_entities_in_system_prompt(self):
++        msgs = render_extraction_prompt(
++            paragraphs=["Test"],
++            entities=["City Treasurer", "Finance Committee"],
++            ontology=[],
++            strategy=PROMPT_STRATEGIES_BY_NAME["baseline"],
++        )
++        assert "City Treasurer" in msgs[0]["content"]
++        assert "Finance Committee" in msgs[0]["content"]
++
++
++# ---------------------------------------------------------------------------
++# Document/Config Result Properties
++# ---------------------------------------------------------------------------
++
++
++class TestResultProperties:
++    """Test DocumentResult and ConfigResult computed properties."""
++
++    def _make_doc_result(self, calls: list[CallResult], truth: list[Relationship] | None = None) -> DocumentResult:
++        return DocumentResult(
++            model_name="test",
++            strategy_name="test",
++            document_id="d1",
++            call_results=calls,
++            ground_truth=truth or [],
++        )
++
++    def test_total_tokens(self):
++        calls = [
++            CallResult("m", "s", "d", 0, 1, 100, 50, 200.0, "{}", True, [], None),
++            CallResult("m", "s", "d", 1, 1, 200, 100, 300.0, "{}", True, [], None),
++        ]
++        dr = self._make_doc_result(calls)
++        assert dr.total_input_tokens == 300
++        assert dr.total_output_tokens == 150
++
++    def test_json_validity_rate(self):
++        calls = [
++            CallResult("m", "s", "d", 0, 1, 100, 50, 200.0, "{}", True, [], None),
++            CallResult("m", "s", "d", 1, 1, 100, 50, 200.0, "bad", False, [], None),
++        ]
++        dr = self._make_doc_result(calls)
++        assert dr.json_validity_rate == 0.5
++
++    def test_empty_calls(self):
++        dr = self._make_doc_result([])
++        assert dr.total_calls == 0
++        assert dr.total_latency_ms == 0.0
++        assert dr.mean_call_latency_ms == 0.0
++        assert dr.json_validity_rate == 0.0
++
++    def test_config_result_cost(self):
++        model = BENCHMARK_MODELS_BY_NAME["gpt-4o-mini"]
++        strategy = PROMPT_STRATEGIES_BY_NAME["baseline"]
++        calls = [CallResult("m", "s", "d", 0, 1, 1_000_000, 500_000, 1000.0, "{}", True, [], None)]
++        doc = self._make_doc_result(calls)
++        config = ConfigResult(model=model, strategy=strategy, document_results=[doc])
++
++        expected_cost = (1_000_000 / 1_000_000 * 0.15) + (500_000 / 1_000_000 * 0.60)
++        assert abs(config.total_cost_usd - expected_cost) < 0.001
++
++    def test_config_result_empty(self):
++        model = BENCHMARK_MODELS_BY_NAME["gpt-4o-mini"]
++        strategy = PROMPT_STRATEGIES_BY_NAME["baseline"]
++        config = ConfigResult(model=model, strategy=strategy, document_results=[])
++        assert config.mean_f1 == 0.0
++        assert config.mean_json_validity == 0.0
++        assert config.total_cost_usd == 0.0
++
++
++# ---------------------------------------------------------------------------
++# Report Generation
++# ---------------------------------------------------------------------------
++
++
++class TestReportGeneration:
++    """Test generate_benchmark_report() structure and logic."""
++
++    def _make_config_result(
++        self,
++        model_name: str,
++        strategy_name: str,
++        input_tokens: int = 10000,
++        output_tokens: int = 2000,
++        latency_ms: float = 1000.0,
++        extracted: list[Relationship] | None = None,
++        truth: list[Relationship] | None = None,
++    ) -> ConfigResult:
++        model = BENCHMARK_MODELS_BY_NAME[model_name]
++        strategy = PROMPT_STRATEGIES_BY_NAME[strategy_name]
++        ext = extracted or [Relationship("A", "governs", "B")]
++        gt = truth or [Relationship("A", "governs", "B")]
++
++        calls = [CallResult(
++            model_name, strategy_name, "d1", 0, 1,
++            input_tokens, output_tokens, latency_ms,
++            '{"relationships": []}', True, ext, None,
++        )]
++        doc = DocumentResult(model_name, strategy_name, "d1", calls, gt)
++        return ConfigResult(model=model, strategy=strategy, document_results=[doc])
++
++    def test_report_has_configs(self):
++        results = [
++            self._make_config_result("gpt-4o-mini", "baseline"),
++            self._make_config_result("mistral-nemo", "baseline"),
++        ]
++        report = generate_benchmark_report(results)
++        assert "gpt-4o-mini:baseline" in report["configs"]
++        assert "mistral-nemo:baseline" in report["configs"]
++
++    def test_report_has_comparison_vs_baseline(self):
++        results = [
++            self._make_config_result("gpt-4o-mini", "baseline"),
++            self._make_config_result("mistral-nemo", "baseline"),
++        ]
++        report = generate_benchmark_report(results)
++        assert "mistral-nemo:baseline" in report["comparison"]
++        comp = report["comparison"]["mistral-nemo:baseline"]
++        assert "f1_delta" in comp
++        assert "cost_delta_usd" in comp
++        assert "latency_ratio" in comp
++
++    def test_report_has_cost_projections(self):
++        results = [self._make_config_result("gpt-4o-mini", "baseline")]
++        report = generate_benchmark_report(results)
++        assert "gpt-4o-mini:baseline" in report["cost_projections"]
++        proj = report["cost_projections"]["gpt-4o-mini:baseline"]
++        assert "projected_97_docs" in proj
++
++    def test_report_has_recommendation(self):
++        results = [
++            self._make_config_result("gpt-4o-mini", "baseline"),
++            self._make_config_result("mistral-nemo", "baseline"),
++        ]
++        report = generate_benchmark_report(results)
++        assert report["recommendation"] is not None
++        assert "decision" in report["recommendation"]
++
++    def test_go_recommendation_when_criteria_met(self):
++        """Cheap model with same F1 and low cost should get 'go'."""
++        truth = [Relationship("A", "governs", "B")]
++        results = [
++            self._make_config_result("gpt-4o-mini", "baseline", extracted=truth, truth=truth),
++            self._make_config_result(
++                "mistral-nemo", "trimmed_batched",
++                input_tokens=5000, output_tokens=1000, latency_ms=800.0,
++                extracted=truth, truth=truth,
++            ),
++        ]
++        report = generate_benchmark_report(results)
++        assert report["recommendation"]["decision"] in ("go", "conditional_go")
++
++    def test_no_go_when_all_fail(self):
++        """Config with zero extraction should get no_go."""
++        truth = [Relationship("A", "governs", "B")]
++        results = [
++            self._make_config_result("gpt-4o-mini", "baseline", extracted=truth, truth=truth),
++            self._make_config_result(
++                "mistral-nemo", "baseline",
++                input_tokens=100000, output_tokens=50000, latency_ms=50000.0,
++                extracted=[], truth=truth,
++            ),
++        ]
++        report = generate_benchmark_report(results)
++        assert report["recommendation"]["decision"] in ("no_go", "conditional_go")
++
++    def test_single_config_insufficient_data(self):
++        results = [self._make_config_result("gpt-4o-mini", "baseline")]
++        report = generate_benchmark_report(results)
++        assert report["recommendation"]["decision"] == "insufficient_data"
++
++    def test_by_tier_aggregation(self):
++        results = [
++            self._make_config_result("gpt-4o-mini", "baseline"),
++            self._make_config_result("mistral-nemo", "baseline"),
++            self._make_config_result("gpt-4.1-mini", "baseline"),
++        ]
++        report = generate_benchmark_report(results)
++        assert "current" in report["by_tier"]
++        assert "cheap" in report["by_tier"]
++        assert "reference" in report["by_tier"]
++
++    def test_config_metrics_fields(self):
++        results = [self._make_config_result("gpt-4o-mini", "baseline")]
++        report = generate_benchmark_report(results)
++        metrics = report["configs"]["gpt-4o-mini:baseline"]
++        assert "mean_f1" in metrics
++        assert "mean_precision" in metrics
++        assert "mean_recall" in metrics
++        assert "mean_json_validity" in metrics
++        assert "total_cost_usd" in metrics
++        assert "projected_cost_usd" in metrics
++        assert "mean_doc_latency_ms" in metrics
++
++
++# ---------------------------------------------------------------------------
++# Success Criteria
++# ---------------------------------------------------------------------------
++
++
++class TestSuccessCriteria:
++    """Verify success criteria constants."""
++
++    def test_f1_threshold(self):
++        assert SUCCESS_CRITERIA["f1_threshold"] == 0.80
++
++    def test_cost_threshold(self):
++        assert SUCCESS_CRITERIA["cost_threshold_usd"] == 5.00
++
++    def test_json_validity_threshold(self):
++        assert SUCCESS_CRITERIA["json_validity_threshold"] == 0.95
++
++    def test_latency_multiplier(self):
++        assert SUCCESS_CRITERIA["latency_multiplier"] == 2.0
++
++
++# ---------------------------------------------------------------------------
++# Relationship Canonical Key
++# ---------------------------------------------------------------------------
++
++
++class TestRelationshipCanonicalKey:
++    """Test Relationship.canonical_key() normalization."""
++
++    def test_basic_key(self):
++        r = Relationship("City Treasurer", "governs", "Banking Services")
++        assert r.canonical_key() == "city treasurer|governs|banking services"
++
++    def test_strips_whitespace(self):
++        r = Relationship("  A  ", "  governs  ", "  B  ")
++        assert r.canonical_key() == "a|governs|b"
++
++    def test_case_insensitive(self):
++        r1 = Relationship("ABC", "GOVERNS", "DEF")
++        r2 = Relationship("abc", "governs", "def")
++        assert r1.canonical_key() == r2.canonical_key()

@@ -1,0 +1,376 @@
+from pydantic import Field, field_validator
+from pydantic_core.core_schema import ValidationInfo
+from typing import List
+
+import requests
+import json
+
+from decimal import Decimal
+
+import pandas as pd
+import pandas_ta as ta
+
+from hummingbot.core.data_type.common import MarketDict, PositionAction, PositionMode, PriceType, TradeType
+from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
+from hummingbot.strategy_v2.controllers import ControllerBase, ControllerConfigBase
+from hummingbot.strategy_v2.executors.order_executor.data_types import OrderExecutorConfig, ExecutionStrategy
+from hummingbot.strategy_v2.models.executor_actions import ExecutorAction, CreateExecutorAction
+
+
+class SpotOBDeltaConfig(ControllerConfigBase):
+    controller_name: str = "spot_ob_delta_v3"
+    controller_type: str = "directional_trading"
+
+    spot_connector: str = "binance"
+    perp_connector: str = "binance_perpetual"
+    trading_connector: str = "bybit_perpetual"
+    trading_pair: str = "BTC-USDT"
+    interval: str = "5m"
+
+    amount_quote: Decimal = Decimal("100")
+    twap_interval: int = 60
+    stop_loss: Decimal = Decimal("0.03")
+    cooldown_time: int = 600
+
+    ob_delta_percentage: float = 0.01
+    rsi_length_spot: int = 14
+    rsi_upper_bound_spot: int = 70
+    rsi_lower_bound_spot: int = 30
+
+    rsi_length_perp: int = 14
+    rsi_upper_bound_perp: int = 70
+    rsi_lower_bound_perp: int = 30
+
+    def update_markets(self, markets: MarketDict) -> MarketDict:
+        if self.spot_connector not in markets:
+            markets[self.spot_connector] = set()
+        markets[self.spot_connector].add(self.trading_pair)
+
+        if self.perp_connector not in markets:
+            markets[self.perp_connector] = set()
+        markets[self.perp_connector].add(self.trading_pair)
+        return markets
+
+class SpotOBDeltaController(ControllerBase):
+    def __init__(self, config: SpotOBDeltaConfig, *args, **kwargs):
+        super().__init__(config, *args, **kwargs)
+        self.config = config
+        self.max_records = 100
+        self.last_order_timestamp = 0
+        self.processed_data = {
+            "mid_price": 0,
+            "spot_ob_bid_volume": 0,
+            "spot_ob_ask_volume": 0,
+            "spot_ob_delta": 0,
+            "open_interest": 0,
+            "rsi_ob_delta": 50.0,
+            "rsi_oi": 50.0,
+            }
+
+        self.is_cooldown = False
+        self.cooldown_timestamp = 0
+
+        self.last_candle_timestamp = None
+        self.ob_delta_data_buffer = {"open": 0.0, "high": 0.0,"low": 0.0,"close": 0.0, "mid": 0.0, "mean": 0.0}
+        self.ob_delta_buffer = None
+        self.ob_delta_data_buffer_2 = []
+        self.ob_delta_candles = pd.DataFrame()
+
+        self.oi_data_buffer = {"open": 0.0, "high": 0.0,"low": 0.0,"close": 0.0, "mid": 0.0, "mean": 0.0}
+        self.oi_buffer = None
+        self.oi_candles = pd.DataFrame()
+        self.oi_base_url = "https://fapi.binance.com"
+
+        if len(self.config.candles_config) == 0:
+            self.config.candles_config = [CandlesConfig(
+                connector=config.trading_connector,
+                trading_pair=config.trading_pair,
+                interval=config.interval,
+                max_records=self.max_records
+            )]
+
+    def determine_executor_actions(self) -> List[ExecutorAction]:
+        actions = []
+        if self.is_cooldown:
+            if self.market_data_provider.time() - self.cooldown_timestamp > self.config.cooldown_time:
+                self.is_cooldown = False
+            return actions
+        else:
+            actions.extend(self.create_actions_proposal())
+            actions.extend(self.stop_actions_proposal())
+            return actions
+
+    def get_order_execution_config(self, TradeType: TradeType) -> OrderExecutorConfig:
+        config=OrderExecutorConfig(
+            timestamp=self.market_data_provider.time(),
+            connector_name=self.config.trading_connector,
+            trading_pair=self.config.trading_pair,
+            side=TradeType,
+            amount=self.config.amount_quote / self.processed_data["mid_price"],
+            execution_strategy=ExecutionStrategy.MARKET,
+            price=self.processed_data["mid_price"],
+            )
+        return config
+
+    def fetch_open_interest_data(self, pair):
+        endpoint = f"{self.oi_base_url}/fapi/v1/openInterest"
+        params = {"symbol": pair}
+
+        try:
+            response = requests.get(endpoint, params=params)
+            response.raise_for_status()
+
+            data = response.json()
+            data["time_fetched"] = self.market_data_provider.time()
+
+            return data
+        except requests.exceptions.RequestException as e:
+            print(f"Error fetching open interest data: {e}")
+            return None
+
+    def create_actions_proposal(self) -> List[ExecutorAction]:
+        create_actions = []
+
+        # check if we have a position
+        current_position = len(self.positions_held) > 0
+
+        if self.processed_data["rsi_ob_delta"] >= self.config.rsi_upper_bound_spot and self.processed_data["rsi_oi"] <= self.config.rsi_lower_bound_perp:
+            if current_position:
+                max_amount_condition = self.positions_held[-1].amount_quote + self.config.amount_quote <= self.config.total_amount_quote
+                time_condition = (self.market_data_provider.time() - self.last_order_timestamp) > self.config.twap_interval
+                if max_amount_condition and time_condition:
+                    config = self.get_order_execution_config(TradeType.BUY)
+                    create_actions.append(CreateExecutorAction(controller_id=self.config.id, executor_config=config))
+                    self.last_order_timestamp = self.market_data_provider.time()
+            else:
+                config = self.get_order_execution_config(TradeType.BUY)
+                create_actions.append(CreateExecutorAction(controller_id=self.config.id, executor_config=config))
+                self.last_order_timestamp = self.market_data_provider.time()
+        elif self.processed_data["rsi_ob_delta"] <= self.config.rsi_lower_bound_spot and self.processed_data["rsi_oi"] >= self.config.rsi_upper_bound_perp:
+            if current_position:
+                max_amount_condition = self.positions_held[-1].amount_quote + self.config.amount_quote <= self.config.total_amount_quote
+                time_condition = (self.market_data_provider.time() - self.last_order_timestamp) > self.config.twap_interval
+                if max_amount_condition and time_condition:
+                    config = self.get_order_execution_config(TradeType.SELL)
+                    create_actions.append(CreateExecutorAction(controller_id=self.config.id, executor_config=config))
+                    self.last_order_timestamp = self.market_data_provider.time()
+            else:
+                config = self.get_order_execution_config(TradeType.SELL)
+                create_actions.append(CreateExecutorAction(controller_id=self.config.id, executor_config=config))
+                self.last_order_timestamp = self.market_data_provider.time()
+
+        return create_actions
+
+    def stop_actions_proposal(self) -> List[ExecutorAction]:
+        stop_actions = []
+
+        current_position = len(self.positions_held) > 0
+
+        if current_position:
+            if self.positions_held[-1].side == TradeType.BUY:
+                # first check if loss exceeds stop loss, if so then close position
+                percent_loss = 1 - (self.processed_data["mid_price"] / self.positions_held[-1].breakeven_price)
+                if percent_loss >= self.config.stop_loss or self.processed_data["rsi_ob_delta"] <= 50 or self.processed_data["rsi_oi"] >= 50:
+                    config = OrderExecutorConfig(
+                        timestamp=self.market_data_provider.time(),
+                        connector_name=self.config.trading_connector,
+                        trading_pair=self.config.trading_pair,
+                        side=TradeType.SELL,
+                        amount=self.positions_held[-1].amount,
+                        execution_strategy=ExecutionStrategy.MARKET,
+                        position_action=PositionAction.CLOSE,
+                        price=self.processed_data["mid_price"]
+                    )
+                    stop_actions.append(CreateExecutorAction(controller_id=self.config.id, executor_config=config))
+                    self.is_cooldown = True
+                    self.cooldown_timestamp = self.market_data_provider.time()
+
+            if self.positions_held[-1].side == TradeType.SELL:
+                percent_loss = (self.processed_data["mid_price"] / self.positions_held[-1].breakeven_price) - 1
+                if percent_loss >= self.config.stop_loss or self.processed_data["rsi_ob_delta"] >= 50 or self.processed_data["rsi_oi"] >= 50:
+                    config = OrderExecutorConfig(
+                        timestamp=self.market_data_provider.time(),
+                        connector_name=self.config.trading_connector,
+                        trading_pair=self.config.trading_pair,
+                        side=TradeType.BUY,
+                        amount=self.positions_held[-1].amount,
+                        execution_strategy=ExecutionStrategy.MARKET,
+                        position_action=PositionAction.CLOSE,
+                        price=self.processed_data["mid_price"]
+                    )
+                    stop_actions.append(CreateExecutorAction(controller_id=self.config.id, executor_config=config))
+                    self.is_cooldown = True
+                    self.cooldown_timestamp = self.market_data_provider.time()
+
+        return stop_actions
+
+    def get_spot_order_book_delta(self):
+        mid_price = self.market_data_provider.get_price_by_type(connector_name=self.config.spot_connector,
+                                                                trading_pair=self.config.trading_pair,
+                                                                price_type=PriceType.MidPrice)
+        # get ask liquidity
+        price = mid_price * Decimal(1 + self.config.ob_delta_percentage)
+
+        result = self.market_data_provider.get_volume_for_price(connector_name=self.config.spot_connector,
+                                                                trading_pair=self.config.trading_pair,
+                                                                price=price,
+                                                                is_buy=True)
+        ask_volume = result.result_volume
+
+        # get bid liquidity
+        price = mid_price * Decimal(1 - self.config.ob_delta_percentage)
+        result = self.market_data_provider.get_volume_for_price(connector_name=self.config.spot_connector,
+                                                                trading_pair=self.config.trading_pair,
+                                                                price=price,
+                                                                is_buy=False)
+        bid_volume = result.result_volume
+        delta = bid_volume - ask_volume
+
+        return [mid_price, ask_volume, bid_volume, delta]
+
+    async def update_processed_data(self):
+        df = self.market_data_provider.get_candles_df(connector_name=self.config.trading_connector,
+                                                      trading_pair=self.config.trading_pair,
+                                                      interval=self.config.interval,
+                                                      max_records=self.max_records)
+        timestamp = df["timestamp"].iloc[-1]
+
+        # first check if we have to close the candle
+        if self.last_candle_timestamp:
+            if self.last_candle_timestamp < timestamp:
+                self.ob_delta_data_buffer["close"] = self.processed_data["spot_ob_delta"]
+                self.ob_delta_data_buffer["mid"] = (self.ob_delta_data_buffer["high"] - self.ob_delta_data_buffer["low"]) / 2.0 + self.ob_delta_data_buffer["low"]
+                self.ob_delta_data_buffer_2.append(self.processed_data["spot_ob_delta"])
+
+                data = pd.DataFrame(self.ob_delta_data_buffer_2)
+                self.ob_delta_data_buffer["mean"] = data.mean().iloc[0]
+
+                # append skew candle to candles dataframe
+                skew_df = pd.DataFrame([self.ob_delta_data_buffer])
+                self.ob_delta_candles = pd.concat([self.ob_delta_candles, skew_df], ignore_index=True)
+                if len(self.ob_delta_candles) > self.max_records:
+                    self.ob_delta_candles = self.ob_delta_candles.iloc[-self.max_records:].reset_index(drop=True)
+
+                # neutralize data for start of new candle
+                self.ob_delta_data_buffer = {"open": 0.0, "high": 0.0,"low": 0.0,"close": 0.0, "mid": 0.0, "mean": 0.0}
+                self.ob_delta_data_buffer_2 = []
+                self.last_candle_timestamp = None
+
+                # fetch open interest data
+                data = self.fetch_open_interest_data(self.config.trading_pair.replace("-", ""))
+                self.oi_data_buffer["close"] = float(data["openInterest"])
+                oi_df = pd.DataFrame([self.oi_data_buffer])
+                self.oi_candles = pd.concat([self.oi_candles, oi_df], ignore_index=True)
+                if len(self.oi_candles) > self.max_records:
+                    self.oi_candles = self.oi_candles.iloc[-self.max_records:].reset_index(drop=True)
+                self.processed_data["open_interest"] = float(data["openInterest"])
+
+        # calc spot orderbook skew
+        mid_price, ask_volume, bid_volume, delta = self.get_spot_order_book_delta()
+        self.processed_data["mid_price"] = mid_price
+        self.processed_data["spot_ob_bid_volume"] = bid_volume
+        self.processed_data["spot_ob_ask_volume"] = ask_volume
+        self.processed_data["spot_ob_delta"] = delta
+
+        self.ob_delta_data_buffer_2.append(self.ob_delta_buffer)
+
+        if self.last_candle_timestamp is None:
+            self.last_candle_timestamp = timestamp
+            self.ob_delta_data_buffer["open"] = delta
+            self.ob_delta_data_buffer["high"] = delta
+            self.ob_delta_data_buffer["low"] = delta
+
+        elif self.last_candle_timestamp == timestamp:
+            # check high/low of candle
+            self.ob_delta_data_buffer["high"] = max(self.ob_delta_data_buffer["high"], delta)
+            self.ob_delta_data_buffer["low"] = min(self.ob_delta_data_buffer["low"], delta)
+
+        if len(self.ob_delta_candles) > self.config.rsi_length_spot and len(self.oi_candles) > self.config.rsi_length_perp:
+            self.ob_delta_candles["RSI"] = ta.rsi(self.ob_delta_candles["close"], length=self.config.rsi_length_spot)
+            self.oi_candles["RSI"] = ta.rsi(self.oi_candles["close"], length=self.config.rsi_length_spot)
+            self.processed_data["rsi_ob_delta"] = self.ob_delta_candles["RSI"].iloc[-1]
+            self.processed_data["rsi_oi"] = self.oi_candles["RSI"].iloc[-1]
+
+    def to_format_status(self) -> List[str]:
+
+        from itertools import zip_longest
+        status = []
+
+        outer_width = 92
+        inner_width = outer_width - 4
+        half_width = (inner_width) // 2 -1
+        bar_width = inner_width - 30
+
+        status.append("╒" + "═" * (inner_width-1) + "╕")
+
+        status.append(f"│Spot Connector: {self.config.spot_connector}" + " " * (inner_width-24) + "│")
+        status.append(f"│Perpetuals Connector: {self.config.perp_connector}" + " " *(inner_width-38)+ "│")
+        status.append(f"│Trading Connector: {self.config.trading_connector}" + " " *(inner_width-35) + "│")
+        status.append(f"│Trading Pair: {self.config.trading_pair}" + " " * (inner_width-23) + "│")
+
+        status.append(f"├{'─' * half_width}┬{'─' * half_width}┤")
+        status.append(f"│ {'ORDERBOOK STATUS':<{half_width - 2}} │ {'OPEN INTEREST STATUS':<{half_width - 3}}  │")
+        status.append(f"├{'─' * half_width}┬{'─' * half_width}┤")
+
+        ob_info = [
+            f"Book Depth: {self.config.ob_delta_percentage * 100}%",
+            f"Bid Volume: {self.processed_data['spot_ob_bid_volume']}",
+            f"Ask Volume: {self.processed_data['spot_ob_ask_volume']}",
+            f"Delta: {self.processed_data['spot_ob_delta']}",
+            f"RSI: {self.processed_data['rsi_ob_delta']}"
+        ]
+
+        oi_info = [
+            f"Open Interest: {self.processed_data['open_interest']}",
+            f"RSI: {self.processed_data['rsi_oi']}",
+            "",
+            "",
+            ""
+            ]
+
+        for ob_line, oi_line in zip_longest(ob_info, oi_info, fillvalue=""):
+            status.append(f"│ {ob_line:<{half_width - 2}} │ {oi_line:<{half_width - 2}} │")
+
+        status.append(f"├{'─' * (inner_width-1)}┤")
+        status.append(f"│ {'VISUALIZATIONS':<{inner_width-2}}│")
+        status.append(f"├{'─' * (inner_width-1)}┤")
+
+        rsi_lower_bound_pct = int((self.config.rsi_lower_bound_spot / 100) * bar_width)
+        rsi_upper_bound_pct = int((self.config.rsi_upper_bound_spot / 100) * bar_width)
+        ob_delta_rsi_pct = int((self.processed_data["rsi_ob_delta"] / 100) * bar_width)
+        ob_rsi_bar = ""
+
+        for i in range(bar_width):
+            if i == rsi_lower_bound_pct:
+                ob_rsi_bar += "┃"
+            elif i == rsi_upper_bound_pct:
+                ob_rsi_bar += "┃"
+            elif i == ob_delta_rsi_pct:
+                ob_rsi_bar += "◆"
+            else:
+                ob_rsi_bar += "░"
+
+        status.append(f"│ Order Book Delta RSI: [{ob_rsi_bar}]    │")
+        status.append(f"│ {'':<{inner_width-2}}│")
+
+        rsi_lower_bound_pct = int((self.config.rsi_lower_bound_perp / 100) * bar_width)
+        rsi_upper_bound_pct = int((self.config.rsi_upper_bound_perp / 100) * bar_width)
+        oi_rsi_pct = int((self.processed_data["rsi_oi"] / 100) * bar_width)
+        oi_rsi_bar = ""
+
+        for i in range(bar_width):
+            if i == rsi_lower_bound_pct:
+                oi_rsi_bar += "┃"
+            elif i == rsi_upper_bound_pct:
+                oi_rsi_bar += "┃"
+            elif i == oi_rsi_pct:
+                oi_rsi_bar += "◆"
+            else:
+                oi_rsi_bar += "░"
+
+        status.append(f"│ Open Interest RSI:    [{oi_rsi_bar}]    │")
+
+        status.append(f"╘{'═' * (inner_width-1)}╛")
+
+
+        return status

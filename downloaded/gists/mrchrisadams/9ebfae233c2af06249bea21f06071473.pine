@@ -1,0 +1,209 @@
+<!--
+  Context for readers arriving from a pull request:
+  this describes a bug in the secure-passkeys WordPress plugin (v1.3.0), where a
+  failed credential insert was reported to the browser as a success.
+-->
+
+# Passkey registration: the code path, and where the failure is hidden
+
+Registering a passkey is two requests. The first gets a challenge; the second
+verifies it and writes the credential. This document follows the second request
+because that is where a failed write is silently reported as success.
+
+The bug is small and local: one return value is ignored. The diagram below is
+mostly context, so that the ignored value is easy to locate in the flow and the
+fix is easy to judge.
+
+![Passkey registration code path: challenge, verify, persist](https://gist.githubusercontent.com/mrchrisadams/9ebfae233c2af06249bea21f06071473/raw/b97f7d5c4e0fe4df462c162d2687da60c1cffd25/passkey-registration-flow.svg)
+
+<details>
+<summary>Diagram source (Mermaid)</summary>
+
+```mermaid
+flowchart TB
+    subgraph p1["1. Request a challenge"]
+        direction LR
+        A1["webauthn.register.js"] -->|"POST get_register_options"| A2["get_register_options()"]
+        A2 --> A3["generate_challenge()<br/>row in wp_secure_passkeys_challenges"]
+        A3 -->|"challenge returned"| A4["navigator.credentials.create()<br/>authenticator signs the challenge"]
+    end
+
+    subgraph p2["2. Verify the challenge and the WebAuthn response"]
+        direction TB
+        B1["POST register_passkey<br/>rawId, response, challenge, name"]
+        B1 --> B2["validate request, nonce,<br/>permission, name rules"]
+        B2 --> B3["verify_challenge_or_throw_exception()<br/>claim_challenge()"]
+        B3 --> B4["Enable_Action::execute()<br/>passkey limit, duplicate check,<br/>processCreate()"]
+    end
+
+    subgraph p3["3. Persist the credential"]
+        direction TB
+        C1["try { WebAuthn_Model->insert() }"]
+        C1 --> C2["Secure_Passkeys_Model::insert()<br/>returns last_inserted_id > 0"]
+        C2 --> C3["$wpdb->insert()"]
+        C1 -.->|"catch (Exception)"| C4["error response"]
+        C3 -->|"row written"| C5["returns true"]
+        C3 -->|"returns false, throws nothing"| C6["return value discarded<br/>catch never fires"]
+    end
+
+    A4 --> B1
+    B4 --> C1
+    C5 --> D1["wp_send_json_success([])"]
+    C6 --> D1
+    D1 --> D2["log record written<br/>webauthn_id = 0"]
+    D2 --> D3["UI: Passkey successfully added."]
+    D3 --> D4["list stays empty<br/>next login fails"]
+
+    classDef bug fill:#ffe8e8,stroke:#c00,stroke-width:2px,color:#900
+    classDef dead fill:#f5f5f5,stroke:#999,stroke-dasharray:4 3,color:#666
+    class C6 bug
+    class C4 dead
+```
+
+</details>
+
+## The two phases that matter
+
+**Phase 1** is where the challenge comes from. `generate_challenge()` writes a
+row to `wp_secure_passkeys_challenges`, and the value sent to the browser is the
+same value stored. Phase 2 depends on finding that row again.
+
+**Phase 2** does the real work, and each step can fail legitimately:
+
+| Step | Fails when |
+| --- | --- |
+| `verify_challenge_or_throw_exception()` | challenge missing, wrong type, fingerprint mismatch, or expired |
+| `claim_challenge()` | the challenge was already used |
+| `Enable_Action::execute()` | passkey limit reached, duplicate credential or name, or `processCreate()` rejects the WebAuthn response |
+
+Every one of these throws or returns a value that the caller checks, so all of
+them surface to the user as an error. That is the important contrast with the
+step that follows.
+
+## Where it goes wrong
+
+Phase 3 is the only step that reports failure as success:
+
+```php
+try {
+    $wenauthn = new Secure_Passkeys_WebAuthn();
+    $wenauthn->insert(array_merge($data, [...]));   // return value discarded
+} catch (Exception $e) {
+    wp_send_json_error(__('Failed to register the passkey. Please try again later.', 'secure-passkeys'));
+}
+
+$webauthn_id = $wenauthn->get_last_inserted_id();
+```
+
+`Secure_Passkeys_Model::insert()` already computes the right answer:
+
+```php
+$this->db->insert($this->table, $data);
+$this->last_inserted_id = $this->db->insert_id;
+return $last_inserted_id > 0;
+```
+
+`$wpdb->insert()` returns `false` on failure and sets `$wpdb->last_error`; it
+does not throw. So the `catch` block is unreachable for a database error, the
+boolean is dropped, and execution continues to `wp_send_json_success([])`.
+
+Consequences, all of them downstream of that one discarded value:
+
+* the browser is told the registration succeeded, and the UI shows
+  "Passkey successfully added."
+* a `register` row is written to the log with `webauthn_id = 0`, because
+  `get_last_inserted_id()` is 0 after the failed insert
+* no credential exists, so the admin list stays empty
+* the next login fails, and the user has no way to tell why
+
+## The fix
+
+`Secure_Passkeys_Model::insert()` returns a strict `bool` (`$last_inserted_id > 0`).
+The patch keeps that result in a variable and checks it, which is exactly the
+shape `remove_passkey()` already uses a few methods below:
+
+```php
+try {
+    $remove = (new Secure_Passkeys_Web_Authn_Remove_Action())->execute($user_id, $id);
+} catch (Exception $e) {
+    $remove = false;
+}
+
+if (!$remove) {
+    wp_send_json_error(__('You do not have permission to remove this passkey.', 'secure-passkeys'));
+}
+```
+
+So the registration handler becomes:
+
+```php
+try {
+    $wenauthn = new Secure_Passkeys_WebAuthn();
+    $inserted = $wenauthn->insert(array_merge($data, [
+        'security_key_name' => $security_key_name,
+        'created_at' => current_time('mysql'),
+        'updated_at' => current_time('mysql')
+    ]));
+
+    if (!$inserted) {
+        throw new Exception('Failed to insert passkey credential');
+    }
+} catch (Exception $e) {
+    wp_send_json_error(__('Failed to register the passkey. Please try again later.', 'secure-passkeys'));
+}
+
+$webauthn_id = $wenauthn->get_last_inserted_id();
+```
+
+Naming the result matters for readability here. The insert call spans four
+lines once the payload is written out, so testing it inline would put the
+condition four closing parens deep:
+
+```php
+if (!$wenauthn->insert(array_merge($data, [
+    ...
+]))) {          // hard to see where the condition ends
+```
+
+Assigning first keeps the condition a single readable `!$inserted`, and makes
+the resemblance to `remove_passkey()` obvious to a reviewer.
+
+Throwing inside the `try`, rather than checking after it, keeps one `catch` and
+one error message. `wp_send_json_error()` calls `wp_die()` and never returns, so
+checking afterwards also works, but that form asks the reader to know that
+`wp_send_json_error()` is terminal. The shape above does not.
+
+This uses the existing model contract rather than changing it, adds no
+dependencies, and leaves `$wpdb` untouched.
+
+### Which boolean test
+
+`Secure_Passkeys_Model::insert()` returns a strict `bool`, so all three of these
+behave identically. The choice is idiom, not correctness:
+
+| Form | Note |
+| --- | --- |
+| `!$inserted` | matches this plugin's own `remove_passkey()`; used above |
+| `false === $inserted` | matches WordPress core's `$wpdb` style; core does `if ( false === $wpdb->insert( ... ) )` and returns a `WP_Error` carrying `$wpdb->last_error` |
+| `empty($inserted)` | weakest of the three: it describes "falsy" rather than "failed" |
+
+WPCS flags none of them, so no coding standard decides this. Happy to switch to
+`false ===` if that is the project's preference.
+
+## What the fix does not address
+
+Two related problems are deliberately out of scope, because neither is needed to
+stop a failed write being reported as a success:
+
+* **Why the insert failed.** The patch makes the failure visible; it does not
+  make it not happen. In the case that surfaced this, a schema column was
+  missing because an upgrade migration had failed part way through and was
+  never retried. That is a separate bug, worth its own report.
+* **The misleading message.** `Failed to register the passkey. Please try again
+  later.` is what a user sees now, and it is at least honest about failing.
+  Whether it should mention `$wpdb->last_error`, or log it for an administrator,
+  is a product decision for the maintainer.
+
+Keeping the patch to the discarded return value is intentional: it is the
+smallest change that removes a silent failure, and it does not presume to decide
+the other two.

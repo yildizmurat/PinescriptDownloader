@@ -1,0 +1,844 @@
+#!/usr/bin/env python3
+"""
+⚡ Singularity v2.0 — Python Backtester
+Exact translation of Pine v6 indicator logic.
+Uses CCXT for data, pandas/numpy for computation.
+
+Usage:
+    python backtest_singularity_v2.py [--symbol BTCUSDT] [--tf 4h] [--mode long_only]
+
+Outputs: Full backtest report with trade log, stats by tier, regime analysis.
+"""
+
+import argparse
+import sys
+import os
+import json
+import numpy as np
+import pandas as pd
+from datetime import datetime, timezone
+from pathlib import Path
+
+# ============================================================================
+# CONFIG — mirrors Pine inputs exactly
+# ============================================================================
+
+CONFIG = {
+    # Core
+    "mode": "long_only",         # long_only | long_short | short_only
+    "atr_len": 14,
+    "atr_mult": 2.0,
+    "trail_mult": 3.0,
+
+    # Regime (1D)
+    "ci_len": 14,
+    "adx_len": 14,
+    "ema_len": 50,
+    "regime_age_explosive": 10,
+    "regime_age_exhausted": 30,
+
+    # MACD
+    "macd_fast": 12,
+    "macd_slow": 26,
+    "macd_sig": 9,
+
+    # Confluence
+    "st_factor": 3.0,
+    "st_len": 10,
+    "conf_mode": "auto",  # auto | fixed_70 | fixed_55
+
+    # Volume
+    "vol_len": 20,
+    "vol_asym_hi": 1.3,
+    "vol_asym_lo": 0.7,
+    "fear_dd_pct": 25.0,
+    "fear_vol_mult": 1.5,
+
+    # Repricing
+    "reprice_fast": 3,
+    "reprice_slow": 8,
+
+    # Crash
+    "crash_consec": 4,
+    "crash_vol_mult": 2.0,
+    "crash_break_lb": 20,
+}
+
+# ============================================================================
+# DATA LOADING — CCXT with cache
+# ============================================================================
+
+CACHE_DIR = Path(__file__).parent / "data_cache"
+CACHE_DIR.mkdir(exist_ok=True)
+
+
+def load_data(symbol: str, timeframe: str, exchange_id: str = "binance") -> pd.DataFrame:
+    """Load OHLCV data from cache or CCXT."""
+    cache_file = CACHE_DIR / f"{symbol}_{timeframe}.csv"
+
+    if cache_file.exists():
+        mtime = datetime.fromtimestamp(cache_file.stat().st_mtime, tz=timezone.utc)
+        age_hours = (datetime.now(tz=timezone.utc) - mtime).total_seconds() / 3600
+        if age_hours < 12:
+            print(f"📦 Loading cached {symbol} {timeframe} ({age_hours:.1f}h old)")
+            df = pd.read_csv(cache_file, parse_dates=["timestamp"])
+            return df
+
+    print(f"📡 Fetching {symbol} {timeframe} from {exchange_id}...")
+    try:
+        import ccxt
+    except ImportError:
+        print("❌ ccxt not installed. Run: pip install ccxt")
+        sys.exit(1)
+
+    exchange_class = getattr(ccxt, exchange_id)
+    exchange = exchange_class({"enableRateLimit": True})
+
+    all_ohlcv = []
+    since = exchange.parse8601("2017-01-01T00:00:00Z")
+    limit = 1000
+
+    while True:
+        ohlcv = exchange.fetch_ohlcv(symbol.replace("USDT", "/USDT"), timeframe, since=since, limit=limit)
+        if not ohlcv:
+            break
+        all_ohlcv.extend(ohlcv)
+        since = ohlcv[-1][0] + 1
+        if len(ohlcv) < limit:
+            break
+
+    df = pd.DataFrame(all_ohlcv, columns=["timestamp", "open", "high", "low", "close", "volume"])
+    df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+    df = df.drop_duplicates(subset="timestamp").sort_values("timestamp").reset_index(drop=True)
+
+    df.to_csv(cache_file, index=False)
+    print(f"✅ Cached {len(df)} bars to {cache_file}")
+    return df
+
+
+def resample_to_1d(df: pd.DataFrame) -> pd.DataFrame:
+    """Resample intraday data to 1D bars."""
+    df_r = df.set_index("timestamp").resample("1D").agg({
+        "open": "first",
+        "high": "max",
+        "low": "min",
+        "close": "last",
+        "volume": "sum"
+    }).dropna().reset_index()
+    return df_r
+
+
+# ============================================================================
+# TECHNICAL INDICATORS
+# ============================================================================
+
+def ema(series: pd.Series, length: int) -> pd.Series:
+    return series.ewm(span=length, adjust=False).mean()
+
+
+def sma(series: pd.Series, length: int) -> pd.Series:
+    return series.rolling(length, min_periods=1).mean()
+
+
+def atr(df: pd.DataFrame, length: int) -> pd.Series:
+    high, low, close = df["high"], df["low"], df["close"]
+    tr = pd.concat([
+        high - low,
+        (high - close.shift(1)).abs(),
+        (low - close.shift(1)).abs()
+    ], axis=1).max(axis=1)
+    return tr.rolling(length, min_periods=1).mean()
+
+
+def rsi(series: pd.Series, length: int = 14) -> pd.Series:
+    delta = series.diff()
+    gain = delta.clip(lower=0)
+    loss = (-delta.clip(upper=0))
+    avg_gain = gain.ewm(alpha=1/length, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1/length, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, 1e-10)
+    return 100 - (100 / (1 + rs))
+
+
+def adx(df: pd.DataFrame, length: int) -> pd.Series:
+    high, low, close = df["high"], df["low"], df["close"]
+    up_move = high - high.shift(1)
+    down_move = low.shift(1) - low
+    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+
+    tr = pd.concat([
+        high - low,
+        (high - close.shift(1)).abs(),
+        (low - close.shift(1)).abs()
+    ], axis=1).max(axis=1)
+
+    atr_s = pd.Series(tr).ewm(alpha=1/length, adjust=False).mean()
+    plus_di = 100 * pd.Series(plus_dm).ewm(alpha=1/length, adjust=False).mean() / atr_s.replace(0, 1e-10)
+    minus_di = 100 * pd.Series(minus_dm).ewm(alpha=1/length, adjust=False).mean() / atr_s.replace(0, 1e-10)
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, 1e-10)
+    return dx.ewm(alpha=1/length, adjust=False).mean()
+
+
+def choppiness_index(df: pd.DataFrame, length: int) -> pd.Series:
+    high, low = df["high"], df["low"]
+    close = df["close"]
+    tr = pd.concat([
+        high - low,
+        (high - close.shift(1)).abs(),
+        (low - close.shift(1)).abs()
+    ], axis=1).max(axis=1)
+    atr_sum = tr.rolling(length, min_periods=1).sum()
+    hi = high.rolling(length, min_periods=1).max()
+    lo = low.rolling(length, min_periods=1).min()
+    hl_range = (hi - lo).replace(0, 1e-10)
+    raw = 100.0 * np.log10(atr_sum / hl_range) / np.log10(length)
+    return raw.clip(0, 100)
+
+
+def supertrend(df: pd.DataFrame, factor: float, atr_len: int):
+    """Returns (st_line, st_bull) where st_bull=True means uptrend."""
+    atr_val = atr(df, atr_len)
+    hl2 = (df["high"] + df["low"]) / 2
+    upper = hl2 + factor * atr_val
+    lower = hl2 - factor * atr_val
+
+    st = np.zeros(len(df))
+    direction = np.ones(len(df))  # 1=up, -1=down
+
+    for i in range(1, len(df)):
+        if lower.iloc[i] > lower.iloc[i-1] or df["close"].iloc[i-1] < lower.iloc[i-1]:
+            lower.iloc[i] = lower.iloc[i]
+        else:
+            lower.iloc[i] = lower.iloc[i-1]
+
+        if upper.iloc[i] < upper.iloc[i-1] or df["close"].iloc[i-1] > upper.iloc[i-1]:
+            upper.iloc[i] = upper.iloc[i]
+        else:
+            upper.iloc[i] = upper.iloc[i-1]
+
+        if direction[i-1] == 1:  # was uptrend
+            if df["close"].iloc[i] < lower.iloc[i]:
+                direction[i] = -1
+                st[i] = upper.iloc[i]
+            else:
+                direction[i] = 1
+                st[i] = lower.iloc[i]
+        else:  # was downtrend
+            if df["close"].iloc[i] > upper.iloc[i]:
+                direction[i] = 1
+                st[i] = lower.iloc[i]
+            else:
+                direction[i] = -1
+                st[i] = upper.iloc[i]
+
+    return pd.Series(st, index=df.index), pd.Series(direction == 1, index=df.index)
+
+
+def vwma(df: pd.DataFrame, length: int) -> pd.Series:
+    return (df["close"] * df["volume"]).rolling(length, min_periods=1).sum() / df["volume"].rolling(length, min_periods=1).sum()
+
+
+# ============================================================================
+# SINGULARITY ENGINE
+# ============================================================================
+
+def compute_signals(df: pd.DataFrame, df_1d: pd.DataFrame, symbol: str, cfg: dict) -> pd.DataFrame:
+    """Compute all Singularity v2.0 signals. Returns df with signal columns."""
+
+    n = len(df)
+    is_eth_sol = "eth" in symbol.lower() or "sol" in symbol.lower()
+
+    # ========== SECTION 1: REGIME (1D) ==========
+    ci_1d = choppiness_index(df_1d, cfg["ci_len"])
+    adx_1d = adx(df_1d, cfg["adx_len"])
+    ema_1d = ema(df_1d["close"], cfg["ema_len"])
+    ema_1d_slope = ema_1d - ema_1d.shift(5)
+
+    # Map 1D regime to intraday bars
+    df_1d["ci"] = ci_1d.values
+    df_1d["adx"] = adx_1d.values
+    df_1d["ema_1d"] = ema_1d.values
+    df_1d["ema_slope"] = ema_1d_slope.values
+    df_1d["date"] = df_1d["timestamp"].dt.date
+
+    df["date"] = df["timestamp"].dt.date
+    regime_map = df_1d.set_index("date")[["ci", "adx", "ema_1d", "ema_slope", "close"]].rename(
+        columns={"close": "d_close"}
+    )
+    df = df.join(regime_map, on="date", how="left")
+    df[["ci", "adx", "ema_1d", "ema_slope", "d_close"]] = df[["ci", "adx", "ema_1d", "ema_slope", "d_close"]].ffill()
+
+    df["is_trending"] = (df["ci"] < 38.2) & (df["adx"] > 25)
+    df["is_choppy"] = (df["ci"] > 61.8) | (df["adx"] < 15)
+    df["is_mixed"] = ~df["is_trending"] & ~df["is_choppy"]
+
+    df["is_bull_macro"] = (df["ema_slope"] > 0) & (df["d_close"] > df["ema_1d"])
+    df["is_bear_macro"] = (df["ema_slope"] < 0) & (df["d_close"] < df["ema_1d"])
+    df["is_transition"] = ((df["ema_slope"] > 0) & (df["d_close"] < df["ema_1d"])) | \
+                          ((df["ema_slope"] < 0) & (df["d_close"] > df["ema_1d"]))
+
+    df["god_signal_regime"] = df["is_transition"] & df["is_trending"]
+
+    # Regime age (Point #11)
+    df["regime_label"] = np.where(df["is_trending"], "T", np.where(df["is_choppy"], "C", "M"))
+    df["macro_label"] = np.where(df["is_bull_macro"], "B", np.where(df["is_bear_macro"], "R", "X"))
+    df["regime_combo"] = df["regime_label"] + df["macro_label"]
+
+    regime_age = np.ones(n, dtype=int)
+    for i in range(1, n):
+        if df["regime_combo"].iloc[i] == df["regime_combo"].iloc[i-1]:
+            regime_age[i] = regime_age[i-1] + 1
+    df["regime_age"] = regime_age
+    df["regime_explosive"] = df["regime_age"] <= cfg["regime_age_explosive"]
+    df["regime_exhausted"] = df["regime_age"] >= cfg["regime_age_exhausted"]
+
+    # ========== SECTION 2: ADAPTIVE MACD ==========
+    atr_raw = atr(df, cfg["atr_len"])
+    df["atr_raw"] = atr_raw
+    atr_pct = atr_raw / df["close"] * 100
+    atr_norm = atr_pct / sma(atr_pct, 100)
+
+    # Normal speed
+    macd_normal = ema(df["close"], cfg["macd_fast"]) - ema(df["close"], cfg["macd_slow"])
+    sig_normal = ema(macd_normal, cfg["macd_sig"])
+
+    # Slow speed (1.5x)
+    fast_slow = round(cfg["macd_fast"] * 1.5)
+    slow_slow = round(cfg["macd_slow"] * 1.5)
+    sig_slow_len = round(cfg["macd_sig"] * 1.5)
+    macd_slow_v = ema(df["close"], fast_slow) - ema(df["close"], slow_slow)
+    sig_slow_v = ema(macd_slow_v, sig_slow_len)
+
+    # Blend
+    vol_weight = ((atr_norm - 0.7) / 0.8).clip(0, 1)
+    df["macd_line"] = macd_normal * (1 - vol_weight) + macd_slow_v * vol_weight
+    df["signal_line"] = sig_normal * (1 - vol_weight) + sig_slow_v * vol_weight
+    df["macd_hist"] = df["macd_line"] - df["signal_line"]
+
+    df["macd_bull_cross"] = (df["macd_line"] > df["signal_line"]) & (df["macd_line"].shift(1) <= df["signal_line"].shift(1))
+    df["macd_bear_cross"] = (df["macd_line"] < df["signal_line"]) & (df["macd_line"].shift(1) >= df["signal_line"].shift(1))
+
+    df["hist_rising"] = (df["macd_hist"] > df["macd_hist"].shift(1)) & (df["macd_hist"].shift(1) > df["macd_hist"].shift(2))
+    df["hist_falling"] = (df["macd_hist"] < df["macd_hist"].shift(1)) & (df["macd_hist"].shift(1) < df["macd_hist"].shift(2))
+
+    # ========== SECTION 3: SUPERTREND + CONFLUENCE ==========
+    st_line, st_bull = supertrend(df, cfg["st_factor"], cfg["st_len"])
+    df["st_bull"] = st_bull
+    df["st_bear"] = ~st_bull
+
+    df["vma"] = vwma(df, 20)
+    df["vma_bull"] = df["vma"] > df["vma"].shift(3)
+    df["vma_bear"] = df["vma"] < df["vma"].shift(3)
+
+    df["ema_fast"] = ema(df["close"], 21)
+    df["ema_slow_tf"] = ema(df["close"], 55)
+    df["ema_bull"] = df["ema_fast"] > df["ema_slow_tf"]
+    df["ema_bear"] = df["ema_fast"] < df["ema_slow_tf"]
+
+    df["rsi"] = rsi(df["close"], 14)
+    df["rsi_bull"] = (df["rsi"] > 50) & (df["rsi"] < 75)
+    df["rsi_bear"] = (df["rsi"] < 50) & (df["rsi"] > 25)
+
+    # Bull confluence score
+    df["bull_score"] = (
+        df["st_bull"].astype(float) * 25 +
+        df["vma_bull"].astype(float) * 20 +
+        df["ema_bull"].astype(float) * 20 +
+        (df["macd_line"] > df["signal_line"]).astype(float) * 20 +
+        df["rsi_bull"].astype(float) * 15
+    )
+
+    df["bear_score"] = (
+        df["st_bear"].astype(float) * 25 +
+        df["vma_bear"].astype(float) * 20 +
+        df["ema_bear"].astype(float) * 20 +
+        (df["macd_line"] < df["signal_line"]).astype(float) * 20 +
+        df["rsi_bear"].astype(float) * 15
+    )
+
+    # Adaptive threshold (Point #5)
+    if cfg["conf_mode"] == "auto":
+        if is_eth_sol:
+            df["conf_bull_pass"] = ((df["bull_score"] >= 55) & (df["bull_score"] <= 70)) | (df["bull_score"] >= 80)
+        else:
+            df["conf_bull_pass"] = df["bull_score"] >= 70
+    elif cfg["conf_mode"] == "fixed_70":
+        df["conf_bull_pass"] = df["bull_score"] >= 70
+    else:
+        df["conf_bull_pass"] = df["bull_score"] >= 55
+
+    df["conf_bear_pass"] = df["bear_score"] >= 60
+
+    # ========== SECTION 4: VOLUME ASYMMETRY & TRAP ==========
+    df["vol_sma"] = sma(df["volume"], cfg["vol_len"])
+    df["green_vol"] = np.where(df["close"] > df["open"], df["volume"], 0.0)
+    df["red_vol"] = np.where(df["close"] < df["open"], df["volume"], 0.0)
+    df["green_avg"] = sma(pd.Series(df["green_vol"].values, index=df.index), cfg["vol_len"])
+    df["red_avg"] = sma(pd.Series(df["red_vol"].values, index=df.index), cfg["vol_len"])
+    df["vol_asym"] = df["green_avg"] / df["red_avg"].replace(0, 1e-10)
+
+    df["is_accumulation"] = df["vol_asym"] > cfg["vol_asym_hi"]
+    df["is_distribution"] = df["vol_asym"] < cfg["vol_asym_lo"]
+    df["is_trap"] = df["is_accumulation"] & df["is_bear_macro"]
+    df["is_power_accum"] = df["is_accumulation"] & df["is_bull_macro"]
+
+    # ========== SECTION 5: FEAR/GREED ==========
+    df["ath"] = df["high"].expanding().max()
+    df["dd_from_ath"] = (df["ath"] - df["close"]) / df["ath"] * 100
+    df["atr_pct"] = atr_pct
+    atr_pct_sma50 = sma(atr_pct, 50)
+    df["vol_spike"] = atr_pct > atr_pct_sma50 * cfg["fear_vol_mult"]
+    df["extreme_fear"] = (df["dd_from_ath"] > cfg["fear_dd_pct"]) & df["vol_spike"]
+
+    df["sma_20"] = sma(df["close"], 20)
+    df["fear_buy"] = df["extreme_fear"] & (df["sma_20"] > df["sma_20"].shift(3))
+
+    df["fear_greed"] = (100.0 - (df["dd_from_ath"] * 2 + df["vol_spike"].astype(float) * 20).clip(0, 100)).clip(0, 100)
+
+    # ========== SECTION 6: REPRICING VELOCITY ==========
+    bb_basis = sma(df["close"], 20)
+    bb_dev = df["close"].rolling(20, min_periods=1).std() * 2
+    bb_width = (bb_dev * 2) / bb_basis.replace(0, 1e-10) * 100
+    bb_width_avg = sma(bb_width, 50)
+    df["squeeze_on"] = bb_width < bb_width_avg * 0.75
+    df["just_broke_squeeze"] = df["squeeze_on"].shift(1).fillna(False) & ~df["squeeze_on"]
+
+    bars_since_bo = np.full(n, 100)
+    for i in range(n):
+        if df["just_broke_squeeze"].iloc[i]:
+            bars_since_bo[i] = 0
+        elif i > 0:
+            bars_since_bo[i] = bars_since_bo[i-1] + 1
+    df["bars_since_bo"] = bars_since_bo
+
+    df["reprice_too_fast"] = df["just_broke_squeeze"] & (df["bars_since_bo"] <= cfg["reprice_fast"])
+    df["reprice_window_open"] = (df["bars_since_bo"] >= cfg["reprice_fast"]) & (df["bars_since_bo"] <= cfg["reprice_slow"])
+
+    # ========== SECTION 7: CRASH DETECTOR ==========
+    consec_red = np.zeros(n, dtype=int)
+    for i in range(n):
+        if df["close"].iloc[i] < df["open"].iloc[i]:
+            consec_red[i] = (consec_red[i-1] + 1) if i > 0 else 1
+    df["consec_red"] = consec_red
+    df["crash_vol_surge"] = df["red_vol"] > df["vol_sma"] * cfg["crash_vol_mult"]
+    df["structure_low"] = df["low"].rolling(cfg["crash_break_lb"], min_periods=1).min()
+    df["structure_break"] = df["close"] < df["structure_low"].shift(1)
+    df["cascade_detected"] = (df["consec_red"] >= cfg["crash_consec"]) & df["crash_vol_surge"] & df["structure_break"]
+    df["crash_short_valid"] = df["cascade_detected"] & (df["is_bear_macro"] | df["is_transition"])
+
+    # ========== SECTION 8: MONSTER BIAS ==========
+    rsi_bias = np.where(df["rsi"] > 55, 1.0, np.where(df["rsi"] < 45, -1.0, 0.0))
+    macd_bias = np.where(df["macd_hist"] > 0, 1.0, np.where(df["macd_hist"] < 0, -1.0, 0.0))
+    vwma_bias = np.where(df["close"] > df["vma"], 1.0, np.where(df["close"] < df["vma"], -1.0, 0.0))
+    df["monster_composite"] = (rsi_bias + macd_bias + vwma_bias) / 3.0
+    df["monster_bull"] = df["monster_composite"] > 0.3
+    df["monster_bear"] = df["monster_composite"] < -0.3
+
+    # ========== SECTION 9: CONFIDENCE SCORE ==========
+    long_conf = np.zeros(n)
+    long_conf += np.where(df["is_trending"], 15, np.where(df["is_mixed"], 5, 0))
+    long_conf += np.where(df["is_bull_macro"], 10, np.where(df["is_transition"], 15, 0))
+    long_conf += np.where(df["macd_line"] > df["signal_line"], 10, 0)
+    long_conf += np.where(df["hist_rising"], 10, 0)
+    long_conf += np.where(df["conf_bull_pass"], 20, np.where(df["bull_score"] >= 40, 10, 0))
+    long_conf += np.where(df["is_power_accum"], 15, np.where(df["is_accumulation"], 10, np.where(df["is_trap"], -15, 0)))
+    long_conf += np.where(df["fear_buy"], 15, np.where(df["extreme_fear"], 10, 0))
+    long_conf += np.where(df["regime_explosive"], 5, np.where(df["regime_exhausted"], -10, 0))
+    long_conf += np.where(df["reprice_too_fast"], -10, np.where(df["reprice_window_open"], 5, 0))
+    long_conf += np.where(df["monster_bull"], 5, np.where(df["monster_bear"], -5, 0))
+    df["long_conf"] = np.clip(long_conf, 0, 100)
+
+    short_conf = np.zeros(n)
+    short_conf += np.where(df["crash_short_valid"], 40, 0)
+    short_conf += np.where(df["is_bear_macro"], 15, np.where(df["is_transition"], 10, 0))
+    short_conf += np.where(df["conf_bear_pass"], 15, 0)
+    short_conf += np.where(df["is_distribution"], 10, 0)
+    short_conf += np.where(df["monster_bear"], 10, 0)
+    short_conf += np.where(df["regime_explosive"], 5, np.where(df["regime_exhausted"], -5, 0))
+    short_conf += np.where(df["is_trap"], -20, 0)
+    df["short_conf"] = np.clip(short_conf, 0, 100)
+
+    # ========== SECTION 10: ENTRY SIGNALS ==========
+    df["god_long"] = (df["god_signal_regime"] & df["macd_bull_cross"] &
+                      df["conf_bull_pass"] & ~df["is_trap"] & ~df["reprice_too_fast"])
+
+    df["strong_long"] = (df["is_bull_macro"] & df["is_trending"] & df["conf_bull_pass"] &
+                         (df["macd_line"] > df["signal_line"]) & ~df["is_trap"] & df["regime_explosive"])
+
+    df["fear_long"] = df["fear_buy"] & ~df["is_trap"]
+
+    df["standard_long"] = (df["conf_bull_pass"] & df["macd_bull_cross"] &
+                           ~df["is_choppy"] & ~df["is_trap"] &
+                           ~df["regime_exhausted"] & ~df["reprice_too_fast"])
+
+    df["cascade_short"] = df["crash_short_valid"] & df["conf_bear_pass"]
+    df["breakdown_short"] = df["is_bear_macro"] & df["structure_break"] & df["is_distribution"] & ~df["is_trap"]
+
+    return df
+
+
+# ============================================================================
+# BACKTESTER
+# ============================================================================
+
+def run_backtest(df: pd.DataFrame, cfg: dict) -> dict:
+    """Run backtest with position management matching Pine logic."""
+    mode = cfg["mode"]
+    trades = []
+
+    position = 0  # 1=long, -1=short, 0=flat
+    entry_price = 0.0
+    stop_price = 0.0
+    trail_price = 0.0
+    entry_tier = 0
+    entry_bar = 0
+    entry_type = ""
+    bars_held = 0
+
+    initial_capital = 10000.0
+    capital = initial_capital
+    peak_capital = initial_capital
+
+    for i in range(1, len(df)):
+        row = df.iloc[i]
+        prev = df.iloc[i-1]
+        atr_val = row["atr_raw"] if not np.isnan(row["atr_raw"]) else 0
+        atr_stop = atr_val * cfg["atr_mult"]
+        atr_trail_val = atr_val * cfg["trail_mult"]
+
+        # Check for long signals
+        long_signal = False
+        sig_type = ""
+        tier = 0
+
+        if mode in ("long_only", "long_short"):
+            if row["god_long"]:
+                long_signal, sig_type, tier = True, "GOD", 4
+            elif row["fear_long"]:
+                long_signal, sig_type, tier = True, "FEAR", 4
+            elif row["strong_long"]:
+                long_signal, sig_type, tier = True, "STRONG", 3
+            elif row["standard_long"]:
+                long_signal, sig_type, tier = True, "STANDARD", 2
+
+        short_signal = False
+        short_type = ""
+        short_tier = 0
+
+        if mode in ("short_only", "long_short"):
+            if row["cascade_short"]:
+                short_signal, short_type, short_tier = True, "CASCADE", 4
+            elif row["breakdown_short"]:
+                short_signal, short_type, short_tier = True, "BREAKDOWN", 2
+
+        # Entry
+        if long_signal and position != 1:
+            if position == -1:
+                # Close short first
+                pnl_pct = (entry_price - row["close"]) / entry_price * 100
+                trades.append({
+                    "entry_bar": entry_bar, "exit_bar": i,
+                    "direction": "SHORT", "type": entry_type, "tier": entry_tier,
+                    "entry_price": entry_price, "exit_price": row["close"],
+                    "pnl_pct": pnl_pct, "bars_held": bars_held,
+                    "exit_reason": "signal_reversal",
+                    "regime": row.get("regime_combo", ""),
+                    "long_conf": row["long_conf"], "short_conf": row["short_conf"],
+                    "timestamp": row["timestamp"],
+                })
+                capital *= (1 + pnl_pct / 100)
+
+            entry_price = row["close"]
+            stop_price = row["close"] - atr_stop
+            trail_price = row["close"] - atr_trail_val
+            position = 1
+            entry_tier = tier
+            entry_bar = i
+            entry_type = sig_type
+            bars_held = 0
+
+        elif short_signal and position != -1:
+            if position == 1:
+                pnl_pct = (row["close"] - entry_price) / entry_price * 100
+                trades.append({
+                    "entry_bar": entry_bar, "exit_bar": i,
+                    "direction": "LONG", "type": entry_type, "tier": entry_tier,
+                    "entry_price": entry_price, "exit_price": row["close"],
+                    "pnl_pct": pnl_pct, "bars_held": bars_held,
+                    "exit_reason": "signal_reversal",
+                    "regime": row.get("regime_combo", ""),
+                    "long_conf": row["long_conf"], "short_conf": row["short_conf"],
+                    "timestamp": row["timestamp"],
+                })
+                capital *= (1 + pnl_pct / 100)
+
+            entry_price = row["close"]
+            stop_price = row["close"] + atr_stop
+            trail_price = row["close"] + atr_trail_val
+            position = -1
+            entry_tier = short_tier
+            entry_bar = i
+            entry_type = short_type
+            bars_held = 0
+
+        # Position management
+        if position == 1:
+            bars_held += 1
+            new_trail = row["close"] - atr_trail_val
+            trail_price = max(trail_price, new_trail)
+
+            exit_reason = None
+            if row["close"] < stop_price:
+                exit_reason = "stop_loss"
+            elif row["close"] < trail_price:
+                exit_reason = "trail_stop"
+            elif row["macd_bear_cross"] and bars_held > 5:
+                exit_reason = "signal_exit"
+
+            if exit_reason:
+                pnl_pct = (row["close"] - entry_price) / entry_price * 100
+                trades.append({
+                    "entry_bar": entry_bar, "exit_bar": i,
+                    "direction": "LONG", "type": entry_type, "tier": entry_tier,
+                    "entry_price": entry_price, "exit_price": row["close"],
+                    "pnl_pct": pnl_pct, "bars_held": bars_held,
+                    "exit_reason": exit_reason,
+                    "regime": row.get("regime_combo", ""),
+                    "long_conf": row["long_conf"], "short_conf": row["short_conf"],
+                    "timestamp": row["timestamp"],
+                })
+                capital *= (1 + pnl_pct / 100)
+                position = 0
+
+        elif position == -1:
+            bars_held += 1
+            new_trail = row["close"] + atr_trail_val
+            trail_price = min(trail_price, new_trail)
+
+            exit_reason = None
+            if row["close"] > stop_price:
+                exit_reason = "stop_loss"
+            elif row["close"] > trail_price:
+                exit_reason = "trail_stop"
+            elif row["macd_bull_cross"] and bars_held > 5:
+                exit_reason = "signal_exit"
+
+            if exit_reason:
+                pnl_pct = (entry_price - row["close"]) / entry_price * 100
+                trades.append({
+                    "entry_bar": entry_bar, "exit_bar": i,
+                    "direction": "SHORT", "type": entry_type, "tier": entry_tier,
+                    "entry_price": entry_price, "exit_price": row["close"],
+                    "pnl_pct": pnl_pct, "bars_held": bars_held,
+                    "exit_reason": exit_reason,
+                    "regime": row.get("regime_combo", ""),
+                    "long_conf": row["long_conf"], "short_conf": row["short_conf"],
+                    "timestamp": row["timestamp"],
+                })
+                capital *= (1 + pnl_pct / 100)
+                position = 0
+
+        peak_capital = max(peak_capital, capital)
+
+    # Close any remaining position
+    if position != 0 and len(df) > 0:
+        last = df.iloc[-1]
+        if position == 1:
+            pnl_pct = (last["close"] - entry_price) / entry_price * 100
+        else:
+            pnl_pct = (entry_price - last["close"]) / entry_price * 100
+        trades.append({
+            "entry_bar": entry_bar, "exit_bar": len(df)-1,
+            "direction": "LONG" if position == 1 else "SHORT",
+            "type": entry_type, "tier": entry_tier,
+            "entry_price": entry_price, "exit_price": last["close"],
+            "pnl_pct": pnl_pct, "bars_held": bars_held,
+            "exit_reason": "end_of_data",
+            "regime": last.get("regime_combo", ""),
+            "long_conf": last["long_conf"], "short_conf": last["short_conf"],
+            "timestamp": last["timestamp"],
+        })
+        capital *= (1 + pnl_pct / 100)
+
+    return {
+        "trades": trades,
+        "final_capital": capital,
+        "initial_capital": initial_capital,
+        "peak_capital": peak_capital,
+    }
+
+
+# ============================================================================
+# REPORTING
+# ============================================================================
+
+def generate_report(result: dict, symbol: str, timeframe: str, bars: int) -> str:
+    """Generate markdown report."""
+    trades = result["trades"]
+    initial = result["initial_capital"]
+    final = result["final_capital"]
+
+    if not trades:
+        return f"# Singularity v2.0 — {symbol} {timeframe}\n\nNo trades generated.\n"
+
+    tdf = pd.DataFrame(trades)
+    total_return = (final / initial - 1) * 100
+    n_trades = len(tdf)
+    winners = tdf[tdf["pnl_pct"] > 0]
+    losers = tdf[tdf["pnl_pct"] <= 0]
+    win_rate = len(winners) / n_trades * 100 if n_trades > 0 else 0
+
+    avg_win = winners["pnl_pct"].mean() if len(winners) > 0 else 0
+    avg_loss = losers["pnl_pct"].mean() if len(losers) > 0 else 0
+    payoff = abs(avg_win / avg_loss) if avg_loss != 0 else float("inf")
+
+    # Drawdown
+    equity = [initial]
+    for t in trades:
+        equity.append(equity[-1] * (1 + t["pnl_pct"] / 100))
+    eq = np.array(equity)
+    peak = np.maximum.accumulate(eq)
+    dd = (eq - peak) / peak * 100
+    max_dd = dd.min()
+
+    # Sharpe (approximate)
+    pnls = tdf["pnl_pct"].values
+    sharpe = pnls.mean() / pnls.std() if pnls.std() > 0 else 0
+
+    # Profit factor
+    gross_profit = winners["pnl_pct"].sum() if len(winners) > 0 else 0
+    gross_loss = abs(losers["pnl_pct"].sum()) if len(losers) > 0 else 1e-10
+    pf = gross_profit / gross_loss
+
+    lines = []
+    lines.append(f"# ⚡ Singularity v2.0 — Backtest Report")
+    lines.append(f"Generated: {datetime.now(tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
+    lines.append(f"")
+    lines.append(f"## Performance Summary")
+    lines.append(f"- **Symbol**: {symbol} | **Timeframe**: {timeframe} | **Bars**: {bars}")
+    lines.append(f"- Initial: ${initial:,.2f} → Final: ${final:,.2f}")
+    lines.append(f"- **Total Return: {total_return:+.2f}%**")
+    lines.append(f"- Max Drawdown: {max_dd:.2f}%")
+    lines.append(f"- Sharpe: {sharpe:.3f}")
+    lines.append(f"- Profit Factor: {pf:.3f}")
+    lines.append(f"")
+    lines.append(f"## Trade Stats")
+    lines.append(f"- Trades: {n_trades} ({len(winners)}W / {len(losers)}L)")
+    lines.append(f"- **Win Rate: {win_rate:.1f}%**")
+    lines.append(f"- Avg PnL: {pnls.mean():+.3f}% | Avg Win: {avg_win:+.3f}% | Avg Loss: {avg_loss:+.3f}%")
+    lines.append(f"- Payoff Ratio: {payoff:.3f}")
+    lines.append(f"- Avg Bars Held: {tdf['bars_held'].mean():.1f}")
+    lines.append(f"")
+
+    # By Direction
+    lines.append(f"## By Direction")
+    for d in ["LONG", "SHORT"]:
+        dt = tdf[tdf["direction"] == d]
+        if len(dt) > 0:
+            wr = len(dt[dt["pnl_pct"] > 0]) / len(dt) * 100
+            lines.append(f"- **{d}**: {len(dt)} trades, WR {wr:.1f}%, avg {dt['pnl_pct'].mean():+.3f}%")
+    lines.append(f"")
+
+    # By Signal Type
+    lines.append(f"## By Signal Type")
+    for st in tdf["type"].unique():
+        st_df = tdf[tdf["type"] == st]
+        wr = len(st_df[st_df["pnl_pct"] > 0]) / len(st_df) * 100 if len(st_df) > 0 else 0
+        lines.append(f"- **{st}** (Tier {st_df['tier'].iloc[0]}): {len(st_df)} trades, WR {wr:.1f}%, avg {st_df['pnl_pct'].mean():+.3f}%, total {st_df['pnl_pct'].sum():+.2f}%")
+    lines.append(f"")
+
+    # By Exit Reason
+    lines.append(f"## By Exit Reason")
+    for er in tdf["exit_reason"].unique():
+        er_df = tdf[tdf["exit_reason"] == er]
+        wr = len(er_df[er_df["pnl_pct"] > 0]) / len(er_df) * 100 if len(er_df) > 0 else 0
+        lines.append(f"- **{er}**: {len(er_df)} trades, WR {wr:.1f}%, avg {er_df['pnl_pct'].mean():+.3f}%")
+    lines.append(f"")
+
+    # By Regime
+    lines.append(f"## By Regime at Entry")
+    for reg in tdf["regime"].unique():
+        if not reg:
+            continue
+        rdf = tdf[tdf["regime"] == reg]
+        wr = len(rdf[rdf["pnl_pct"] > 0]) / len(rdf) * 100 if len(rdf) > 0 else 0
+        lines.append(f"- **{reg}**: {len(rdf)} trades, WR {wr:.1f}%, avg {rdf['pnl_pct'].mean():+.3f}%")
+    lines.append(f"")
+
+    # Top 10 trades
+    lines.append(f"## Top 10 Trades")
+    top = tdf.nlargest(10, "pnl_pct")
+    for _, t in top.iterrows():
+        lines.append(f"- {t['direction']} {t['type']} T{t['tier']}: {t['pnl_pct']:+.2f}% | {t['bars_held']} bars | {t['exit_reason']} | {t.get('timestamp', '')}")
+    lines.append(f"")
+
+    # Worst 10 trades
+    lines.append(f"## Worst 10 Trades")
+    worst = tdf.nsmallest(10, "pnl_pct")
+    for _, t in worst.iterrows():
+        lines.append(f"- {t['direction']} {t['type']} T{t['tier']}: {t['pnl_pct']:+.2f}% | {t['bars_held']} bars | {t['exit_reason']} | {t.get('timestamp', '')}")
+
+    return "\n".join(lines)
+
+
+# ============================================================================
+# MAIN
+# ============================================================================
+
+def main():
+    parser = argparse.ArgumentParser(description="⚡ Singularity v2.0 Backtester")
+    parser.add_argument("--symbol", default="BTCUSDT", help="Trading pair")
+    parser.add_argument("--tf", default="4h", help="Timeframe")
+    parser.add_argument("--mode", default="long_only", choices=["long_only", "long_short", "short_only"])
+    parser.add_argument("--exchange", default="binance")
+    args = parser.parse_args()
+
+    cfg = CONFIG.copy()
+    cfg["mode"] = args.mode
+
+    # Detect ETH/SOL for auto confluence
+    symbol = args.symbol.upper()
+
+    print(f"\n⚡ Singularity v2.0 Backtester")
+    print(f"   {symbol} | {args.tf} | {args.mode}")
+    print(f"{'='*50}")
+
+    # Load data
+    df = load_data(symbol, args.tf, args.exchange)
+    df_1d = load_data(symbol, "1d", args.exchange) if args.tf != "1d" else df.copy()
+
+    if args.tf == "1d":
+        df_1d = df.copy()
+
+    print(f"\n📊 {len(df)} bars loaded ({args.tf})")
+    print(f"📊 {len(df_1d)} bars loaded (1D regime)")
+
+    # Compute signals
+    print(f"\n🔧 Computing signals...")
+    df = compute_signals(df, df_1d, symbol, cfg)
+
+    # Count signals
+    for sig in ["god_long", "strong_long", "fear_long", "standard_long", "cascade_short", "breakdown_short"]:
+        count = df[sig].sum()
+        if count > 0:
+            print(f"   {sig}: {int(count)} signals")
+
+    # Run backtest
+    print(f"\n🏃 Running backtest...")
+    result = run_backtest(df, cfg)
+
+    # Report
+    report = generate_report(result, symbol, args.tf, len(df))
+    print(f"\n{report}")
+
+    # Save
+    out_dir = Path(__file__).parent.parent / "analysis"
+    out_dir.mkdir(exist_ok=True)
+    out_file = out_dir / f"singularity-v2-{symbol.lower()}-{args.tf}.md"
+    out_file.write_text(report)
+    print(f"\n💾 Report saved to {out_file}")
+
+
+if __name__ == "__main__":
+    main()

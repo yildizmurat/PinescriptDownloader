@@ -1,0 +1,1184 @@
+// server.js — ATH Flow + LuxAlgo TL Break gate + ForexFactory news filter
+require('dotenv').config();
+const express = require("express");
+const fs = require("fs");
+const https = require("https");
+
+function estTimestamp() {
+ return new Date().toLocaleString('en-US', {
+ timeZone: 'America/New_York',
+ year: 'numeric', month: '2-digit', day: '2-digit',
+ hour: '2-digit', minute: '2-digit', second: '2-digit',
+ hour12: false
+ }).replace(',', '');
+}
+
+function logWebhook(msg) {
+ const line = "[" + estTimestamp() + " ET] " + msg + "\n";
+ console.log(msg);
+ fs.appendFileSync(process.env.HOME + "/tv-webhook/incoming.log", line);
+}
+
+const { calcSwing } = require("./calc_swing");
+const { exec } = require("child_process");
+const { checkNews } = require("./check_news");
+const { placeTrade } = require("./trade_executor");
+const { saveTrade, getStats, syncWithOanda } = require("./trade_logger");
+
+// Fire-and-forget async iMessage — does NOT block the event loop
+function sendIMessage(number, msg) {
+ return new Promise((resolve) => {
+ exec(
+ `osascript -e 'tell application "Messages" to send ${JSON.stringify(msg)} to buddy "${number}"'`,
+ { timeout: 10000 },
+ (err) => {
+ if (err) console.log(`⚠️ iMessage failed to ${number}:`, err.message);
+ resolve();
+ }
+ );
+ });
+}
+
+const app = express();
+app.use(express.json({ limit: "1mb" }));
+
+const PORT = process.env.PORT || 3000;
+
+// ── Config constants ──────────────────────────────────────────────────────
+const ONE_SHOT_PER_ATH = true;
+const SMITH_NUMBER = "+18434739287";
+const YOUR_NUMBER = "+19126556849"; // receives ATH notifications
+const NEWS_WINDOW_MIN = 30;
+const PAPER_TRADING = false; // Set true to label executions as paper trades in logs + messages
+const COOLDOWN_MINUTES = 30; // No re-entry on same pair after SL hit
+// ───────────────────────────────────────────────────────────────────────────────
+
+// ── Cooldown map for pairs that recently hit SL ──────────────────────────────
+const pairCooldowns = new Map(); // symbol -> timestamp of last SL hit
+
+function isOnCooldown(symbol) {
+ const lastSL = pairCooldowns.get(symbol);
+ if (!lastSL) return false;
+ const elapsed = Date.now() - lastSL;
+ const cooldownMs = COOLDOWN_MINUTES * 60 * 1000;
+ if (elapsed < cooldownMs) {
+ const minsLeft = Math.ceil((cooldownMs - elapsed) / 60000);
+ return minsLeft;
+ }
+ pairCooldowns.delete(symbol);
+ return false;
+}
+
+function setPairCooldown(symbol) {
+ pairCooldowns.set(symbol, Date.now());
+ logWebhook(`⏸️ COOLDOWN SET: ${symbol} — no trades for ${COOLDOWN_MINUTES} min`);
+}
+
+// Send iMessage to multiple recipients (async, non-blocking)
+function sendToAll(numbers, msg) {
+ for (const number of numbers) {
+ sendIMessage(number, msg);
+ }
+}
+
+function tfToMinutes(tf) { const n = Number(tf); return Number.isFinite(n) && n > 0 ? n : 1; } // Default to 1 min
+function parseTvTimeToMs(t) {
+ // Handle Unix ms timestamp (string of digits) or ISO date string
+ if (/^\d+$/.test(String(t))) return parseInt(t, 10);
+ const ms = Date.parse(t);
+ return Number.isFinite(ms) ? ms : Date.now();
+}
+function candleIndex(ms, tfMin) { return Math.floor(ms / (tfMin * 60 * 1000)); }
+
+// Skip trades during high-spread window (4:00 PM - 7:29 PM ET)
+function isHighSpreadWindow() {
+ const now = new Date();
+ const est = new Date(now.toLocaleString('en-US', { timeZone: 'America/New_York' }));
+ const hour = est.getHours();
+ const min = est.getMinutes();
+ const timeNum = hour * 100 + min;
+ return timeNum >= 1600 && timeNum < 1930;
+}
+
+function getDir(dir) {
+ const d = String(dir || "").trim().toLowerCase();
+ if (d.includes("up")) return "UP";
+ if (d.includes("down")) return "DOWN";
+ return null;
+}
+
+// Parse pipe-separated OB zones from Pine Script: "top1,btm1|top2,btm2" → [{top, btm}, ...]
+function parseOBZones(str) {
+ if (!str || typeof str !== "string" || str.trim() === "") return [];
+ return str.split("|").map(pair => {
+ const [top, btm] = pair.split(",").map(Number);
+ return { top, btm };
+ }).filter(z => Number.isFinite(z.top) && Number.isFinite(z.btm));
+}
+
+// Check if TP falls inside any opposing OB zone
+// For LONG (UP): check bearish OBs (above price) — if TP lands inside one, price may reverse there
+// For SHORT (DOWN): check bullish OBs (below price) — if TP lands inside one, price may bounce
+function isTPInsideOB(tp, direction, data) {
+ const tpNum = parseFloat(tp);
+ if (!Number.isFinite(tpNum)) return false;
+
+ const zones = direction === "UP"
+ ? parseOBZones(data.bear_obs)
+ : parseOBZones(data.bull_obs);
+
+ for (const z of zones) {
+ const lower = Math.min(z.top, z.btm);
+ const upper = Math.max(z.top, z.btm);
+ if (tpNum >= lower && tpNum <= upper) {
+ return { blocked: true, zone: z };
+ }
+ }
+ return false;
+}
+
+// ── ATH store ─────────────────────────────────────────────────────────────────
+const lastAth = new Map();
+const ATH_FILE = process.env.HOME + "/tv-webhook/ath_store.json";
+
+function loadAth() {
+ try {
+ const d = JSON.parse(fs.readFileSync(ATH_FILE, "utf8"));
+ Object.entries(d).forEach(([k, v]) => lastAth.set(k, v));
+ console.log("Loaded ATH:", lastAth.size);
+ } catch(e) {}
+}
+
+function saveAth() {
+ try {
+ const o = {};
+ lastAth.forEach((v, k) => o[k] = v);
+ fs.writeFileSync(ATH_FILE, JSON.stringify(o));
+ } catch(e) {
+ console.log(`⚠️ saveAth() failed: ${e.message}`);
+ sendIMessage(SMITH_NUMBER, `⚠️ ATH SAVE FAILED: ${e.message}\nATH signals are in memory but NOT persisted — restart will lose them.`);
+ }
+}
+
+loadAth();
+
+// ── Lux buffer (5-minute window for Lux-before-ATH signals) ────────────────
+const luxBuffer = new Map(); // symbol -> { direction, idx, price, ts, swingLow, swingHigh }
+const LUX_BUFFER_MS = 5 * 60 * 1000; // 5 minutes
+
+function bufferLux(symbol, direction, idx, price, swingLow, swingHigh) {
+ luxBuffer.set(symbol, { direction, idx, price, swingLow, swingHigh, ts: Date.now() });
+ logWebhook(`📦 Lux buffered: ${symbol} ${direction} @ candle ${idx} (valid for 5 min)`);
+}
+
+function getBufferedLux(symbol, athDirection) {
+ const buffered = luxBuffer.get(symbol);
+ if (!buffered) return null;
+ 
+ // Check if still valid (within 5 min)
+ if (Date.now() - buffered.ts > LUX_BUFFER_MS) {
+ luxBuffer.delete(symbol);
+ logWebhook(`⏰ Buffered Lux expired for ${symbol}`);
+ return null;
+ }
+ 
+ // Check direction match
+ if (buffered.direction !== athDirection) {
+ logWebhook(`⏭️ Buffered Lux direction mismatch: ${buffered.direction} vs ATH ${athDirection}`);
+ return null;
+ }
+ 
+ luxBuffer.delete(symbol); // consume the buffer
+ return buffered;
+}
+
+// Clean up old buffer entries every minute
+setInterval(() => {
+ const now = Date.now();
+ for (const [sym, entry] of luxBuffer.entries()) {
+ if (now - entry.ts > LUX_BUFFER_MS) {
+ luxBuffer.delete(sym);
+ }
+ }
+}, 60000);
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+function notifySmith(symbol, direction, candlesAfter, price, newsResult) {
+ const arrow = direction === "UP" ? "🟢⬆️" : "🔴⬇️";
+ const time = new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: true });
+ let newsLine;
+ if (!newsResult || newsResult.clear) {
+ newsLine = "✅ News: Clear";
+ } else {
+ const ev = newsResult.events[0];
+ const mins = ev.minutesAway;
+ newsLine = `⚠️ RED NEWS: ${ev.country} ${ev.title} (${mins > 0 ? "in " + mins + "min" : Math.abs(mins) + "min ago"}) — CONSIDER SKIPPING`;
+ }
+ const msg = `${arrow} SIGNAL: ${symbol}\nDir: ${direction} | ${candlesAfter} candle(s) after ATH\nPrice: ${price || ""} | ${time} ET\n${newsLine}`;
+ console.log("📱", msg.replace(/\n/g, " | "));
+ exec(`openclaw agent --agent sonnet --message ${JSON.stringify("SIGNAL_NOTIFY:" + msg)}`, { timeout: 8000 }, (err) => {
+ if (err) sendIMessage(SMITH_NUMBER, msg);
+ });
+}
+
+// ── Core webhook processing — runs async AFTER response sent to TradingView ──
+async function processTvWebhook(data) {
+ const type = String(data.type || data.indicator || "").trim();
+ const symbol = String(data.symbol || "").trim().toUpperCase();
+ const direction = getDir(data.dir || data.signal);
+ const tfMin = tfToMinutes(data.tf || data.timeframe); // Handle both field names
+ const idx = candleIndex(parseTvTimeToMs(data.time), tfMin);
+
+ logWebhook(`\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`);
+ logWebhook(`📩 ${estTimestamp()} | ${type} | ${symbol} | dir:${direction || data.dir} | candle:${idx}`);
+
+ // ── Forex-only filter — skip indices, commodities, crypto ──────────────────
+ // FOREX PAIRS — 24 tradeable pairs (removed 4 with consistently wide spreads)
+ // Updated Mar 15 2026: Removed GBPNZD, EURNZD, GBPAUD, GBPCAD (5-11 pip spreads)
+ const FOREX_PAIRS = [
+ "EURUSD", "GBPUSD", "USDJPY", "USDCHF", "USDCAD", "AUDUSD", "NZDUSD",
+ "EURGBP", "EURJPY", "GBPJPY", "EURAUD", "EURCAD", "EURCHF",
+ "GBPCHF", "AUDJPY", "AUDCAD", "AUDCHF",
+ "AUDNZD", "CADJPY", "CADCHF", "CHFJPY", "NZDJPY", "NZDCAD", "NZDCHF"
+ ];
+ if (symbol && !FOREX_PAIRS.includes(symbol)) {
+ logWebhook(`⏭️ Skipping non-forex: ${symbol}`);
+ return;
+ }
+
+ // ── ATH signal ──────────────────────────────────────────────────────────────
+ if (type === "ATH" && symbol) {
+ // Skip notifications during no-trade window
+ if (isHighSpreadWindow()) {
+ logWebhook(`⏸️ ATH ${symbol} — no-trade window, suppressing notification`);
+ return;
+ }
+
+ // Get direction from payload - check dir field and p0 plot
+ let athDir = direction;
+
+ // Check p0 plot value: 1 = DOWN, 0 = UP (waiting for Smith confirmation)
+ if (!athDir && data.p0 !== undefined && data.p0 !== "null" && data.p0 !== "") {
+ const p0 = parseFloat(data.p0);
+ if (p0 === 1) athDir = "DOWN";
+ else if (p0 === 0) athDir = "UP";
+ if (athDir) logWebhook(`ℹ️ ATH direction from p0=${p0}: ${athDir}`);
+ }
+
+ // Fallback: infer from price vs high/low (less reliable)
+ if (!athDir) {
+ const price = parseFloat(data.price) || 0;
+ const high = parseFloat(data.high) || 0;
+ const low = parseFloat(data.low) || 0;
+ if (high && low && price) {
+ const range = high - low;
+ const threshold = range * 0.3;
+ if (Math.abs(price - high) <= threshold) athDir = "DOWN";
+ else if (Math.abs(price - low) <= threshold) athDir = "UP";
+ }
+ if (athDir) logWebhook(`ℹ️ Inferred ATH direction: ${athDir} (price=${price}, high=${high}, low=${low})`);
+ }
+
+ // ── EMA separation check — discard ATH if EMAs are bunched ───────────────
+ // Separated EMAs = real trend = arm the system
+ // Bunched EMAs = consolidation = discard immediately
+ let sepResult = null;
+ try {
+ sepResult = await getEmaSeparation(symbol, athDir || direction);
+ const sepTag = sepResult.pass ? "✅ SEPARATED" : "❌ BUNCHED";
+ logWebhook(`📏 EMA separation [${symbol}]: ${sepResult.separationPips.toFixed(2)} pips (${sepResult.separationRatio.toFixed(2)}x ATR) | stack=${sepResult.stackOk ? "✅" : "❌"} | ${sepTag}`);
+
+ if (!sepResult.pass) {
+ const skipTime = new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: true });
+ const reason = sepResult.reasons.join(" | ");
+ logWebhook(`⏭️ ATH DISCARDED [${symbol}]: ${reason}`);
+ const discardMsg = `⏭️ ATH DISCARDED: ${symbol} ${athDir || "?"}\n${reason}\nPrice: ${data.price || "?"} | ${skipTime} ET\nEMAs too bunched — not a trending market`;
+ sendToAll([SMITH_NUMBER, YOUR_NUMBER], discardMsg);
+ return; // Don't store ATH, don't notify, don't arm system
+ }
+ } catch(e) {
+ logWebhook(`⚠️ EMA separation check failed for ${symbol}: ${e.message} — storing ATH anyway`);
+ }
+
+ // Calculate BOTH swings at ATH time — these become SL and TP
+ const athPrice = parseFloat(data.price) || 0;
+ const swingForSL = athDir ? await calcSwing(symbol, athDir, athPrice) : null;
+ const oppositeDir = athDir === "UP" ? "DOWN" : "UP";
+ const swingForTP = athDir ? await calcSwing(symbol, oppositeDir, athPrice) : null;
+ const athSwingLow = athDir === "UP" ? swingForSL : swingForTP;
+ const athSwingHigh = athDir === "UP" ? swingForTP : swingForSL;
+ lastAth.set(symbol, { direction: athDir, idx, swingPrice: swingForSL, athSwingLow, athSwingHigh, price: athPrice, high: parseFloat(data.high) || 0, low: parseFloat(data.low) || 0 });
+ saveAth();
+ logWebhook(`✅ ATH stored: ${symbol} ${athDir || "?"} at candle ${idx} | SL swing: ${swingForSL || "?"} | TP swing: ${swingForTP || "?"}`);
+ 
+ // Check for buffered Lux signal (Lux-before-ATH scenario)
+ const bufferedLux = athDir ? getBufferedLux(symbol, athDir) : null;
+ if (bufferedLux) {
+ logWebhook(`🔄 Found buffered Lux for ${symbol} — processing as confirmed signal`);
+ // Simulate the Lux signal with buffered data
+ const simulatedData = {
+ indicator: "LUX_ALGO",
+ symbol,
+ signal: athDir === "UP" ? "trendline_break_up" : "trendline_break_down",
+ price: bufferedLux.price,
+ swing_low: bufferedLux.swingLow,
+ swing_high: bufferedLux.swingHigh,
+ tf: data.tf || "1"
+ };
+ // Process the buffered Lux signal (recursive call with ATH now available)
+ setImmediate(() => processTvWebhook(simulatedData));
+ return; // Don't send ATH waiting message since we're processing immediately
+ }
+ 
+ const athArrow = athDir === "UP" ? "🟢⬆️" : athDir === "DOWN" ? "🔴⬇️" : "⚡";
+ const athTime = new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: true });
+ 
+ // Get spread for ATH alert (separation already calculated above)
+ let spreadInfo = "?";
+ let sepInfo = "?";
+ try {
+ const spreadData = await getLiveSpread(symbol);
+ spreadInfo = spreadData.spread.toFixed(1);
+ } catch(e) {}
+ if (sepResult) {
+ const sepIcon = sepResult.pass ? "✅" : "❌";
+ sepInfo = `${sepIcon} ${sepResult.separationPips.toFixed(1)} pips (${sepResult.separationRatio.toFixed(1)}x ATR)`;
+ }
+ 
+ const athMsg = `${athArrow} ATH SIGNAL: ${symbol}\nDir: ${athDir || "?"} | Price: ${data.price || "?"} | ${athTime} ET\nSpread: ${spreadInfo} pips | EMA Sep: ${sepInfo}\nWaiting for LuxAlgo TL break (0-2 candles)...`;
+ sendToAll([SMITH_NUMBER, YOUR_NUMBER], athMsg);
+ return;
+ }
+
+ // ── LuxAlgo TL Break ────────────────────────────────────────────────────────
+ if ((type === "LUX_TL_BREAK" || type === "LUX_ALGO") && symbol) {
+ // Skip notifications during no-trade window
+ if (isHighSpreadWindow()) {
+ logWebhook(`⏸️ LUX ${symbol} — no-trade window, suppressing notification`);
+ return;
+ }
+
+ const ath = lastAth.get(symbol);
+
+ if (!ath) {
+ // Get direction for buffering
+ let luxDir = getDir(data.signal || data.dir);
+ if (!luxDir && data.break_dir) {
+ const bd = parseFloat(data.break_dir);
+ if (bd > 0) luxDir = "UP";
+ else if (bd < 0) luxDir = "DOWN";
+ }
+ 
+ // Buffer the Lux signal for 5 minutes
+ if (luxDir) {
+ const swingLow = parseFloat(data.swing_low) || null;
+ const swingHigh = parseFloat(data.swing_high) || null;
+ bufferLux(symbol, luxDir, idx, data.price, swingLow, swingHigh);
+ }
+ 
+ const time = new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: true });
+ const warnMsg = `⚠️ UNCONFIRMED: ${symbol}\nLux TL Break fired but NO ATH signal yet\nPrice: ${data.price || ""} | ${time} ET\n(Waiting for ATH Flow confirmation)`;
+ console.log(warnMsg.replace(/\n/g, " | "));
+ exec(`openclaw agent --agent sonnet --message ${JSON.stringify("SIGNAL_NOTIFY:" + warnMsg)}`, { timeout: 8000 }, () => {});
+ return;
+ }
+
+ // ── Timing check (0-2 candles, same candle valid) ───────────────────────
+ let candlesAfter = Math.abs(idx - ath.idx);
+ if (candlesAfter > 2) {
+ // Wait 500ms and re-check — ATH might arrive same candle but process slightly later
+ logWebhook(`⏳ LUX found old ATH (${candlesAfter} candles) — waiting 500ms for fresh ATH...`);
+ await new Promise(r => setTimeout(r, 500));
+ ath = athStore[symbol];
+ if (ath) {
+ candlesAfter = Math.abs(idx - ath.idx);
+ logWebhook(`🔄 Re-checked: ATH now ${candlesAfter} candles old`);
+ }
+ if (!ath || candlesAfter > 2) {
+ logWebhook(`⏭️ LUX ignored — ${candlesAfter} candles after ATH (need 0-2)`);
+ const skipTime = new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: true });
+ const skipMsg = `⏭️ SKIP: ${symbol}\nLux TL break came ${candlesAfter} candles after ATH (need 0-2)\nPrice: ${data.price || "?"} | ${skipTime} ET`;
+ sendIMessage(SMITH_NUMBER, skipMsg);
+ return;
+ }
+ logWebhook(`✅ Fresh ATH arrived — proceeding with trade`);
+ }
+
+ // ── Direction — from signal name, break_dir plot, or ATH fallback ─────────
+ let luxDir = getDir(data.signal || data.dir);
+
+ // Handle break_dir from alertcondition plot: "1" = UP, "-1" = DOWN
+ if (!luxDir && data.break_dir) {
+ const bd = parseFloat(data.break_dir);
+ if (bd > 0) luxDir = "UP";
+ else if (bd < 0) luxDir = "DOWN";
+ if (luxDir) logWebhook(`ℹ️ Direction from break_dir plot: ${luxDir} (${symbol})`);
+ }
+
+ if (!luxDir && ath.direction) {
+ luxDir = ath.direction;
+ logWebhook(`ℹ️ No direction in Lux payload — inherited from ATH: ${luxDir} (${symbol})`);
+ }
+
+ if (!luxDir) {
+ logWebhook(`⏭️ LUX rejected — no direction in payload and no ATH to inherit from (${symbol})`);
+ const skipTime = new Date().toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour12: true });
+ const nodirMsg = `⏭️ SKIP: ${symbol}\nLux fired with no direction and no ATH stored\nPrice: ${data.price || "?"} | ${skipTime} ET`;
+ sendIMessage(SMITH_NUMBER, nodirMsg);
+ return;
+ }
+
+ // ── Direction comes from LuxAlgo signal (ATH direction may be unavailable) ─
+ logWebhook(`📐 Direction: luxDir=${luxDir} | ath.direction=${ath.direction || "null"}`);
+
+ // ── Direction match check — ATH and Lux must agree ───────────────────────
+ if (ath.direction && luxDir !== ath.direction) {
+ logWebhook(`⏭️ DIRECTION MISMATCH: ATH=${ath.direction} vs Lux=${luxDir} — skipping ${symbol}`);
+ const skipTime = new Date().toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour12: true });
+ const mismatchMsg = `⏭️ SKIP: ${symbol}\nDirection mismatch: ATH=${ath.direction}, Lux=${luxDir}\nPrice: ${data.price || "?"} | ${skipTime} ET`;
+ sendIMessage(YOUR_NUMBER, mismatchMsg);
+ if (ONE_SHOT_PER_ATH) { lastAth.delete(symbol); saveAth(); }
+ return;
+ }
+
+ // ── ATH price invalidation — DISABLED ────────────────────────────────────
+ // (Commented out per Smith's request)
+
+ // ── Pine Script OB filter — DISABLED (logging only) ────────────────────────
+ if (String(data.ob_filtered) === "true" || String(data.ob_filtered) === "1") {
+ const obfType = luxDir === "UP" ? "bearish" : "bullish";
+ logWebhook(`ℹ️ OB NOTE: ${symbol} ${luxDir} — ${obfType} OB present but filter DISABLED — proceeding`);
+ }
+
+ // ── HTF Pivot Trend — DATA COLLECTION MODE (logs but does NOT block) ─────
+ const htfAligned = String(data.htf_aligned);
+ const htf5 = data.htf_5m || "?";
+ const htf15 = data.htf_15m || "?";
+ const htf30 = data.htf_30m || "?";
+ const htf60 = data.htf_60m || "?";
+ const htfLabel = (v) => v == 1 ? "▲" : v == -1 ? "▼" : "—";
+ const htfDetail = `5m:${htfLabel(htf5)} 15m:${htfLabel(htf15)} 30m:${htfLabel(htf30)} 60m:${htfLabel(htf60)}`;
+ if (htfAligned === "1") {
+ logWebhook(`✅ HTF ALIGNED: ${symbol} ${luxDir} — ${htfDetail}`);
+ } else {
+ logWebhook(`ℹ️ HTF NOT ALIGNED: ${symbol} ${luxDir} — ${htfDetail} — proceeding anyway (data collection)`);
+ }
+
+ // ── News check ───────────────────────────────────────────────────────────
+ let newsCheckFailed = false;
+ const newsResult = await checkNews(symbol, NEWS_WINDOW_MIN).catch((e) => {
+ console.log(`⚠️ News check failed for ${symbol}: ${e.message}`);
+ newsCheckFailed = true;
+ return { clear: true, events: [] };
+ });
+ console.log(`📰 News check for ${symbol}: ${newsResult.clear ? "CLEAR" : "RED — " + newsResult.events.map(e => e.title).join(", ")}`);
+ if (newsCheckFailed) {
+ sendIMessage(SMITH_NUMBER, `⚠️ NEWS CHECK FAILED for ${symbol}\nForexFactory unreachable — proceeding with trade\nManually verify no red news before entry`);
+ }
+
+ // ── BLOCK trades on red news (30 min before/after) ──────────────────────
+ if (!newsResult.clear && newsResult.events && newsResult.events.length > 0) {
+ const ev = newsResult.events[0];
+ const skipTime = new Date().toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour12: true });
+ const skipMsg = `🚫 NEWS BLOCKED: ${symbol}\n${ev.country} ${ev.title}\nWithin ${NEWS_WINDOW_MIN}min of high-impact red news\nPrice: ${data.price || '?'} | ${skipTime} ET`;
+ logWebhook(`🚫 NEWS BLOCKED: ${symbol} — ${ev.country} ${ev.title} within ${NEWS_WINDOW_MIN}min window`);
+ sendIMessage(SMITH_NUMBER, skipMsg);
+ if (ONE_SHOT_PER_ATH) { lastAth.delete(symbol); saveAth(); }
+ return;
+ }
+
+ // ── Cooldown check (no re-entry after recent SL) ─────────────────────────
+ const cooldownMins = isOnCooldown(symbol);
+ if (cooldownMins) {
+ const skipTime = new Date().toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour12: true });
+ const skipMsg = `⏸️ COOLDOWN: ${symbol}\nRecent SL hit — ${cooldownMins}min remaining\nPrice: ${data.price || '?'} | ${skipTime} ET`;
+ logWebhook(`⏸️ COOLDOWN BLOCKED: ${symbol} — ${cooldownMins}min remaining`);
+ sendIMessage(SMITH_NUMBER, skipMsg);
+ if (ONE_SHOT_PER_ATH) { lastAth.delete(symbol); saveAth(); }
+ return;
+ }
+
+ // ── Spread window checked BEFORE consuming the ATH ───────────────────────
+ if (isHighSpreadWindow()) {
+ const skipTime = new Date().toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour12: true });
+ logWebhook(`⏸️ SKIPPED: High spread window (4:00-7:29 PM ET) — ATH preserved for ${symbol}`);
+ const spreadMsg = `⏸️ SKIPPED: ${symbol} ${luxDir}\nHIGH SPREAD WINDOW (4:00-7:29 PM ET)\nPrice: ${data.price || '?'} | ${skipTime} ET\nWill resume at 7:30 PM\n⚠️ ATH signal preserved — still live`;
+ sendIMessage(SMITH_NUMBER, spreadMsg);
+ return;
+ }
+
+ // ── Duplicate trade filter + Margin check ──
+ const oandaInstrument = symbol.length === 6 ? symbol.substring(0,3) + "_" + symbol.substring(3,6) : symbol;
+ try {
+ // Get account summary for margin check
+ const accountData = await new Promise((resolve, reject) => {
+ const req = https.get({
+ hostname: "api-fxpractice.oanda.com",
+ path: `/v3/accounts/${process.env.OANDA_ACCOUNT_ID}/summary`,
+ headers: { "Authorization": `Bearer ${process.env.OANDA_API_KEY}` }
+ }, (res) => {
+ let d = "";
+ res.on("data", c => d += c);
+ res.on("end", () => {
+ try { resolve(JSON.parse(d).account || {}); }
+ catch(e) { resolve({}); }
+ });
+ });
+ req.on("error", () => resolve({}));
+ req.end();
+ });
+
+ // Get open trades for duplicate check
+ const openTrades = await new Promise((resolve, reject) => {
+ const req = https.get({
+ hostname: "api-fxpractice.oanda.com",
+ path: `/v3/accounts/${process.env.OANDA_ACCOUNT_ID}/openTrades`,
+ headers: { "Authorization": `Bearer ${process.env.OANDA_API_KEY}` }
+ }, (res) => {
+ let d = "";
+ res.on("data", c => d += c);
+ res.on("end", () => {
+ try { resolve(JSON.parse(d).trades || []); }
+ catch(e) { resolve([]); }
+ });
+ });
+ req.on("error", () => resolve([]));
+ req.end();
+ });
+
+ // Check margin availability (skip if less than 20% margin available)
+ const balance = parseFloat(accountData.balance) || 0;
+ const marginAvailable = parseFloat(accountData.marginAvailable) || 0;
+ const marginPct = balance > 0 ? (marginAvailable / balance) * 100 : 0;
+ if (marginPct < 20) {
+ const skipTime = new Date().toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour12: true });
+ logWebhook(`⏭️ MARGIN FILTER: Only ${marginPct.toFixed(1)}% margin available — skipping ${symbol}`);
+ const marginMsg = `⏭️ SKIP: ${symbol} ${luxDir}\nInsufficient margin (${marginPct.toFixed(1)}% available, need 20%+)\nPrice: ${data.price || "?"} | ${skipTime} ET`;
+ sendIMessage(YOUR_NUMBER, marginMsg);
+ if (ONE_SHOT_PER_ATH) { lastAth.delete(symbol); saveAth(); }
+ return;
+ }
+
+ // Duplicate check
+ const hasOpenPosition = openTrades.some(t => t.instrument === oandaInstrument);
+ if (hasOpenPosition) {
+ const skipTime = new Date().toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour12: true });
+ logWebhook(`⏭️ DUPLICATE FILTER: Already have open ${symbol} position — skipping`);
+ const dupMsg = `⏭️ SKIP: ${symbol} ${luxDir}\nAlready have open position on this pair\nPrice: ${data.price || "?"} | ${skipTime} ET`;
+ sendIMessage(YOUR_NUMBER, dupMsg);
+ if (ONE_SHOT_PER_ATH) { lastAth.delete(symbol); saveAth(); }
+ return;
+ }
+ } catch(e) {
+ logWebhook(`⚠️ Could not check account/trades: ${e.message} — proceeding anyway`);
+ }
+
+ // ── All checks passed — safe to consume ATH and proceed ──────────────────
+ logWebhook(`🚀 CONFIRMED: ${symbol} ${luxDir} — ${candlesAfter} candle(s) after ATH`);
+ if (ONE_SHOT_PER_ATH) { lastAth.delete(symbol); saveAth(); }
+ notifySmith(symbol, luxDir, candlesAfter, data.price, newsResult);
+
+ // ── SL/TP calculation — priority: Lux v3 swing → ATH swing → ATH high/low → fallback ─
+ // v3 indicator uses true 5-bar swing pattern on M1 (same TF as signal)
+ // Server calcSwing() uses M5 candles + only 4-bar lookback — less accurate
+ const price = parseFloat(data.price) || 0;
+ const isJPY = symbol.includes("JPY");
+ const slBuffer = isJPY ? 0.005 : 0.00005; // 0.5 pip buffer (JPY: 0.01/pip, others: 0.0001/pip)
+
+ // Priority 1: Lux v3 payload swings (true swing pattern, M1, 30-bar lookback)
+ const luxSwingSL = luxDir === "UP"
+ ? parseFloat(data.swing_low) || 0
+ : parseFloat(data.swing_high) || 0;
+ const luxSwingTP = luxDir === "UP"
+ ? parseFloat(data.swing_high) || 0
+ : parseFloat(data.swing_low) || 0;
+
+ // Priority 2: ATH-time swings (server-side calcSwing, M5, 4-bar lookback)
+ const athSwingSL = luxDir === "UP"
+ ? parseFloat(ath.athSwingLow) || 0
+ : parseFloat(ath.athSwingHigh) || 0;
+ const athSwingTP = luxDir === "UP"
+ ? parseFloat(ath.athSwingHigh) || 0
+ : parseFloat(ath.athSwingLow) || 0;
+
+ // Priority 3: ATH candle high/low
+ const athHigh = parseFloat(ath.high) || 0;
+ const athLow = parseFloat(ath.low) || 0;
+ const athCandle = luxDir === "DOWN" ? athHigh : athLow;
+
+ // ── SL resolution ──
+ let sl, slSource;
+ if (luxSwingSL > 0) {
+ // v3 indicator swing (best — true pattern, same TF, 30-bar lookback)
+ sl = luxDir === "UP"
+ ? (luxSwingSL - slBuffer).toFixed(5)
+ : (luxSwingSL + slBuffer).toFixed(5);
+ slSource = luxDir === "UP" ? "lux_swing_low" : "lux_swing_high";
+ } else if (athSwingSL > 0) {
+ // ATH-time swing (server-side fallback)
+ sl = luxDir === "UP"
+ ? (athSwingSL - slBuffer).toFixed(5)
+ : (athSwingSL + slBuffer).toFixed(5);
+ slSource = luxDir === "UP" ? "ath_swing_low" : "ath_swing_high";
+ } else if (athCandle > 0) {
+ sl = luxDir === "DOWN"
+ ? (athCandle + slBuffer).toFixed(5)
+ : (athCandle - slBuffer).toFixed(5);
+ slSource = luxDir === "DOWN" ? "ath_high" : "ath_low";
+ } else {
+ const fallbackPct = { BTCUSD: 0.012, ETHUSD: 0.015, NAS100: 0.006, US30: 0.006, XAUUSD: 0.005, XAGUSD: 0.008 }[symbol] || 0.004;
+ sl = luxDir === "UP"
+ ? (price - price * fallbackPct).toFixed(5)
+ : (price + price * fallbackPct).toFixed(5);
+ slSource = "pct_fallback";
+ sendIMessage(SMITH_NUMBER, `⚠️ SL FALLBACK: ${symbol}\nNo swing data — using ${(fallbackPct * 100).toFixed(1)}% from entry\nSL: ${sl} | Entry: ${price}`);
+ }
+
+ // ── TP resolution — always 1:1 mirror of SL distance ──
+ const slDist = Math.abs(price - parseFloat(sl));
+ const tp = luxDir === "UP"
+ ? (price + slDist).toFixed(5)
+ : (price - slDist).toFixed(5);
+ const tpSource = "1:1_mirror";
+ const tpDist = Math.abs(parseFloat(tp) - price);
+ const rrRatio = slDist > 0 ? (tpDist / slDist).toFixed(2) : "?";
+ logWebhook(`📐 SL: ${sl} (${slSource}) | TP: ${tp} (${tpSource}) | R:R 1:${rrRatio} | athSL=${athSwingSL} athTP=${athSwingTP} | luxSL=${luxSwingSL} luxTP=${luxSwingTP} | price=${price}`);
+
+ // ── EMA quality check (angle + distance from 55 EMA) ─────────────────────
+ let slopeResult = null;
+ try {
+ // Keep slope logging for data collection
+ slopeResult = await getEmaSlope(symbol, ath.direction);
+ const slopeLine = JSON.stringify({
+ ts: new Date().toISOString(),
+ symbol,
+ direction: luxDir,
+ slope: slopeResult.slope,
+ slopePct: slopeResult.slopePct,
+ stackOk: slopeResult.stackOk,
+ slopeOk: slopeResult.slopeOk,
+ pass: slopeResult.pass,
+ price: parseFloat(data.price) || 0,
+ spread: null,
+ htf: {
+ tf5: data.htf_5m || null,
+ tf15: data.htf_15m || null,
+ tf30: data.htf_30m || null,
+ tf60: data.htf_60m || null,
+ aligned: data.htf_aligned || null,
+ allUp: [data.htf_5m, data.htf_15m, data.htf_30m, data.htf_60m].every(v => String(v) === "1"),
+ allDown: [data.htf_5m, data.htf_15m, data.htf_30m, data.htf_60m].every(v => String(v) === "-1"),
+ score: [data.htf_5m, data.htf_15m, data.htf_30m, data.htf_60m]
+ .filter(v => luxDir === "UP" ? String(v) === "1" : String(v) === "-1").length
+ }
+ }) + "\n";
+ fs.appendFileSync(process.env.HOME + "/tv-webhook/ema_slope.log", slopeLine);
+ } catch(e) {
+ logWebhook(`⚠️ EMA slope logging failed for ${symbol}: ${e.message}`);
+ }
+
+ // ── EMA quality gate — angles + distance from 55 EMA ─────────────────────
+ let qualResult = null;
+ try {
+ const currentPrice = parseFloat(data.price) || 0;
+ qualResult = await getEmaQuality(symbol, luxDir, currentPrice);
+
+ logWebhook(
+ `📐 EMA quality [${symbol}]: ` +
+ `angles=${qualResult.anglesAligned ? "✅" : "❌"} ` +
+ `(55=${qualResult.angle55.toFixed(1)}p 233=${qualResult.angle233.toFixed(1)}p 987=${qualResult.angle987.toFixed(1)}p) | ` +
+ `innerSep=${qualResult.innerSepNow.toFixed(1)}p | outerSep=${qualResult.outerSepNow.toFixed(1)}p | ` +
+ `dist55=${qualResult.distanceFromEma.toFixed(1)}p (${qualResult.distanceRatio.toFixed(2)}x ATR) | ` +
+ `${qualResult.pass ? "✅ PASS" : "❌ BLOCK"}`
+ );
+
+ if (!qualResult.pass) {
+ const skipTime = new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: true });
+ const reason = qualResult.reasons.join(" | ");
+ logWebhook(`⏭️ QUALITY BLOCK [${symbol}]: ${reason}`);
+ sendToAll([SMITH_NUMBER, YOUR_NUMBER],
+ `⏭️ SKIPPED: ${symbol} ${luxDir}\n${reason}\nPrice: ${currentPrice} | ${skipTime} ET`
+ );
+ return;
+ }
+ } catch(e) {
+ logWebhook(`⚠️ EMA quality check failed for ${symbol}: ${e.message} — proceeding anyway`);
+ }
+
+ // ── Live spread filter (tiered limits by pair type) ────────────────────────
+ // Updated Mar 15 2026: Tiered spreads based on actual market data
+ let spreadData = null;
+ try {
+ spreadData = await getLiveSpread(symbol);
+ const spreadTiers = {
+ // Wider exotic crosses
+ AUDNZD: 4.0, NZDJPY: 4.0, CADJPY: 4.0,
+ EURAUD: 4.5, EURCAD: 4.5, NZDCAD: 4.5,
+ };
+ const isJPY = symbol.includes("JPY");
+ const maxSpread = spreadTiers[symbol] || (isJPY ? 3.0 : 2.5);
+ logWebhook(`📊 Live spread [${symbol}]: ${spreadData.spread.toFixed(1)} pips (max ${maxSpread})`);
+ if (spreadData.spread > maxSpread) {
+ const skipTime = new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: true });
+ const skipMsg = `⏭️ SPREAD SKIP: ${symbol}\nSpread: ${spreadData.spread.toFixed(1)} pips (max ${maxSpread})\nPrice: ${price} | ${skipTime} ET`;
+ logWebhook(`⏭️ SPREAD FILTER BLOCKED: ${symbol} — spread ${spreadData.spread.toFixed(1)} > ${maxSpread} pips`);
+ sendIMessage(SMITH_NUMBER, skipMsg);
+ return;
+ }
+ } catch(e) {
+ logWebhook(`⚠️ Spread check failed for ${symbol}: ${e.message} — proceeding anyway`);
+ }
+
+ // ── Execute trade (single consolidated notification) ───────────────────────
+ const tradeMode = PAPER_TRADING ? "📝 PAPER" : "🔴 LIVE";
+ const arrowPre = luxDir === "UP" ? "🟢⬆️" : "🔴⬇️";
+
+ placeTrade(symbol, luxDir, price, ath, sl, tp)
+ .then(r => {
+ logWebhook(`✅ ${PAPER_TRADING ? "PAPER" : "LIVE"} TRADE PLACED: ${JSON.stringify(r)}`);
+ if (r) saveTrade(r);
+ const tNow = new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: true });
+ const qualLine = qualResult
+ ? `📐 EMA: angles=${qualResult.anglesAligned ? "✅" : "❌"} | innerSep=${qualResult.innerSepNow?.toFixed(1)}p | outerSep=${qualResult.outerSepNow?.toFixed(1)}p | dist55=${qualResult.distanceFromEma?.toFixed(1)}p (${qualResult.distanceRatio?.toFixed(2)}x)`
+ : "";
+ const afterMsg = `${arrowPre} TRADE EXECUTED: ${symbol} [${tradeMode}]\n${luxDir} @ ${r.fillPrice || r.price} | ${tNow} ET\nSL: ${r.sl} (${slSource}) | TP: ${r.tp} (${tpSource}) | R:R 1:${rrRatio}\nSpread: ${spreadData?.spread?.toFixed(1) || "?"} pips | ATR: ${slopeResult?.slopePct?.toFixed(0) || "?"}%\n${qualLine}\nRisk: $${r.riskAmt ? r.riskAmt.toFixed(2) : "?"}`;
+ console.log("📱 TRADE:", afterMsg.replace(/\n/g, " | "));
+ sendToAll([SMITH_NUMBER, YOUR_NUMBER], afterMsg);
+ })
+ .catch(async e => {
+ // RETRY DISABLED — was causing duplicate trades
+ logWebhook(`❌ TRADE ERR: ${e.message}`);
+ const warnMsg = `⚠️ TRADE FAILED: ${symbol} ${luxDir}\n${e.message}\nManual execution may be needed`;
+ sendToAll([SMITH_NUMBER, YOUR_NUMBER], warnMsg);
+ });
+ }
+}
+
+// ── EMA slope calculation ─────────────────────────────────────────────────────
+
+function pipSize(symbol) {
+ return symbol.includes("JPY") ? 0.01 : 0.0001;
+}
+
+function fetchOandaCandles(symbol, count) {
+ return new Promise((resolve, reject) => {
+ // Convert AUDNZD to AUD_NZD format
+ const instrument = symbol.length === 6 
+ ? symbol.substring(0,3) + "_" + symbol.substring(3,6) 
+ : symbol.replace("/", "_");
+ const url = `https://api-fxpractice.oanda.com/v3/instruments/${instrument}/candles?count=${count}&granularity=M1&price=M`;
+ const options = {
+ headers: {
+ "Authorization": `Bearer ${process.env.OANDA_API_KEY}`,
+ "Content-Type": "application/json"
+ }
+ };
+ https.get(url, options, res => {
+ let d = "";
+ res.on("data", c => d += c);
+ res.on("end", () => {
+ try {
+ const json = JSON.parse(d);
+ const candles = (json.candles || []).map(c => ({
+ o: parseFloat(c.mid.o),
+ h: parseFloat(c.mid.h),
+ l: parseFloat(c.mid.l),
+ c: parseFloat(c.mid.c)
+ }));
+ resolve(candles);
+ } catch(e) { reject(e); }
+ });
+ }).on("error", reject);
+ });
+}
+
+function calcEMA(closes, period) {
+ const k = 2 / (period + 1);
+ let ema = closes[0];
+ const out = [ema];
+ for (let i = 1; i < closes.length; i++) {
+ ema = closes[i] * k + ema * (1 - k);
+ out.push(ema);
+ }
+ return out;
+}
+
+// Check live spread before entry (Mar 11 2026)
+async function getLiveSpread(symbol) {
+ const oandaSym = symbol.slice(0,3) + "_" + symbol.slice(3);
+ return new Promise((resolve) => {
+ https.get({
+ hostname: 'api-fxpractice.oanda.com',
+ path: `/v3/accounts/${process.env.OANDA_ACCOUNT_ID}/pricing?instruments=${oandaSym}`,
+ headers: { 'Authorization': `Bearer ${process.env.OANDA_API_KEY}` }
+ }, (res) => {
+ let d = '';
+ res.on('data', c => d += c);
+ res.on('end', () => {
+ try {
+ const price = JSON.parse(d).prices?.[0];
+ if (!price) return resolve({ spread: 999, bid: 0, ask: 0 });
+ const bid = parseFloat(price.bids[0].price);
+ const ask = parseFloat(price.asks[0].price);
+ const isJPY = symbol.includes('JPY');
+ const spread = (ask - bid) * (isJPY ? 100 : 10000);
+ resolve({ spread, bid, ask });
+ } catch { resolve({ spread: 999, bid: 0, ask: 0 }); }
+ });
+ }).on('error', () => resolve({ spread: 999, bid: 0, ask: 0 }));
+ });
+}
+
+async function getEmaSlope(symbol, direction) {
+ // Fetch enough candles for 987 EMA
+ const candles = await fetchOandaCandles(symbol, 1050);
+ if (candles.length < 100) throw new Error(`Not enough candles: ${candles.length}`);
+
+ // Extract closes for EMA calculation
+ const closes = candles.map(c => c.c);
+
+ // Calculate all three EMAs
+ const ema55 = calcEMA(closes, 55);
+ const ema233 = calcEMA(closes, 233);
+ const ema987 = calcEMA(closes, Math.min(987, closes.length));
+
+ const e55 = ema55[ema55.length - 1];
+ const e233 = ema233[ema233.length - 1];
+ const e987 = ema987[ema987.length - 1];
+
+ // Stack order: SHORT needs 987 > 233 > 55 | LONG needs 55 > 233 > 987
+ const stackOk = direction === "UP"
+ ? (e55 > e233 && e233 > e987)
+ : (e987 > e233 && e233 > e55);
+
+ // 55 EMA slope over last 10 candles in pips
+ const e55Then = ema55[ema55.length - 11];
+ const pip = pipSize(symbol);
+ const slope = (e55 - e55Then) / pip / 10;
+
+ // Proper ATR using True Range over last 14 candles
+ // True Range = MAX of: (high-low), |high-prevClose|, |low-prevClose|
+ const recent = candles.slice(-15);
+ let atrSum = 0;
+ for (let i = 1; i < recent.length; i++) {
+ const high = recent[i].h;
+ const low = recent[i].l;
+ const prevClose = recent[i - 1].c;
+ const tr = Math.max(
+ high - low,
+ Math.abs(high - prevClose),
+ Math.abs(low - prevClose)
+ );
+ atrSum += tr;
+ }
+ const atr = (atrSum / 14) / pip; // ATR in pips
+ const slopePct = atr > 0 ? (Math.abs(slope) / atr) * 100 : 0;
+
+ // Direction aligned + minimum 12% of ATR
+ const MIN_SLOPE_PCT = 12;
+ const directionAligned = direction === "UP" ? slope > 0 : slope < 0;
+ const slopeOk = directionAligned && slopePct >= MIN_SLOPE_PCT;
+ const pass = stackOk && slopeOk;
+
+ const reasons = [];
+ if (!stackOk) reasons.push(`stack wrong (55=${e55.toFixed(5)} 233=${e233.toFixed(5)} 987=${e987.toFixed(5)})`);
+ if (!slopeOk) reasons.push(`slope weak (${slope.toFixed(3)} pips/c = ${slopePct.toFixed(1)}% ATR, need ${MIN_SLOPE_PCT}%, aligned=${directionAligned})`);
+
+ return { pass, slope, slopePct, atr, stackOk, slopeOk, e55, e233, e987, reasons };
+}
+
+async function getEmaQuality(symbol, direction, entryPrice) {
+ const candles = await fetchOandaCandles(symbol, 1050);
+ if (candles.length < 100) throw new Error(`Not enough candles: ${candles.length}`);
+
+ const closes = candles.map(c => c.c);
+ const pip = pipSize(symbol);
+
+ // ── EMA arrays ──────────────────────────────────────────────────────────────
+ const ema55arr = calcEMA(closes, 55);
+ const ema233arr = calcEMA(closes, 233);
+ const ema987arr = calcEMA(closes, Math.min(987, closes.length));
+
+ const e55 = ema55arr[ema55arr.length - 1];
+ const e233 = ema233arr[ema233arr.length - 1];
+ const e987 = ema987arr[ema987arr.length - 1];
+
+ // ── ATR (True Range, 14 candles) ────────────────────────────────────────────
+ const recent = candles.slice(-15);
+ let atrSum = 0;
+ for (let i = 1; i < recent.length; i++) {
+ const tr = Math.max(
+ recent[i].h - recent[i].l,
+ Math.abs(recent[i].h - recent[i - 1].c),
+ Math.abs(recent[i].l - recent[i - 1].c)
+ );
+ atrSum += tr;
+ }
+ const atr = (atrSum / 14) / pip;
+
+ // ── FILTER 1: EMA Angles ────────────────────────────────────────────────────
+ // All three EMAs must angle in trade direction
+ // Both inner (233 vs 55) and outer (987 vs 55) separation must be growing
+ const e55_10ago = ema55arr[ema55arr.length - 11];
+ const e233_10ago = ema233arr[ema233arr.length - 11];
+ const e987_20ago = ema987arr[ema987arr.length - 21];
+
+ const angle55 = (e55 - e55_10ago) / pip;
+ const angle233 = (e233 - e233_10ago) / pip;
+ const angle987 = (e987 - e987_20ago) / pip;
+
+ const anglesAligned = direction === 'UP'
+ ? (angle55 > 0 && angle233 > 0 && angle987 > 0)
+ : (angle55 < 0 && angle233 < 0 && angle987 < 0);
+
+ const innerSepNow = Math.abs(e55 - e233) / pip;
+ const outerSepNow = Math.abs(e55 - e987) / pip;
+
+ const angleOk = anglesAligned;
+
+ // ── FILTER 2: Distance from 55 EMA ───────────────────────────────────────────
+ // Entry must be within flat pip threshold of the 55 EMA
+ // Michael's examples show 1-3 pips from 55 EMA at entry (JPY = 8 pips)
+ const distanceFromEma = Math.abs(entryPrice - e55) / pip;
+ const distanceRatio = atr > 0 ? distanceFromEma / atr : 999; // kept for logging
+ const maxDist = symbol.includes("JPY") ? 8.0 : 3.0;
+ const distanceOk = distanceFromEma <= maxDist;
+
+ // ── Result ──────────────────────────────────────────────────────────────────
+ const pass = angleOk && distanceOk;
+
+ const reasons = [];
+ if (!anglesAligned) reasons.push(
+ `EMA angles misaligned (55=${angle55.toFixed(1)}p 233=${angle233.toFixed(1)}p 987=${angle987.toFixed(1)}p)`
+ );
+
+ if (!distanceOk) reasons.push(
+ `entry too far from 55 EMA (${distanceFromEma.toFixed(1)}p, max ${maxDist}p)`
+ );
+
+ return {
+ pass, angleOk, distanceOk,
+ anglesAligned,
+ angle55, angle233, angle987,
+ innerSepNow, outerSepNow,
+ distanceFromEma, distanceRatio,
+ e55, e233, e987, atr,
+ reasons
+ };
+}
+
+// ── Continuation candle validation ────────────────────────────────────────────
+// After ATH fires, each candle until Lux must close in the signal direction
+// LONG: close >= open (green) | SHORT: close <= open (red)
+async function validateContinuationCandles(symbol, direction, candlesAfter) {
+ if (candlesAfter === 0) return { pass: true, reason: "same candle" };
+ 
+ // Fetch recent candles (candlesAfter + 1 for safety)
+ const candles = await fetchOandaCandles(symbol, candlesAfter + 2);
+ if (candles.length < candlesAfter) {
+ return { pass: true, reason: "insufficient data" }; // Don't block on data issues
+ }
+ 
+ // Check the candles between ATH and Lux (excluding current candle)
+ // We check the last N candles before the current one
+ const toCheck = candles.slice(-(candlesAfter + 1), -1); // exclude current candle
+ 
+ for (let i = 0; i < toCheck.length; i++) {
+ const c = toCheck[i];
+ const isGreen = c.c >= c.o;
+ const isRed = c.c <= c.o;
+ 
+ if (direction === "UP" && !isGreen) {
+ return { 
+ pass: false, 
+ reason: `candle ${i + 1}/${candlesAfter} closed red (against LONG)`,
+ failedCandle: i + 1
+ };
+ }
+ if (direction === "DOWN" && !isRed) {
+ return { 
+ pass: false, 
+ reason: `candle ${i + 1}/${candlesAfter} closed green (against SHORT)`,
+ failedCandle: i + 1
+ };
+ }
+ }
+ 
+ return { pass: true, reason: `${candlesAfter} continuation candles OK` };
+}
+
+async function getEmaSeparation(symbol, direction) {
+ // Fetch enough candles for 987 EMA
+ const candles = await fetchOandaCandles(symbol, 1050);
+ if (candles.length < 100) throw new Error(`Not enough candles: ${candles.length}`);
+
+ const closes = candles.map(c => c.c);
+
+ // Calculate all three EMAs
+ const ema55 = calcEMA(closes, 55);
+ const ema233 = calcEMA(closes, 233);
+ const ema987 = calcEMA(closes, Math.min(987, closes.length));
+
+ const e55 = ema55[ema55.length - 1];
+ const e233 = ema233[ema233.length - 1];
+ const e987 = ema987[ema987.length - 1];
+ const pip = pipSize(symbol);
+
+ // Stack order check
+ // SHORT: 987 > 233 > 55 | LONG: 55 > 233 > 987
+ const stackOk = direction === "UP"
+ ? (e55 > e233 && e233 > e987)
+ : (e987 > e233 && e233 > e55);
+
+ // EMA separation — distance between 987 and 55 in pips
+ const separationPips = Math.abs(e987 - e55) / pip;
+
+ // ATR over last 14 candles using True Range
+ const recent = candles.slice(-15);
+ let atrSum = 0;
+ for (let i = 1; i < recent.length; i++) {
+ const high = recent[i].h;
+ const low = recent[i].l;
+ const prevClose = recent[i - 1].c;
+ const tr = Math.max(
+ high - low,
+ Math.abs(high - prevClose),
+ Math.abs(low - prevClose)
+ );
+ atrSum += tr;
+ }
+ const atr = (atrSum / 14) / pip;
+ const separationRatio = atr > 0 ? separationPips / atr : 0;
+
+ // Main filter — separation must be at least 1.5x ATR
+ const MIN_SEPARATION_RATIO = 1.5;
+ const separationOk = stackOk && separationRatio >= MIN_SEPARATION_RATIO;
+
+ const reasons = [];
+ if (!stackOk) reasons.push(`stack wrong (55=${e55.toFixed(5)} 233=${e233.toFixed(5)} 987=${e987.toFixed(5)})`);
+ if (!separationOk && stackOk) reasons.push(`EMAs bunched (sep=${separationPips.toFixed(2)} pips = ${separationRatio.toFixed(2)}x ATR, need ${MIN_SEPARATION_RATIO}x)`);
+
+ return { pass: separationOk, stackOk, separationPips, separationRatio, atr, e55, e233, e987, reasons };
+}
+// ─────────────────────────────────────────────────────────────────────────────
+
+// ── Routes ────────────────────────────────────────────────────────────────────
+app.get("/", (req, res) => res.status(200).send("OK"));
+app.get("/stats", (req, res) => res.status(200).json(getStats()));
+app.get("/health", (req, res) => res.status(200).json({ ok: true, uptime: process.uptime() }));
+
+// Endpoint for trade_monitor to set cooldown when SL hit
+app.post("/cooldown", (req, res) => {
+ const symbol = req.body.symbol || req.query.symbol;
+ if (!symbol) return res.status(400).json({ error: "symbol required" });
+ const normalizedSymbol = symbol.replace("_", "");
+ setPairCooldown(normalizedSymbol);
+ res.status(200).json({ ok: true, symbol: normalizedSymbol, cooldownMinutes: COOLDOWN_MINUTES });
+});
+
+app.get("/ema-analysis", (req, res) => {
+ try {
+ const lines = fs.readFileSync(process.env.HOME + "/tv-webhook/ema_slope.log", "utf8")
+ .trim().split("\n").filter(Boolean).map(l => JSON.parse(l));
+ const trades = JSON.parse(fs.readFileSync(process.env.HOME + "/tv-webhook/trades.json", "utf8")).trades;
+ const analysis = {};
+ for (const entry of lines) {
+ const symbol = entry.symbol;
+ if (!analysis[symbol]) analysis[symbol] = { wins: [], losses: [], unresolved: [] };
+ const entryMs = new Date(entry.ts).getTime();
+ const match = trades.find(t =>
+ t.symbol === symbol &&
+ Math.abs(new Date(t.timestamp).getTime() - entryMs) < 120000 &&
+ (t.status === "win" || t.status === "loss")
+ );
+ if (match) {
+ analysis[symbol][match.status === "win" ? "wins" : "losses"].push(entry.slope);
+ } else {
+ analysis[symbol].unresolved.push(entry.slope);
+ }
+ }
+ const summary = {};
+ for (const [sym, data] of Object.entries(analysis)) {
+ const avg = arr => arr.length ? (arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(3) : "N/A";
+ summary[sym] = {
+ avgSlopeOnWins: avg(data.wins),
+ avgSlopeOnLosses: avg(data.losses),
+ winCount: data.wins.length,
+ lossCount: data.losses.length,
+ suggestedThreshold: data.wins.length && data.losses.length
+ ? ((parseFloat(avg(data.wins)) + parseFloat(avg(data.losses))) / 2).toFixed(3)
+ : "need more data"
+ };
+ }
+ res.status(200).json(summary);
+ } catch(e) {
+ res.status(200).json({ error: e.message, note: "No slope data yet — trades needed first" });
+ }
+});
+
+// ✅ Respond to TradingView immediately — must be under 3s or it marks delivery failed
+// All processing (iMessage, news check, OANDA) runs async after response is sent
+app.post("/tv", (req, res) => {
+ res.status(200).json({ ok: true, received: true });
+ logWebhook(`📥 INCOMING: ${JSON.stringify(req.body)}`);
+ setImmediate(() => {
+ processTvWebhook(req.body).catch(e => {
+ logWebhook(`❌ Async processing error: ${e.message}`);
+ });
+ });
+});
+
+app.listen(PORT, "0.0.0.0", () => {
+ console.log(`✅ tv-webhook on http://0.0.0.0:${PORT}`);
+ console.log(` UP+DOWN | Lux 0-2 candles after ATH (same candle valid) | News ±${NEWS_WINDOW_MIN}min | iMessage ${SMITH_NUMBER}`);
+});
+
+// ── ATH expiry cleanup — removes signals older than 5 candles (5 min on 1-min TF) ──
+setInterval(() => {
+ const now = Date.now();
+ const tfMin = 1; // 1-minute timeframe
+ const currentIdx = Math.floor(now / (tfMin * 60 * 1000));
+ const maxAge = 5; // 5 candles buffer (trade window is 2)
+ let cleaned = 0;
+
+ lastAth.forEach((data, symbol) => {
+ const age = currentIdx - data.idx;
+ if (age > maxAge) {
+ lastAth.delete(symbol);
+ cleaned++;
+ console.log(`🧹 Expired ATH: ${symbol} (${age} candles old)`);
+ }
+ });
+
+ if (cleaned > 0) saveAth();
+}, 60 * 1000);
+
+// ── Trade sync — sync local trades.json with OANDA every 30 seconds + notify on close ──
+setInterval(async () => {
+ try {
+ const result = await syncWithOanda();
+ if (result.synced > 0) {
+ console.log(`📊 Trade sync: ${result.synced} trades updated | W:${result.stats.wins} L:${result.stats.losses} (${result.stats.winRate}%)`);
+
+ // Send notification for each closed trade
+ if (result.justClosed && result.justClosed.length > 0) {
+ for (const trade of result.justClosed) {
+ const emoji = trade.status === "win" ? "✅" : "❌";
+ const arrow = trade.direction === "UP" ? "⬆️" : "⬇️";
+ const pnlSign = trade.pnl >= 0 ? "+" : "";
+ const time = new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: true });
+ const msg = `${emoji} ${trade.reason} HIT: ${trade.symbol} ${arrow}\n${trade.direction} @ ${trade.entryPrice} → ${trade.exitPrice}\nP/L: ${pnlSign}$${trade.pnl.toFixed(2)}\n${time} ET | W:${result.stats.wins} L:${result.stats.losses} (${result.stats.winRate}%)`;
+ sendToAll([SMITH_NUMBER, YOUR_NUMBER], msg);
+ }
+ }
+ }
+ } catch(e) {
+ console.error("Sync error:", e.message);
+ }
+}, 30 * 1000); // Check every 30 seconds for faster notifications
+
+// Initial sync on startup
+setTimeout(() => syncWithOanda().then(r => {
+ if (r.synced > 0) console.log(`📊 Initial sync: ${r.synced} trades updated`);
+}), 5000);

@@ -1,0 +1,2007 @@
+"""
+Admin & System Monitoring Routes.
+
+Provides operational observability for:
+1. Engine health & watchdog status (/admin/health)
+2. In-memory operational metrics & loop performance (/admin/metrics)
+3. Full registry of user-configured alerts & workflows (/admin/alerts/configured)
+4. Persistent fired alerts ledger audit trail (/admin/alerts/fired)
+5. Aggregated statistics (/admin/alerts/stats)
+6. Interactive visual web dashboard (/admin/dashboard)
+"""
+import uuid
+from datetime import datetime
+from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, Query, status
+from fastapi.responses import HTMLResponse
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.db import get_db
+from app.models import (
+    AlertCondition,
+    AlertFiredLedger,
+    AlertWorkflow,
+    User,
+    UserDevice,
+    WorkflowCondition,
+    WorkflowStep,
+)
+from app.schemas import (
+    AdminTestAlertRequest,
+    MT5PathUpdate,
+    MT5PathValidate,
+    SystemSettingUpsert,
+)
+from app.services import mt5_service, settings_service
+from app.services.monitor_service import format_workflow_formula
+from app.services.telemetry_service import telemetry_service
+from app.services.ws_manager import ws_manager
+
+router = APIRouter(prefix="/admin", tags=["admin-monitoring"])
+
+
+
+# ─── 1. System Health ─────────────────────────────────────────────────────────
+
+@router.get("/quotes", status_code=status.HTTP_200_OK)
+async def get_live_quotes(symbol: str = "XAUUSD", timeframe: str = "M1") -> dict[str, Any]:
+    """Returns the current live candle and latest closed candle for symbol & timeframe."""
+    resolved = mt5_service.resolve_symbol(symbol)
+    live = mt5_service.get_live_candle(symbol, timeframe)
+    closed = mt5_service.get_latest_closed_candle(symbol, timeframe)
+    return {
+        "symbol": symbol,
+        "resolved": resolved,
+        "timeframe": timeframe,
+        "live": live,
+        "closed": closed,
+    }
+
+@router.get("/health", status_code=status.HTTP_200_OK)
+async def get_system_health() -> dict[str, Any]:
+    """Returns engine uptime, MT5 connectivity, watchdog status, and active WS connections."""
+    return telemetry_service.get_health()
+
+
+# ─── 2. Operational Metrics ───────────────────────────────────────────────────
+
+@router.get("/metrics", status_code=status.HTTP_200_OK)
+async def get_system_metrics() -> dict[str, Any]:
+    """Returns comprehensive rolling loop performance, workload counts, and delivery diagnostics."""
+    return telemetry_service.get_metrics()
+
+
+# ─── 3. Configured Alerts (User Rules Registry) ──────────────────────────────
+
+@router.get("/alerts/configured", status_code=status.HTTP_200_OK)
+async def list_configured_alerts(
+    user_id: Optional[str] = Query(None, description="Filter by user ID"),
+    symbol: Optional[str] = Query(None, description="Filter by symbol (e.g. EURUSD)"),
+    is_active: Optional[bool] = Query(None, description="Filter by active status"),
+    alert_type: Optional[str] = Query(None, description="'single' or 'workflow'"),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """
+    Unified view of all rules created by users across the system.
+    Supports filtering by user, symbol, activity, and alert structure type.
+    """
+    items: list[dict[str, Any]] = []
+
+    # 1. Single condition alerts
+    if not alert_type or alert_type.lower() in ("single", "condition"):
+        q_cond = select(AlertCondition).options(selectinload(AlertCondition.user))
+        if user_id:
+            q_cond = q_cond.where(AlertCondition.user_id == user_id)
+        if symbol:
+            q_cond = q_cond.where(AlertCondition.symbol.ilike(f"%{symbol.strip()}%"))
+        if is_active is not None:
+            q_cond = q_cond.where(AlertCondition.is_active == is_active)
+
+        res_cond = await db.execute(q_cond.order_by(AlertCondition.created_at.desc()))
+        for c in res_cond.scalars().all():
+            items.append({
+                "id": c.id,
+                "alert_type": "SINGLE",
+                "title": f"{c.symbol} {c.sweep_type} ({c.timeframe})",
+                "user_id": c.user_id,
+                "user_email": c.user.email if c.user else "unknown",
+                "symbol": c.symbol,
+                "symbols": [c.symbol],
+                "timeframe": c.timeframe,
+                "event_type": c.sweep_type,
+                "level": c.level,
+                "alarm_mode": c.alarm_mode,
+                "is_active": c.is_active,
+                "last_triggered_bar": c.last_triggered_bar,
+                "created_at": c.created_at.isoformat() if c.created_at else None,
+                "formula": f"Price {'==' if c.level is not None else '->'} {c.level} ({c.sweep_type})",
+            })
+
+    # 2. Workflows
+    if not alert_type or alert_type.lower() in ("workflow", "pipeline"):
+        q_wf = select(AlertWorkflow).options(
+            selectinload(AlertWorkflow.user),
+            selectinload(AlertWorkflow.steps).selectinload(WorkflowStep.conditions),
+            selectinload(AlertWorkflow.steps).selectinload(WorkflowStep.sub_steps).selectinload(WorkflowStep.conditions),
+        )
+        if user_id:
+            q_wf = q_wf.where(AlertWorkflow.user_id == user_id)
+        if is_active is not None:
+            q_wf = q_wf.where(AlertWorkflow.is_active == is_active)
+
+        res_wf = await db.execute(q_wf.order_by(AlertWorkflow.created_at.desc()))
+        for wf in res_wf.scalars().all():
+            # Collect all symbols involved in workflow
+            wf_symbols: set[str] = set()
+            for step in wf.steps:
+                for sc in step.conditions:
+                    if sc.symbol:
+                        wf_symbols.add(sc.symbol)
+                for sub in getattr(step, "sub_steps", []):
+                    for subc in sub.conditions:
+                        if subc.symbol:
+                            wf_symbols.add(subc.symbol)
+
+            if symbol and not any(symbol.upper() in s.upper() for s in wf_symbols):
+                continue
+
+            primary_symbol = sorted(list(wf_symbols))[0] if wf_symbols else "MULTI"
+            formula = format_workflow_formula(wf)
+
+            items.append({
+                "id": wf.id,
+                "alert_type": "WORKFLOW",
+                "title": wf.name,
+                "user_id": wf.user_id,
+                "user_email": wf.user.email if wf.user else "unknown",
+                "symbol": primary_symbol,
+                "symbols": sorted(list(wf_symbols)),
+                "timeframe": "MULTI" if len(wf.steps) > 1 else (wf.steps[0].conditions[0].timeframe if wf.steps and wf.steps[0].conditions else "M15"),
+                "event_type": "WORKFLOW_PIPELINE",
+                "level": None,
+                "alarm_mode": wf.alarm_mode,
+                "is_active": wf.is_active,
+                "last_triggered_bar": wf.last_triggered_bar,
+                "created_at": wf.created_at.isoformat() if wf.created_at else None,
+                "formula": formula,
+            })
+
+    # Sort descending by created_at
+    items.sort(key=lambda x: x.get("created_at") or "", reverse=True)
+
+    active_cnt = sum(1 for x in items if x["is_active"])
+    inactive_cnt = len(items) - active_cnt
+
+    return {
+        "total_count": len(items),
+        "active_count": active_cnt,
+        "inactive_count": inactive_cnt,
+        "alerts": items,
+    }
+
+
+# ─── 4. Fired Alerts Audit Ledger ─────────────────────────────────────────────
+
+@router.get("/alerts/fired", status_code=status.HTTP_200_OK)
+async def list_fired_alerts(
+    user_id: Optional[str] = Query(None, description="Filter by user ID"),
+    symbol: Optional[str] = Query(None, description="Filter by symbol"),
+    alert_type: Optional[str] = Query(None, description="'SINGLE' or 'WORKFLOW'"),
+    event_type: Optional[str] = Query(None, description="Filter by event type"),
+    limit: int = Query(50, ge=1, le=500, description="Page limit"),
+    offset: int = Query(0, ge=0, description="Page offset"),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """
+    Paginated audit ledger of all alerts fired by the engine.
+    Records trigger prices, OHLC snapshot, boolean evaluation formula, and delivery status receipts.
+    """
+    base_query = select(AlertFiredLedger)
+    count_query = select(func.count(AlertFiredLedger.id))
+
+    if user_id:
+        base_query = base_query.where(AlertFiredLedger.user_id == user_id)
+        count_query = count_query.where(AlertFiredLedger.user_id == user_id)
+    if symbol:
+        base_query = base_query.where(AlertFiredLedger.symbol.ilike(f"%{symbol.strip()}%"))
+        count_query = count_query.where(AlertFiredLedger.symbol.ilike(f"%{symbol.strip()}%"))
+    if alert_type:
+        base_query = base_query.where(AlertFiredLedger.alert_type == alert_type.upper())
+        count_query = count_query.where(AlertFiredLedger.alert_type == alert_type.upper())
+    if event_type:
+        base_query = base_query.where(AlertFiredLedger.event_type == event_type)
+        count_query = count_query.where(AlertFiredLedger.event_type == event_type)
+
+    total_res = await db.execute(count_query)
+    total_count = total_res.scalar_one()
+
+    query = base_query.order_by(AlertFiredLedger.triggered_at.desc()).offset(offset).limit(limit)
+    res = await db.execute(query)
+    rows = res.scalars().all()
+
+    items = [
+        {
+            "id": r.id,
+            "alert_type": r.alert_type,
+            "alert_id": r.alert_id,
+            "alert_title": r.alert_title,
+            "user_id": r.user_id,
+            "user_email": r.user_email,
+            "symbol": r.symbol,
+            "timeframe": r.timeframe,
+            "event_type": r.event_type,
+            "trigger_price": r.trigger_price,
+            "candle": {
+                "open": r.candle_open,
+                "high": r.candle_high,
+                "low": r.candle_low,
+                "close": r.candle_close,
+                "time": r.candle_time,
+            },
+            "execution_formula": r.execution_formula,
+            "alarm_mode": r.alarm_mode,
+            "ws_delivered": r.ws_delivered,
+            "fcm_sent": r.fcm_sent,
+            "fcm_message_id": r.fcm_message_id,
+            "fcm_error": r.fcm_error,
+            "triggered_at": r.triggered_at.isoformat() if r.triggered_at else None,
+        }
+        for r in rows
+    ]
+
+    return {
+        "total": total_count,
+        "limit": limit,
+        "offset": offset,
+        "items": items,
+    }
+
+
+# ─── 5. Aggregated Alert Statistics ──────────────────────────────────────────
+
+@router.get("/alerts/stats", status_code=status.HTTP_200_OK)
+async def get_alert_stats(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    """Returns macro counts of registered rules, active rules, fired volume, and breakdown."""
+    # Count conditions
+    c_total = (await db.execute(select(func.count(AlertCondition.id)))).scalar_one()
+    c_active = (await db.execute(select(func.count(AlertCondition.id)).where(AlertCondition.is_active == True))).scalar_one()
+
+    # Count workflows
+    wf_total = (await db.execute(select(func.count(AlertWorkflow.id)))).scalar_one()
+    wf_active = (await db.execute(select(func.count(AlertWorkflow.id)).where(AlertWorkflow.is_active == True))).scalar_one()
+
+    # Count fired ledger
+    fired_total = (await db.execute(select(func.count(AlertFiredLedger.id)))).scalar_one()
+    fired_single = (await db.execute(select(func.count(AlertFiredLedger.id)).where(AlertFiredLedger.alert_type == "SINGLE"))).scalar_one()
+    fired_workflow = (await db.execute(select(func.count(AlertFiredLedger.id)).where(AlertFiredLedger.alert_type == "WORKFLOW"))).scalar_one()
+
+    # Unique users
+    unique_users = (await db.execute(select(func.count(User.id)))).scalar_one()
+
+    # Top symbols fired
+    top_symbols_res = await db.execute(
+        select(AlertFiredLedger.symbol, func.count(AlertFiredLedger.id).label("cnt"))
+        .group_by(AlertFiredLedger.symbol)
+        .order_by(func.count(AlertFiredLedger.id).desc())
+        .limit(5)
+    )
+    top_symbols = [{"symbol": row[0], "count": row[1]} for row in top_symbols_res.all()]
+
+    return {
+        "configured_alerts": {
+            "total": c_total + wf_total,
+            "single_total": c_total,
+            "single_active": c_active,
+            "workflow_total": wf_total,
+            "workflow_active": wf_active,
+            "active_rules_total": c_active + wf_active,
+        },
+        "fired_alerts": {
+            "total": fired_total,
+            "single_count": fired_single,
+            "workflow_count": fired_workflow,
+            "top_symbols": top_symbols,
+        },
+        "users_count": unique_users,
+    }
+
+
+# ─── 6. System & MT5 Path Settings ──────────────────────────────────────────
+
+@router.get("/settings", status_code=status.HTTP_200_OK)
+async def get_system_settings() -> dict[str, Any]:
+    """
+    Returns all configured system settings, active MT5 path,
+    path validation status, and auto-detected MT5 paths on the machine.
+    """
+    all_settings = await settings_service.get_all()
+    mt5_path = settings_service.get_mt5_path()
+    validation = mt5_service.validate_path(mt5_path)
+    detected_paths = mt5_service.auto_detect_installed_paths()
+
+    return {
+        "mt5_path": mt5_path,
+        "mt5_validation": validation,
+        "detected_mt5_paths": detected_paths,
+        "mt5_connected": getattr(mt5_service, "_connected", False),
+        "settings": all_settings,
+    }
+
+
+@router.post("/settings", status_code=status.HTTP_200_OK)
+async def upsert_system_setting(payload: SystemSettingUpsert) -> dict[str, Any]:
+    """
+    Generic setting creator/updater.
+    Allows setting multiple settings later, with MT5 path supported now.
+    """
+    if payload.key == "mt5_path":
+        return await settings_service.set_mt5_path(payload.value, reconnect=True)
+
+    result = await settings_service.set_setting(
+        key=payload.key,
+        value=payload.value,
+        description=payload.description,
+    )
+    return {"status": "ok", "setting": result}
+
+
+@router.post("/settings/mt5-path", status_code=status.HTTP_200_OK)
+async def update_mt5_path(payload: MT5PathUpdate) -> dict[str, Any]:
+    """
+    Dedicated endpoint to update the MT5 executable path and reconnect.
+    """
+    result = await settings_service.set_mt5_path(payload.path, reconnect=payload.reconnect)
+    return result
+
+
+@router.get("/settings/mt5-path/detect", status_code=status.HTTP_200_OK)
+async def detect_mt5_paths() -> dict[str, Any]:
+    """Auto-detect installed MT5 terminal64.exe paths on the host system."""
+    detected = mt5_service.auto_detect_installed_paths()
+    return {"detected_paths": detected}
+
+
+@router.post("/settings/mt5-path/validate", status_code=status.HTTP_200_OK)
+async def validate_mt5_path(payload: MT5PathValidate) -> dict[str, Any]:
+    """Validates an MT5 executable path without saving it."""
+    return mt5_service.validate_path(payload.path)
+
+
+# ─── 7. Candle Store & Historical Registry Status ────────────────────────────
+
+@router.get("/candle-store/status", status_code=status.HTTP_200_OK)
+async def get_candle_store_status() -> dict[str, Any]:
+    """Returns the historical data pipeline status, stored bar totals, and active POI counts."""
+    from app.services.candle_store_service import candle_store_service
+    return await candle_store_service.get_status()
+
+
+@router.post("/candle-store/sync", status_code=status.HTTP_200_OK)
+async def trigger_candle_store_sync(symbol: str = "XAUUSD") -> dict[str, Any]:
+    """Triggers background historical candle loading and POI calculation for the given symbol."""
+    import asyncio
+    from app.services.candle_store_service import candle_store_service
+    asyncio.create_task(candle_store_service.run_initial_load(symbol))
+    return {"status": "started", "symbol": symbol.upper()}
+
+
+# ─── 8. User Management & Multi-Device Alert Dispatcher ────────────────────────
+
+@router.get("/users", status_code=status.HTTP_200_OK)
+async def list_admin_users(
+    search: Optional[str] = Query(None, description="Search by email or id"),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Lists all users with their registered devices, active online sockets, and rule counts."""
+    query = select(User).options(
+        selectinload(User.devices),
+        selectinload(User.conditions),
+        selectinload(User.workflows),
+    )
+    if search:
+        query = query.where(User.email.ilike(f"%{search.strip()}%"))
+
+    result = await db.execute(query.order_by(User.created_at.desc()))
+    users = result.scalars().all()
+
+    user_list: list[dict[str, Any]] = []
+    for u in users:
+        online_device_ids = ws_manager.get_user_connected_devices(u.id)
+        devices_data = []
+        for d in u.devices:
+            devices_data.append({
+                "id": d.id,
+                "device_id": d.device_id,
+                "device_name": d.device_name,
+                "device_type": d.device_type,
+                "platform": d.platform,
+                "has_fcm": bool(d.fcm_token),
+                "is_online": d.device_id in online_device_ids,
+                "last_seen": d.last_seen.isoformat() if d.last_seen else None,
+            })
+
+        user_list.append({
+            "id": u.id,
+            "email": u.email,
+            "created_at": u.created_at.isoformat() if u.created_at else None,
+            "total_devices": max(len(u.devices), 1 if u.fcm_token else 0),
+            "online_devices": len(online_device_ids),
+            "has_fcm": bool(u.fcm_token) or any(d.get("has_fcm") for d in devices_data),
+            "fcm_token_preview": (u.fcm_token[:20] + "...") if u.fcm_token else None,
+            "conditions_count": len(u.conditions),
+            "workflows_count": len(u.workflows),
+            "devices": devices_data,
+        })
+
+    return {
+        "total": len(user_list),
+        "users": user_list,
+    }
+
+
+@router.get("/users/{user_id}/devices", status_code=status.HTTP_200_OK)
+async def get_user_devices(
+    user_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Returns all registered devices and real-time connection status for a user."""
+    result = await db.execute(
+        select(User).where(User.id == user_id).options(selectinload(User.devices))
+    )
+    user = result.scalar_one_or_none()
+    if not user:
+        return {"error": "User not found", "devices": []}
+
+    online_device_ids = ws_manager.get_user_connected_devices(user_id)
+    devices: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for d in user.devices:
+        seen_ids.add(d.device_id)
+        devices.append({
+            "id": d.id,
+            "device_id": d.device_id,
+            "device_name": d.device_name,
+            "device_type": d.device_type,
+            "platform": d.platform,
+            "has_fcm": bool(d.fcm_token),
+            "fcm_token_preview": (d.fcm_token[:24] + "...") if d.fcm_token else None,
+            "is_online": d.device_id in online_device_ids,
+            "last_seen": d.last_seen.isoformat() if d.last_seen else None,
+            "created_at": d.created_at.isoformat() if d.created_at else None,
+        })
+
+    # Include any active sockets not yet registered in table
+    for live_id in online_device_ids:
+        if live_id not in seen_ids:
+            meta = ws_manager.get_device_meta(user_id, live_id) or {}
+            devices.append({
+                "id": f"live_{live_id}",
+                "device_id": live_id,
+                "device_name": meta.get("device_name", "Live Session"),
+                "device_type": meta.get("device_type", "desktop"),
+                "platform": meta.get("platform", "web"),
+                "has_fcm": False,
+                "fcm_token_preview": None,
+                "is_online": True,
+                "last_seen": meta.get("connected_at"),
+                "created_at": meta.get("connected_at"),
+            })
+
+    # If user has an fcm_token on User model but no devices yet, create a default mobile device entry
+    if not devices and user.fcm_token:
+        devices.append({
+            "id": f"fcm_default_{user_id[:8]}",
+            "device_id": f"device_mobile_{user_id[:8]}",
+            "device_name": "Mobile Device (FCM Push)",
+            "device_type": "mobile",
+            "platform": "android",
+            "has_fcm": True,
+            "fcm_token_preview": user.fcm_token[:24] + "...",
+            "is_online": ws_manager.is_connected(user_id),
+            "last_seen": None,
+            "created_at": None,
+        })
+
+    return {
+        "user_id": user.id,
+        "user_email": user.email,
+        "total_devices": len(devices),
+        "online_count": len([d for d in devices if d["is_online"]]),
+        "devices": devices,
+    }
+
+
+@router.post("/users/{user_id}/test-alert", status_code=status.HTTP_200_OK)
+async def dispatch_admin_test_alert(
+    user_id: str,
+    payload: AdminTestAlertRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """
+    Fires an admin test alert either across ALL devices of a user or to a SINGLE targeted device.
+    Simulates real price sweep/OB tap alert, pushing via WebSocket and FCM simultaneously.
+    """
+    from app.services import fcm_service
+
+    result = await db.execute(
+        select(User).where(User.id == user_id).options(selectinload(User.devices))
+    )
+    user = result.scalar_one_or_none()
+    if not user:
+        return {"success": False, "error": "User not found"}
+
+    target = payload.target_device_id or "ALL"
+    target_all = (target.upper() == "ALL")
+
+    alert_event_id = f"test-{uuid.uuid4().hex[:8]}"
+    alert_payload = {
+        "type": "ALARM_TRIGGER",
+        "alert_id": alert_event_id,
+        "symbol": payload.symbol,
+        "timeframe": payload.timeframe,
+        "level": payload.level,
+        "sweep_type": payload.sweep_type,
+        "alarm_mode": payload.alarm_mode,
+        "is_repeating": payload.is_repeating,
+        "condition_id": "admin-manual-test",
+        "timestamp": datetime.utcnow().isoformat(),
+        "is_admin_test": True,
+        "target_device": target,
+        "candle": {
+            "open": payload.level,
+            "high": payload.level + 1.0,
+            "low": payload.level - 1.0,
+            "close": payload.level,
+            "time": datetime.utcnow().strftime("%Y-%m-%d %H:%M"),
+        },
+    }
+
+    # Collect target device list
+    target_devices: list[dict[str, Any]] = []
+    online_device_ids = ws_manager.get_user_connected_devices(user.id)
+
+    if target_all:
+        for d in user.devices:
+            target_devices.append({
+                "device_id": d.device_id,
+                "device_name": d.device_name,
+                "device_type": d.device_type,
+                "platform": d.platform,
+                "fcm_token": d.fcm_token or (user.fcm_token if d.device_type == "mobile" else None),
+            })
+        for lid in online_device_ids:
+            if not any(td["device_id"] == lid for td in target_devices):
+                meta = ws_manager.get_device_meta(user.id, lid) or {}
+                target_devices.append({
+                    "device_id": lid,
+                    "device_name": meta.get("device_name", "Live Session"),
+                    "device_type": meta.get("device_type", "desktop"),
+                    "platform": meta.get("platform", "web"),
+                    "fcm_token": None,
+                })
+        if not target_devices and user.fcm_token:
+            target_devices.append({
+                "device_id": f"device_mobile_{user.id[:8]}",
+                "device_name": "Mobile Device",
+                "device_type": "mobile",
+                "platform": "android",
+                "fcm_token": user.fcm_token,
+            })
+    else:
+        # Target specific device
+        matched = [d for d in user.devices if d.device_id == target]
+        if matched:
+            d = matched[0]
+            target_devices.append({
+                "device_id": d.device_id,
+                "device_name": d.device_name,
+                "device_type": d.device_type,
+                "platform": d.platform,
+                "fcm_token": d.fcm_token or (user.fcm_token if d.device_type == "mobile" else None),
+            })
+        elif target in online_device_ids:
+            meta = ws_manager.get_device_meta(user.id, target) or {}
+            target_devices.append({
+                "device_id": target,
+                "device_name": meta.get("device_name", "Live Session"),
+                "device_type": meta.get("device_type", "desktop"),
+                "platform": meta.get("platform", "web"),
+                "fcm_token": None,
+            })
+        elif user.fcm_token and (target == f"device_mobile_{user.id[:8]}" or target == "default"):
+            target_devices.append({
+                "device_id": target,
+                "device_name": "Mobile Device",
+                "device_type": "mobile",
+                "platform": "android",
+                "fcm_token": user.fcm_token,
+            })
+
+    dispatch_results: list[dict[str, Any]] = []
+    any_ws_sent = False
+    any_fcm_sent = False
+
+    if not target_devices:
+        # Direct fallback
+        ws_sent = await ws_manager.send_json(user.id, alert_payload)
+        fcm_sent = False
+        fcm_msg_id = None
+        fcm_err = None
+        if user.fcm_token:
+            try:
+                res = fcm_service.send_alarm_notification(
+                    fcm_token=user.fcm_token,
+                    symbol=payload.symbol,
+                    timeframe=payload.timeframe,
+                    level=payload.level,
+                    sweep_type=payload.sweep_type,
+                    alarm_mode=payload.alarm_mode,
+                    condition_id="admin-test",
+                    is_repeating=payload.is_repeating,
+                )
+                fcm_sent = bool(res)
+                if isinstance(res, str):
+                    fcm_msg_id = res
+            except Exception as e:
+                fcm_err = str(e)
+
+        any_ws_sent = ws_sent
+        any_fcm_sent = fcm_sent
+        dispatch_results.append({
+            "device_id": "default",
+            "device_name": "Default User Channel",
+            "device_type": "mobile" if user.fcm_token else "desktop",
+            "ws_sent": ws_sent,
+            "fcm_sent": fcm_sent,
+            "fcm_message_id": fcm_msg_id,
+            "fcm_error": fcm_err,
+        })
+    else:
+        for dev in target_devices:
+            dev_id = dev["device_id"]
+            # 1. Dispatch WebSocket to device
+            ws_sent = await ws_manager.send_json(user.id, alert_payload, device_id=dev_id)
+            if ws_sent:
+                any_ws_sent = True
+
+            # 2. Dispatch FCM push if token available
+            fcm_token = dev.get("fcm_token")
+            fcm_sent = False
+            fcm_msg_id = None
+            fcm_err = None
+            if fcm_token:
+                try:
+                    res = fcm_service.send_alarm_notification(
+                        fcm_token=fcm_token,
+                        symbol=payload.symbol,
+                        timeframe=payload.timeframe,
+                        level=payload.level,
+                        sweep_type=payload.sweep_type,
+                        alarm_mode=payload.alarm_mode,
+                        condition_id="admin-test",
+                        is_repeating=payload.is_repeating,
+                    )
+                    fcm_sent = bool(res)
+                    if isinstance(res, str):
+                        fcm_msg_id = res
+                    if fcm_sent:
+                        any_fcm_sent = True
+                except Exception as e:
+                    fcm_err = str(e)
+
+            dispatch_results.append({
+                "device_id": dev_id,
+                "device_name": dev["device_name"],
+                "device_type": dev["device_type"],
+                "ws_sent": ws_sent,
+                "fcm_sent": fcm_sent,
+                "fcm_message_id": fcm_msg_id,
+                "fcm_error": fcm_err,
+            })
+
+    # Log to AlertFiredLedger audit trail
+    try:
+        ledger_entry = AlertFiredLedger(
+            alert_type="ADMIN_TEST",
+            alert_id=alert_event_id,
+            alert_title=f"[ADMIN TEST] {payload.symbol} {payload.sweep_type} ({'ALL' if target_all else target})",
+            user_id=user.id,
+            user_email=user.email,
+            symbol=payload.symbol,
+            timeframe=payload.timeframe,
+            event_type=payload.sweep_type,
+            trigger_price=payload.level,
+            candle_open=payload.level,
+            candle_high=payload.level,
+            candle_low=payload.level,
+            candle_close=payload.level,
+            candle_time="ADMIN_MANUAL_TEST",
+            alarm_mode=payload.alarm_mode,
+            execution_formula=f"Admin Test Alert sent to {'ALL devices (' + str(len(dispatch_results)) + ')' if target_all else target}",
+            ws_delivered=any_ws_sent,
+            fcm_sent=any_fcm_sent,
+        )
+        db.add(ledger_entry)
+        await db.commit()
+    except Exception as db_err:
+        logger.warning("Could not persist test alert in ledger: %s", db_err)
+
+    telemetry_service.record_alert_fired("ADMIN_TEST", any_ws_sent, any_fcm_sent)
+
+    return {
+        "success": True,
+        "user_id": user.id,
+        "user_email": user.email,
+        "target": target,
+        "devices_targeted_count": len(dispatch_results),
+        "any_ws_sent": any_ws_sent,
+        "any_fcm_sent": any_fcm_sent,
+        "results": dispatch_results,
+    }
+
+
+# ─── 9. Interactive Visual HTML Dashboard ────────────────────────────────────
+
+
+@router.get("/dashboard", response_class=HTMLResponse)
+async def get_dashboard() -> str:
+    """
+    Renders modern real-time Web Dashboard for backend monitoring,
+    configured alert rules, and the fired alerts audit ledger.
+    """
+    return r"""<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FTV Alert Engine — System & Alert Monitor</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            brand: {
+              50: '#f0fdfa',
+              500: '#14b8a6',
+              600: '#0d9488',
+              900: '#134e4a',
+            },
+            dark: {
+              900: '#0b0f19',
+              800: '#111827',
+              700: '#1f2937',
+              600: '#374151',
+            }
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    @keyframes pulse-slow {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.75; transform: scale(1.04); }
+    }
+    .animate-pulse-slow {
+      animation: pulse-slow 3s infinite ease-in-out;
+    }
+    .scrollbar-thin::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .scrollbar-thin::-webkit-scrollbar-track {
+      background: #111827;
+    }
+    .scrollbar-thin::-webkit-scrollbar-thumb {
+      background: #374151;
+      border-radius: 3px;
+    }
+  </style>
+</head>
+<body class="bg-dark-900 text-slate-100 min-h-screen font-sans flex flex-col antialiased">
+  <!-- Top Navigation Header -->
+  <header class="border-b border-dark-700 bg-dark-800/80 backdrop-blur sticky top-0 z-50 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+    <div class="flex items-center space-x-3">
+      <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-cyan-500 to-emerald-500 flex items-center justify-center font-bold text-slate-900 text-xl shadow-lg shadow-cyan-500/20">
+        ⚡
+      </div>
+      <div>
+        <div class="flex items-center space-x-2">
+          <h1 class="text-lg font-bold tracking-tight text-white">FTV Alert Engine</h1>
+          <span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-cyan-950 text-cyan-400 border border-cyan-800/60">Live Monitor</span>
+        </div>
+        <p class="text-xs text-slate-400">Observability, Configured Rules &amp; Fired Alert Audit Ledger</p>
+      </div>
+    </div>
+
+    <!-- Live Status & Refresh Controls -->
+    <div class="flex items-center space-x-4">
+      <div id="statusBadge" class="flex items-center space-x-2 px-3 py-1.5 rounded-lg bg-dark-700 border border-dark-600 text-xs">
+        <span id="statusDot" class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
+        <span id="statusText" class="font-medium text-emerald-300">Checking...</span>
+      </div>
+
+      <div class="flex items-center space-x-2 text-xs bg-dark-700/60 px-3 py-1.5 rounded-lg border border-dark-600">
+        <label for="autoRefreshToggle" class="cursor-pointer text-slate-300 select-none">Auto Refresh (5s):</label>
+        <input type="checkbox" id="autoRefreshToggle" checked class="w-4 h-4 rounded text-cyan-500 focus:ring-0 cursor-pointer bg-dark-800 border-dark-600">
+      </div>
+
+      <button onclick="fetchAllData()" class="px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 active:bg-cyan-700 text-white font-medium text-xs shadow transition flex items-center space-x-1.5">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+        <span>Refresh Now</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Container -->
+  <main class="flex-1 max-w-7xl w-full mx-auto p-6 space-y-6">
+    <!-- KPI Metrics Row -->
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <!-- Card 1: Engine Status -->
+      <div class="bg-dark-800 rounded-xl p-5 border border-dark-700 shadow-sm relative overflow-hidden">
+        <div class="flex justify-between items-start">
+          <div>
+            <p class="text-xs uppercase tracking-wider font-semibold text-slate-400">Engine Health</p>
+            <h3 id="healthStatus" class="text-2xl font-bold mt-1 text-emerald-400">ONLINE</h3>
+          </div>
+          <div class="p-2.5 rounded-lg bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+          </div>
+        </div>
+        <div class="mt-4 pt-3 border-t border-dark-700/60 flex items-center justify-between text-xs text-slate-400">
+          <span>Uptime: <strong id="kpiUptime" class="text-slate-200">0s</strong></span>
+          <span>MT5: <strong id="kpiMT5" class="text-slate-200">Checking</strong></span>
+        </div>
+      </div>
+
+      <!-- Card 2: Engine Loop Performance -->
+      <div class="bg-dark-800 rounded-xl p-5 border border-dark-700 shadow-sm relative overflow-hidden">
+        <div class="flex justify-between items-start">
+          <div>
+            <p class="text-xs uppercase tracking-wider font-semibold text-slate-400">Loop Performance</p>
+            <h3 id="kpiLoopSpeed" class="text-2xl font-bold mt-1 text-cyan-400">0.0 ms</h3>
+          </div>
+          <div class="p-2.5 rounded-lg bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
+          </div>
+        </div>
+        <div class="mt-4 pt-3 border-t border-dark-700/60 flex items-center justify-between text-xs text-slate-400">
+          <span>Ticks: <strong id="kpiTicks" class="text-slate-200">0</strong></span>
+          <span>Max: <strong id="kpiMaxSpeed" class="text-slate-200">0.0 ms</strong></span>
+        </div>
+      </div>
+
+      <!-- Card 3: Active Workload -->
+      <div class="bg-dark-800 rounded-xl p-5 border border-dark-700 shadow-sm relative overflow-hidden">
+        <div class="flex justify-between items-start">
+          <div>
+            <p class="text-xs uppercase tracking-wider font-semibold text-slate-400">Active Workload</p>
+            <h3 id="kpiActiveRules" class="text-2xl font-bold mt-1 text-amber-400">0 Rules</h3>
+          </div>
+          <div class="p-2.5 rounded-lg bg-amber-500/10 text-amber-400 border border-amber-500/20">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"/></svg>
+          </div>
+        </div>
+        <div class="mt-4 pt-3 border-t border-dark-700/60 flex items-center justify-between text-xs text-slate-400">
+          <span>Single: <strong id="kpiSingleAlerts" class="text-slate-200">0</strong></span>
+          <span>Workflows: <strong id="kpiWorkflows" class="text-slate-200">0</strong></span>
+        </div>
+      </div>
+
+      <!-- Card 4: Fired Alerts & Deliveries -->
+      <div class="bg-dark-800 rounded-xl p-5 border border-dark-700 shadow-sm relative overflow-hidden">
+        <div class="flex justify-between items-start">
+          <div>
+            <p class="text-xs uppercase tracking-wider font-semibold text-slate-400">Fired Alerts Total</p>
+            <h3 id="kpiTotalFired" class="text-2xl font-bold mt-1 text-purple-400">0</h3>
+          </div>
+          <div class="p-2.5 rounded-lg bg-purple-500/10 text-purple-400 border border-purple-500/20">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"/></svg>
+          </div>
+        </div>
+        <div class="mt-4 pt-3 border-t border-dark-700/60 flex items-center justify-between text-xs text-slate-400">
+          <span>WS Clients: <strong id="kpiWsClients" class="text-slate-200">0</strong></span>
+          <span>FCM Sent: <strong id="kpiFcmSent" class="text-slate-200">0</strong></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tabs Navigation Bar -->
+    <div class="bg-dark-800 rounded-xl border border-dark-700 p-1 flex space-x-1">
+      <button onclick="switchTab('firedTab')" id="tabBtnFired" class="flex-1 py-2.5 px-4 text-xs font-semibold rounded-lg bg-dark-700 text-cyan-400 shadow transition flex items-center justify-center space-x-2">
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
+        <span>Fired Alerts Audit Ledger (<span id="firedCountBadge">0</span>)</span>
+      </button>
+
+      <button onclick="switchTab('configuredTab')" id="tabBtnConfigured" class="flex-1 py-2.5 px-4 text-xs font-semibold rounded-lg text-slate-400 hover:text-slate-200 hover:bg-dark-700/40 transition flex items-center justify-center space-x-2">
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4"/></svg>
+        <span>Configured Rules Registry (<span id="configuredCountBadge">0</span>)</span>
+      </button>
+
+      <button onclick="switchTab('usersTab')" id="tabBtnUsers" class="flex-1 py-2.5 px-4 text-xs font-semibold rounded-lg text-slate-400 hover:text-slate-200 hover:bg-dark-700/40 transition flex items-center justify-center space-x-2">
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"/></svg>
+        <span>Users &amp; Devices (<span id="usersCountBadge">0</span>)</span>
+      </button>
+
+      <button onclick="switchTab('telemetryTab')" id="tabBtnTelemetry" class="flex-1 py-2.5 px-4 text-xs font-semibold rounded-lg text-slate-400 hover:text-slate-200 hover:bg-dark-700/40 transition flex items-center justify-center space-x-2">
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"/></svg>
+        <span>Telemetry &amp; JSON Endpoints</span>
+      </button>
+
+      <button onclick="switchTab('settingsTab')" id="tabBtnSettings" class="flex-1 py-2.5 px-4 text-xs font-semibold rounded-lg text-slate-400 hover:text-slate-200 hover:bg-dark-700/40 transition flex items-center justify-center space-x-2">
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
+        <span>MT5 &amp; System Settings</span>
+      </button>
+    </div>
+
+    <!-- TAB 1: Fired Alerts Audit Ledger -->
+    <div id="firedTab" class="space-y-4">
+      <div class="bg-dark-800 rounded-xl border border-dark-700 p-4 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center space-x-2">
+          <input type="text" id="filterFiredSearch" oninput="renderFiredTable()" placeholder="Search symbol, user, or event..." class="bg-dark-900 border border-dark-600 rounded-lg px-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500 w-64">
+          <select id="filterFiredType" onchange="renderFiredTable()" class="bg-dark-900 border border-dark-600 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-cyan-500">
+            <option value="ALL">All Alert Types</option>
+            <option value="SINGLE">Single Condition</option>
+            <option value="WORKFLOW">Workflow Pipeline</option>
+          </select>
+        </div>
+        <p class="text-xs text-slate-400">Showing <span id="firedFilteredCount" class="font-bold text-slate-200">0</span> fired events</p>
+      </div>
+
+      <div class="bg-dark-800 rounded-xl border border-dark-700 overflow-hidden shadow-sm">
+        <div class="overflow-x-auto scrollbar-thin">
+          <table class="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr class="bg-dark-700/50 border-b border-dark-700 text-slate-400 font-medium">
+                <th class="p-3.5">Triggered At</th>
+                <th class="p-3.5">Type</th>
+                <th class="p-3.5">Alert Name / Symbol</th>
+                <th class="p-3.5">User</th>
+                <th class="p-3.5">Trigger Price</th>
+                <th class="p-3.5">Candle OHLC</th>
+                <th class="p-3.5">Execution Formula</th>
+                <th class="p-3.5">Deliveries</th>
+              </tr>
+            </thead>
+            <tbody id="firedTableBody" class="divide-y divide-dark-700/60 text-slate-300">
+              <tr>
+                <td colspan="8" class="text-center p-8 text-slate-500">Loading fired alert history...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 2: Configured Alerts Registry -->
+    <div id="configuredTab" class="space-y-4 hidden">
+      <div class="bg-dark-800 rounded-xl border border-dark-700 p-4 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center space-x-2">
+          <input type="text" id="filterConfigSearch" oninput="renderConfiguredTable()" placeholder="Search symbol, user email, or title..." class="bg-dark-900 border border-dark-600 rounded-lg px-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500 w-64">
+          <select id="filterConfigType" onchange="renderConfiguredTable()" class="bg-dark-900 border border-dark-600 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-cyan-500">
+            <option value="ALL">All Rule Types</option>
+            <option value="SINGLE">Single Condition</option>
+            <option value="WORKFLOW">Workflow Pipeline</option>
+          </select>
+          <select id="filterConfigStatus" onchange="renderConfiguredTable()" class="bg-dark-900 border border-dark-600 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-cyan-500">
+            <option value="ALL">All Statuses</option>
+            <option value="ACTIVE">Active Only</option>
+            <option value="INACTIVE">Inactive Only</option>
+          </select>
+        </div>
+        <p class="text-xs text-slate-400">Showing <span id="configFilteredCount" class="font-bold text-slate-200">0</span> configured rules</p>
+      </div>
+
+      <div class="bg-dark-800 rounded-xl border border-dark-700 overflow-hidden shadow-sm">
+        <div class="overflow-x-auto scrollbar-thin">
+          <table class="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr class="bg-dark-700/50 border-b border-dark-700 text-slate-400 font-medium">
+                <th class="p-3.5">Status</th>
+                <th class="p-3.5">Type</th>
+                <th class="p-3.5">Title / Name</th>
+                <th class="p-3.5">Symbol / TF</th>
+                <th class="p-3.5">Rule / Formula</th>
+                <th class="p-3.5">Alarm Mode</th>
+                <th class="p-3.5">Owner User</th>
+                <th class="p-3.5">Created At</th>
+              </tr>
+            </thead>
+            <tbody id="configuredTableBody" class="divide-y divide-dark-700/60 text-slate-300">
+              <tr>
+                <td colspan="8" class="text-center p-8 text-slate-500">Loading configured user alerts...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 3: Telemetry & JSON Endpoints -->
+    <div id="telemetryTab" class="space-y-4 hidden">
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <!-- Direct Endpoints Links -->
+        <div class="bg-dark-800 rounded-xl border border-dark-700 p-5 space-y-3">
+          <h3 class="text-sm font-bold text-white flex items-center space-x-2">
+            <span>🔗</span>
+            <span>REST API Observability Endpoints</span>
+          </h3>
+          <p class="text-xs text-slate-400">Direct endpoints available for Prometheus, monitoring probes, or programmatic consumption:</p>
+          <div class="space-y-2 pt-2 text-xs font-mono">
+            <a href="/admin/health" target="_blank" class="block p-2.5 rounded-lg bg-dark-900 hover:bg-dark-700/60 border border-dark-700 text-cyan-400 transition flex items-center justify-between">
+              <span>GET /admin/health</span>
+              <span class="text-slate-500 text-[10px] font-sans">Liveness &amp; Watchdog &rarr;</span>
+            </a>
+            <a href="/admin/metrics" target="_blank" class="block p-2.5 rounded-lg bg-dark-900 hover:bg-dark-700/60 border border-dark-700 text-cyan-400 transition flex items-center justify-between">
+              <span>GET /admin/metrics</span>
+              <span class="text-slate-500 text-[10px] font-sans">Rolling Telemetry &rarr;</span>
+            </a>
+            <a href="/admin/alerts/configured" target="_blank" class="block p-2.5 rounded-lg bg-dark-900 hover:bg-dark-700/60 border border-dark-700 text-cyan-400 transition flex items-center justify-between">
+              <span>GET /admin/alerts/configured</span>
+              <span class="text-slate-500 text-[10px] font-sans">All User Rules &rarr;</span>
+            </a>
+            <a href="/admin/alerts/fired" target="_blank" class="block p-2.5 rounded-lg bg-dark-900 hover:bg-dark-700/60 border border-dark-700 text-cyan-400 transition flex items-center justify-between">
+              <span>GET /admin/alerts/fired</span>
+              <span class="text-slate-500 text-[10px] font-sans">Audit Ledger &rarr;</span>
+            </a>
+            <a href="/admin/alerts/stats" target="_blank" class="block p-2.5 rounded-lg bg-dark-900 hover:bg-dark-700/60 border border-dark-700 text-cyan-400 transition flex items-center justify-between">
+              <span>GET /admin/alerts/stats</span>
+              <span class="text-slate-500 text-[10px] font-sans">Macro Aggregates &rarr;</span>
+            </a>
+          </div>
+        </div>
+
+        <!-- Live Metrics JSON Preview -->
+        <div class="bg-dark-800 rounded-xl border border-dark-700 p-5 space-y-3 flex flex-col">
+          <div class="flex justify-between items-center">
+            <h3 class="text-sm font-bold text-white flex items-center space-x-2">
+              <span>📊</span>
+              <span>Live Engine Telemetry JSON</span>
+            </h3>
+            <span class="text-[10px] text-slate-500 font-mono">auto-updates</span>
+          </div>
+          <pre id="metricsJsonPreview" class="flex-1 bg-dark-900 border border-dark-700 rounded-lg p-4 font-mono text-[11px] text-cyan-300 overflow-y-auto max-h-96 scrollbar-thin">Loading...</pre>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 4: MT5 & System Settings -->
+    <div id="settingsTab" class="space-y-5 hidden">
+      <!-- Card 1: MT5 Path Selection & Configuration -->
+      <div class="bg-dark-800 rounded-xl border border-dark-700 p-6 space-y-4 shadow-sm">
+        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-dark-700 pb-4">
+          <div>
+            <div class="flex items-center space-x-2">
+              <h3 class="text-base font-bold text-white">MetaTrader 5 Executable Path</h3>
+              <span id="mt5PathStatusBadge" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-950 text-emerald-400 border border-emerald-800">Checking...</span>
+            </div>
+            <p class="text-xs text-slate-400 mt-1">Specify path to <code class="bg-dark-900 px-1.5 py-0.5 rounded text-cyan-300 font-mono">terminal64.exe</code>. Leave blank to use default system installation.</p>
+          </div>
+          <div class="flex items-center space-x-2">
+            <button onclick="validateMt5Path()" class="px-3.5 py-2 rounded-lg bg-dark-700 hover:bg-dark-600 border border-dark-600 text-slate-200 font-medium text-xs transition">
+              Verify Path
+            </button>
+            <button onclick="saveMt5Path()" class="px-4 py-2 rounded-lg bg-gradient-to-r from-cyan-600 to-emerald-600 hover:from-cyan-500 hover:to-emerald-500 text-white font-bold text-xs shadow-lg shadow-cyan-500/20 transition flex items-center space-x-1.5">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>
+              <span>Save &amp; Reconnect</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Path Input Field -->
+        <div class="space-y-2">
+          <label for="inputMt5Path" class="text-xs font-semibold text-slate-300">Terminal Executable Path:</label>
+          <div class="flex items-center space-x-2">
+            <input type="text" id="inputMt5Path" placeholder="e.g. C:\Program Files\MetaTrader 5\terminal64.exe" class="flex-1 bg-dark-900 border border-dark-600 focus:border-cyan-500 rounded-lg px-4 py-2.5 text-xs text-white font-mono placeholder-slate-500 focus:outline-none">
+            <button onclick="document.getElementById('inputMt5Path').value=''" class="px-3 py-2.5 rounded-lg bg-dark-700 hover:bg-dark-600 text-slate-400 hover:text-white text-xs" title="Clear path">
+              Clear
+            </button>
+          </div>
+        </div>
+
+        <!-- Auto-Detected Common Paths -->
+        <div id="detectedPathsContainer" class="p-3.5 bg-dark-900/60 border border-dark-700/80 rounded-xl space-y-2">
+          <div class="flex items-center space-x-2 text-xs text-slate-400 font-semibold">
+            <span>⚡ Auto-Detected System Paths:</span>
+            <span class="text-[11px] font-normal text-slate-500">(Click chip to select)</span>
+          </div>
+          <div id="detectedPathsChips" class="flex flex-wrap gap-2 text-xs">
+            <span class="text-slate-500 text-[11px]">Scanning for installed terminals...</span>
+          </div>
+        </div>
+
+        <!-- Validation Result Alert Box -->
+        <div id="pathValidationBox" class="hidden p-3.5 rounded-xl border text-xs">
+          <div class="flex items-center space-x-2 font-semibold" id="pathValidationTitle"></div>
+          <div class="text-[11px] mt-1 text-slate-400" id="pathValidationMsg"></div>
+        </div>
+      </div>
+
+      <!-- Card 2: Extensible Generic Settings (Set Multiple Settings Later) -->
+      <div class="bg-dark-800 rounded-xl border border-dark-700 p-6 space-y-4 shadow-sm">
+        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-dark-700 pb-4">
+          <div>
+            <div class="flex items-center space-x-2">
+              <h3 class="text-base font-bold text-white">System Settings Registry</h3>
+              <span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-purple-950 text-purple-400 border border-purple-800">Dynamic Key-Value</span>
+            </div>
+            <p class="text-xs text-slate-400 mt-1">Configure additional settings at runtime without modifying code or restarting the server.</p>
+          </div>
+        </div>
+
+        <!-- Form to Add/Edit Custom Setting -->
+        <div class="p-4 bg-dark-900/70 border border-dark-700 rounded-xl space-y-3">
+          <h4 class="text-xs font-bold text-slate-200 uppercase tracking-wider">Add or Update Setting</h4>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label class="text-[11px] text-slate-400 font-semibold block mb-1">Setting Key</label>
+              <input type="text" id="newSettingKey" placeholder="e.g. api_base_url" class="w-full bg-dark-800 border border-dark-600 focus:border-cyan-500 rounded-lg px-3 py-2 text-xs text-white font-mono placeholder-slate-500 focus:outline-none">
+            </div>
+            <div>
+              <label class="text-[11px] text-slate-400 font-semibold block mb-1">Setting Value</label>
+              <input type="text" id="newSettingValue" placeholder="e.g. https://api.ftv.io" class="w-full bg-dark-800 border border-dark-600 focus:border-cyan-500 rounded-lg px-3 py-2 text-xs text-white font-mono placeholder-slate-500 focus:outline-none">
+            </div>
+            <div>
+              <label class="text-[11px] text-slate-400 font-semibold block mb-1">Description (Optional)</label>
+              <div class="flex items-center space-x-2">
+                <input type="text" id="newSettingDesc" placeholder="e.g. Primary backend URL" class="flex-1 bg-dark-800 border border-dark-600 focus:border-cyan-500 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none">
+                <button onclick="saveCustomSetting()" class="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg font-bold text-xs transition">
+                  Save
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Persisted Settings Table -->
+        <div class="overflow-x-auto scrollbar-thin rounded-lg border border-dark-700">
+          <table class="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr class="bg-dark-700/50 border-b border-dark-700 text-slate-400 font-medium">
+                <th class="p-3">Setting Key</th>
+                <th class="p-3">Configured Value</th>
+                <th class="p-3">Description</th>
+                <th class="p-3">Last Updated</th>
+                <th class="p-3 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody id="settingsTableBody" class="divide-y divide-dark-700/60 text-slate-300">
+              <tr><td colspan="5" class="p-4 text-center text-slate-500">Loading settings...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 5: Users & Multi-Device Alert Dispatcher -->
+    <div id="usersTab" class="space-y-4 hidden">
+      <div class="bg-dark-800 rounded-xl border border-dark-700 p-4 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center space-x-2">
+          <input type="text" id="filterUserSearch" oninput="renderUsersTable()" placeholder="Search user email or ID..." class="bg-dark-900 border border-dark-600 rounded-lg px-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500 w-64">
+          <button onclick="fetchUsersData()" class="px-3 py-1.5 rounded-lg bg-dark-700 hover:bg-dark-600 text-slate-300 text-xs transition flex items-center space-x-1">
+            <span>🔄</span><span>Reload Users</span>
+          </button>
+        </div>
+        <p class="text-xs text-slate-400">Total <span id="usersFilteredCount" class="font-bold text-slate-200">0</span> users registered</p>
+      </div>
+
+      <div class="bg-dark-800 rounded-xl border border-dark-700 overflow-hidden shadow-sm">
+        <div class="overflow-x-auto scrollbar-thin">
+          <table class="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr class="bg-dark-700/50 border-b border-dark-700 text-slate-400 font-medium">
+                <th class="p-3.5">User Email</th>
+                <th class="p-3.5">User ID</th>
+                <th class="p-3.5">Devices / Status</th>
+                <th class="p-3.5">FCM Push</th>
+                <th class="p-3.5">Active Rules</th>
+                <th class="p-3.5">Created Date</th>
+                <th class="p-3.5 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="usersTableBody" class="divide-y divide-dark-700/60 text-slate-300">
+              <tr>
+                <td colspan="7" class="text-center p-8 text-slate-500">Loading user list...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- Modal: User Multi-Device Alert Dispatcher -->
+  <div id="userDeviceModal" class="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm hidden flex items-center justify-center p-4 overflow-y-auto">
+    <div class="bg-dark-800 border border-dark-700 rounded-2xl max-w-4xl w-full shadow-2xl overflow-hidden flex flex-col my-8 max-h-[90vh]">
+      <!-- Modal Header -->
+      <div class="p-5 border-b border-dark-700 bg-dark-800/90 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+          <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-cyan-500 to-indigo-600 flex items-center justify-center text-white font-bold text-lg shadow-md">
+            📱
+          </div>
+          <div>
+            <div class="flex items-center space-x-2">
+              <h3 id="modalUserEmail" class="text-base font-bold text-white">user@example.com</h3>
+              <span id="modalOnlineBadge" class="px-2 py-0.5 text-[10px] font-semibold rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800">1 Online</span>
+            </div>
+            <p id="modalUserId" class="text-xs text-slate-400 font-mono">ID: ...</p>
+          </div>
+        </div>
+        <button onclick="closeUserDeviceModal()" class="w-8 h-8 rounded-lg bg-dark-700 hover:bg-dark-600 text-slate-400 hover:text-white flex items-center justify-center transition">
+          ✕
+        </button>
+      </div>
+
+      <!-- Modal Body -->
+      <div class="p-6 space-y-6 overflow-y-auto flex-1 scrollbar-thin">
+        <!-- Alert Parameter Builder -->
+        <div class="bg-dark-900/80 rounded-xl p-4 border border-dark-700 space-y-3">
+          <div class="flex items-center justify-between">
+            <h4 class="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center space-x-1.5">
+              <span>🎯</span>
+              <span>Test Alert Configuration</span>
+            </h4>
+            <span class="text-[11px] text-slate-500">Simulates real price sweep &amp; trigger events</span>
+          </div>
+
+          <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+            <div>
+              <label class="text-[11px] text-slate-400 font-semibold block mb-1">Symbol</label>
+              <select id="testSymbol" class="w-full bg-dark-800 border border-dark-600 focus:border-cyan-500 rounded-lg px-2.5 py-1.5 text-xs text-white">
+                <option value="XAUUSD">XAUUSD (Gold)</option>
+                <option value="EURUSD">EURUSD</option>
+                <option value="GBPUSD">GBPUSD</option>
+                <option value="USDJPY">USDJPY</option>
+                <option value="BTCUSD">BTCUSD</option>
+              </select>
+            </div>
+            <div>
+              <label class="text-[11px] text-slate-400 font-semibold block mb-1">Timeframe</label>
+              <select id="testTimeframe" class="w-full bg-dark-800 border border-dark-600 focus:border-cyan-500 rounded-lg px-2.5 py-1.5 text-xs text-white">
+                <option value="M5">M5</option>
+                <option value="M1">M1</option>
+                <option value="M15" selected>M15</option>
+                <option value="H1">H1</option>
+                <option value="H4">H4</option>
+              </select>
+            </div>
+            <div>
+              <label class="text-[11px] text-slate-400 font-semibold block mb-1">Trigger Level</label>
+              <input type="number" id="testLevel" step="0.01" value="2350.50" class="w-full bg-dark-800 border border-dark-600 focus:border-cyan-500 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono">
+            </div>
+            <div>
+              <label class="text-[11px] text-slate-400 font-semibold block mb-1">Sweep Event</label>
+              <select id="testSweepType" class="w-full bg-dark-800 border border-dark-600 focus:border-cyan-500 rounded-lg px-2.5 py-1.5 text-xs text-white">
+                <option value="BUY_SIDE_LIQUIDITY_SWEEP">Buy-Side Sweep (BSL)</option>
+                <option value="SELL_SIDE_LIQUIDITY_SWEEP">Sell-Side Sweep (SSL)</option>
+                <option value="ORDER_BLOCK_TAP">Order Block Tap</option>
+                <option value="FAIR_VALUE_GAP_TAP">FVG Tap</option>
+              </select>
+            </div>
+            <div>
+              <label class="text-[11px] text-slate-400 font-semibold block mb-1">Alarm Mode</label>
+              <select id="testAlarmMode" class="w-full bg-dark-800 border border-dark-600 focus:border-cyan-500 rounded-lg px-2.5 py-1.5 text-xs text-white">
+                <option value="continuous">Continuous Alarm 🚨</option>
+                <option value="timed">Timed Push 🔔</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Fire on ALL Devices Button -->
+          <div class="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-dark-700/60">
+            <span class="text-xs text-slate-400">Broadcast simultaneously to all active Desktop, Mobile, and Web sessions:</span>
+            <button onclick="dispatchAlert('ALL')" id="btnFireAll" class="px-5 py-2.5 rounded-xl bg-gradient-to-r from-rose-600 to-orange-600 hover:from-rose-500 hover:to-orange-500 text-white font-bold text-xs shadow-lg shadow-rose-600/30 transition flex items-center space-x-2">
+              <span class="text-base">🔥</span>
+              <span>Fire on ALL Devices</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Registered Devices List -->
+        <div class="space-y-3">
+          <div class="flex items-center justify-between">
+            <h4 class="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center space-x-1.5">
+              <span>💻📱</span>
+              <span>User Devices &amp; Client Sessions</span>
+            </h4>
+            <span id="modalDeviceCountLabel" class="text-xs text-slate-400">0 devices registered</span>
+          </div>
+
+          <div class="overflow-x-auto scrollbar-thin rounded-xl border border-dark-700 bg-dark-900/40">
+            <table class="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr class="bg-dark-700/50 border-b border-dark-700 text-slate-400 font-medium">
+                  <th class="p-3">Device / Platform</th>
+                  <th class="p-3">Device ID</th>
+                  <th class="p-3">Type</th>
+                  <th class="p-3">WS Status</th>
+                  <th class="p-3">FCM Status</th>
+                  <th class="p-3">Last Seen</th>
+                  <th class="p-3 text-right">Single Test</th>
+                </tr>
+              </thead>
+              <tbody id="modalDevicesTableBody" class="divide-y divide-dark-700/60 text-slate-300">
+                <tr><td colspan="7" class="p-4 text-center text-slate-500">Loading devices...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Real-time Dispatch Feedback Banner -->
+        <div id="dispatchFeedbackBox" class="hidden p-4 rounded-xl border text-xs space-y-2">
+          <div class="flex items-center justify-between font-bold" id="dispatchFeedbackTitle"></div>
+          <div class="text-slate-300 font-mono text-[11px]" id="dispatchFeedbackDetail"></div>
+          <div id="dispatchBreakdownList" class="space-y-1 pt-1"></div>
+        </div>
+      </div>
+
+      <!-- Modal Footer -->
+      <div class="p-4 border-t border-dark-700 bg-dark-800/90 flex justify-end">
+        <button onclick="closeUserDeviceModal()" class="px-4 py-2 rounded-lg bg-dark-700 hover:bg-dark-600 text-xs font-semibold text-slate-300 transition">
+          Close
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Footer -->
+  <footer class="border-t border-dark-700 bg-dark-800 px-6 py-3 text-center text-xs text-slate-500">
+    FTV Alert Engine &bull; Real-time Forex Liquidity &amp; Pattern Detection Backend &bull; Operational Admin
+  </footer>
+
+  <!-- Frontend Client Script -->
+  <script>
+    let rawFired = [];
+    let rawConfigured = [];
+    let rawUsers = [];
+    let metricsData = {};
+    let currentModalUserId = null;
+
+    function switchTab(tabId) {
+      ['firedTab', 'configuredTab', 'usersTab', 'telemetryTab', 'settingsTab'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.classList.add('hidden');
+      });
+      ['tabBtnFired', 'tabBtnConfigured', 'tabBtnUsers', 'tabBtnTelemetry', 'tabBtnSettings'].forEach(id => {
+        const btn = document.getElementById(id);
+        if (btn) {
+          btn.classList.remove('bg-dark-700', 'text-cyan-400');
+          btn.classList.add('text-slate-400');
+        }
+      });
+
+      const activeEl = document.getElementById(tabId);
+      if (activeEl) activeEl.classList.remove('hidden');
+
+      if (tabId === 'firedTab') {
+        const b = document.getElementById('tabBtnFired');
+        if (b) { b.classList.add('bg-dark-700', 'text-cyan-400'); b.classList.remove('text-slate-400'); }
+      } else if (tabId === 'configuredTab') {
+        const b = document.getElementById('tabBtnConfigured');
+        if (b) { b.classList.add('bg-dark-700', 'text-cyan-400'); b.classList.remove('text-slate-400'); }
+      } else if (tabId === 'usersTab') {
+        const b = document.getElementById('tabBtnUsers');
+        if (b) { b.classList.add('bg-dark-700', 'text-cyan-400'); b.classList.remove('text-slate-400'); }
+        fetchUsersData();
+      } else if (tabId === 'telemetryTab') {
+        const b = document.getElementById('tabBtnTelemetry');
+        if (b) { b.classList.add('bg-dark-700', 'text-cyan-400'); b.classList.remove('text-slate-400'); }
+      } else if (tabId === 'settingsTab') {
+        const b = document.getElementById('tabBtnSettings');
+        if (b) { b.classList.add('bg-dark-700', 'text-cyan-400'); b.classList.remove('text-slate-400'); }
+        fetchSettings();
+      }
+    }
+
+
+    function formatUptime(seconds) {
+      if (!seconds || seconds <= 0) return '0s';
+      const d = Math.floor(seconds / 86400);
+      const h = Math.floor((seconds % 86400) / 3600);
+      const m = Math.floor((seconds % 3600) / 60);
+      const s = seconds % 60;
+      if (d > 0) return `${d}d ${h}h`;
+      if (h > 0) return `${h}h ${m}m`;
+      if (m > 0) return `${m}m ${s}s`;
+      return `${s}s`;
+    }
+
+    async function fetchAllData() {
+      try {
+        const [healthRes, metricsRes, firedRes, configRes, usersRes] = await Promise.all([
+          fetch('/admin/health').then(r => r.json()).catch(() => null),
+          fetch('/admin/metrics').then(r => r.json()).catch(() => null),
+          fetch('/admin/alerts/fired?limit=100').then(r => r.json()).catch(() => ({ items: [], total: 0 })),
+          fetch('/admin/alerts/configured').then(r => r.json()).catch(() => ({ alerts: [], total_count: 0 })),
+          fetch('/admin/users').then(r => r.json()).catch(() => ({ users: [], total: 0 }))
+        ]);
+
+        // Health Status Update
+        if (healthRes) {
+          const statusDot = document.getElementById('statusDot');
+          const statusText = document.getElementById('statusText');
+          const healthStatus = document.getElementById('healthStatus');
+
+          if (healthRes.status === 'healthy') {
+            statusDot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse';
+            statusText.innerText = 'System Healthy';
+            statusText.className = 'font-medium text-emerald-300';
+            healthStatus.innerText = 'HEALTHY';
+            healthStatus.className = 'text-2xl font-bold mt-1 text-emerald-400';
+          } else {
+            statusDot.className = 'w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse';
+            statusText.innerText = 'Degraded';
+            statusText.className = 'font-medium text-amber-300';
+            healthStatus.innerText = 'DEGRADED';
+            healthStatus.className = 'text-2xl font-bold mt-1 text-amber-400';
+          }
+
+          document.getElementById('kpiUptime').innerText = formatUptime(healthRes.uptime_seconds);
+          document.getElementById('kpiMT5').innerText = healthRes.mt5_connected ? 'Connected' : 'Offline (Mock)';
+          document.getElementById('kpiWsClients').innerText = healthRes.active_ws_connections || 0;
+        }
+
+        // Metrics Update
+        if (metricsRes) {
+          metricsData = metricsRes;
+          document.getElementById('kpiLoopSpeed').innerText = (metricsRes.engine_loop?.avg_duration_ms || 0) + ' ms';
+          document.getElementById('kpiMaxSpeed').innerText = (metricsRes.engine_loop?.max_duration_ms || 0) + ' ms';
+          document.getElementById('kpiTicks').innerText = (metricsRes.engine_loop?.total_ticks || 0).toLocaleString();
+
+          document.getElementById('kpiActiveRules').innerText = (metricsRes.workload?.total_active_rules || 0) + ' Rules';
+          document.getElementById('kpiSingleAlerts').innerText = metricsRes.workload?.active_single_alerts || 0;
+          document.getElementById('kpiWorkflows').innerText = metricsRes.workload?.active_workflows || 0;
+
+          document.getElementById('kpiTotalFired').innerText = (metricsRes.alerts_fired?.total_fired || 0);
+          document.getElementById('kpiFcmSent').innerText = metricsRes.delivery_diagnostics?.fcm_success || 0;
+
+          document.getElementById('metricsJsonPreview').innerText = JSON.stringify(metricsRes, null, 2);
+        }
+
+        // Fired Alerts
+        rawFired = firedRes.items || [];
+        document.getElementById('firedCountBadge').innerText = firedRes.total || rawFired.length;
+        renderFiredTable();
+
+        // Configured Alerts
+        rawConfigured = configRes.alerts || [];
+        document.getElementById('configuredCountBadge').innerText = configRes.total_count || rawConfigured.length;
+        renderConfiguredTable();
+
+        // Users
+        if (usersRes) {
+          rawUsers = usersRes.users || [];
+          const uBadge = document.getElementById('usersCountBadge');
+          if (uBadge) uBadge.innerText = usersRes.total || rawUsers.length;
+          renderUsersTable();
+        }
+
+      } catch (err) {
+        console.error('Failed to fetch dashboard data:', err);
+      }
+    }
+
+    async function fetchUsersData() {
+      try {
+        const res = await fetch('/admin/users').then(r => r.json());
+        if (res && res.users) {
+          rawUsers = res.users;
+          const uBadge = document.getElementById('usersCountBadge');
+          if (uBadge) uBadge.innerText = res.total || rawUsers.length;
+          renderUsersTable();
+        }
+      } catch (err) {
+        console.error('Failed to fetch users:', err);
+      }
+    }
+
+    function renderUsersTable() {
+      const search = (document.getElementById('filterUserSearch')?.value || '').toLowerCase().trim();
+      const filtered = rawUsers.filter(u => {
+        if (!search) return true;
+        return (u.email || '').toLowerCase().includes(search) || (u.id || '').toLowerCase().includes(search);
+      });
+
+      const countEl = document.getElementById('usersFilteredCount');
+      if (countEl) countEl.innerText = filtered.length;
+      const tbody = document.getElementById('usersTableBody');
+      if (!tbody) return;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="7" class="text-center p-8 text-slate-500">No users found matching query.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(u => {
+        const onlineBadge = u.online_devices > 0
+          ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-950 text-emerald-400 border border-emerald-800 animate-pulse">${u.online_devices} Online</span>`
+          : `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-400 border border-slate-700">0 Online</span>`;
+
+        const fcmBadge = u.has_fcm
+          ? `<span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-cyan-950 text-cyan-300 border border-cyan-800" title="${u.fcm_token_preview || ''}">Ready</span>`
+          : `<span class="px-2 py-0.5 rounded text-[10px] bg-slate-800 text-slate-500">None</span>`;
+
+        const createdStr = u.created_at ? new Date(u.created_at).toLocaleDateString() : '-';
+
+        return `<tr class="hover:bg-dark-700/30 transition">
+          <td class="p-3.5">
+            <div class="font-bold text-white text-xs">${u.email}</div>
+          </td>
+          <td class="p-3.5 font-mono text-[11px] text-slate-400 truncate max-w-[120px]" title="${u.id}">${u.id}</td>
+          <td class="p-3.5">
+            <div class="flex items-center space-x-1.5">
+              <span class="font-bold text-slate-200">${u.total_devices}</span>
+              <span class="text-slate-500 text-[11px]">dev</span>
+              ${onlineBadge}
+            </div>
+          </td>
+          <td class="p-3.5">${fcmBadge}</td>
+          <td class="p-3.5 text-slate-300 font-mono">${(u.conditions_count || 0) + (u.workflows_count || 0)} rules</td>
+          <td class="p-3.5 font-mono text-slate-500 whitespace-nowrap">${createdStr}</td>
+          <td class="p-3.5 text-right">
+            <button onclick="openUserDeviceModal('${u.id}', '${u.email}')" class="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 active:bg-cyan-700 text-white font-bold text-xs shadow-sm transition flex items-center space-x-1.5 ml-auto">
+              <span>⚡</span>
+              <span>Test Devices</span>
+            </button>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function openUserDeviceModal(userId, userEmail) {
+      currentModalUserId = userId;
+      const modal = document.getElementById('userDeviceModal');
+      const emailEl = document.getElementById('modalUserEmail');
+      const idEl = document.getElementById('modalUserId');
+      const feedback = document.getElementById('dispatchFeedbackBox');
+      if (feedback) feedback.classList.add('hidden');
+
+      if (emailEl) emailEl.innerText = userEmail || userId;
+      if (idEl) idEl.innerText = `ID: ${userId}`;
+      if (modal) modal.classList.remove('hidden');
+
+      const tbody = document.getElementById('modalDevicesTableBody');
+      if (tbody) tbody.innerHTML = `<tr><td colspan="7" class="p-6 text-center text-slate-500">Loading devices for user...</td></tr>`;
+
+      try {
+        const res = await fetch(`/admin/users/${userId}/devices`).then(r => r.json());
+        if (!res || !res.devices) {
+          if (tbody) tbody.innerHTML = `<tr><td colspan="7" class="p-6 text-center text-rose-400">Failed to load devices.</td></tr>`;
+          return;
+        }
+
+        const onlineBadge = document.getElementById('modalOnlineBadge');
+        if (onlineBadge) {
+          onlineBadge.innerText = `${res.online_count || 0} Online / ${res.total_devices || 0} Total`;
+          onlineBadge.className = res.online_count > 0
+            ? 'px-2 py-0.5 text-[10px] font-semibold rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800'
+            : 'px-2 py-0.5 text-[10px] font-semibold rounded-full bg-slate-800 text-slate-400 border border-slate-700';
+        }
+
+        const countLabel = document.getElementById('modalDeviceCountLabel');
+        if (countLabel) countLabel.innerText = `${res.total_devices} devices registered`;
+
+        if (res.devices.length === 0) {
+          tbody.innerHTML = `<tr><td colspan="7" class="p-6 text-center text-slate-500">No registered devices yet. You can still use 'Fire on ALL Devices' to test fallback socket/FCM channels.</td></tr>`;
+          return;
+        }
+
+        tbody.innerHTML = res.devices.map(d => {
+          const icon = d.device_type === 'desktop' ? '💻' : (d.device_type === 'web' ? '🌐' : '📱');
+          const wsStatus = d.is_online
+            ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-950 text-emerald-400 border border-emerald-800">🟢 Online</span>`
+            : `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-400 border border-slate-700">⚪ Offline</span>`;
+
+          const fcmStatus = d.has_fcm
+            ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-cyan-950 text-cyan-300 border border-cyan-800" title="${d.fcm_token_preview || ''}">Ready</span>`
+            : `<span class="px-1.5 py-0.5 rounded text-[10px] bg-slate-800 text-slate-500">None</span>`;
+
+          const lastSeenStr = d.last_seen ? new Date(d.last_seen).toLocaleString() : (d.is_online ? 'Active now' : '-');
+
+          return `<tr class="hover:bg-dark-700/30 transition">
+            <td class="p-3">
+              <div class="flex items-center space-x-2">
+                <span class="text-base">${icon}</span>
+                <div>
+                  <div class="font-bold text-white">${d.device_name}</div>
+                  <div class="text-[10px] text-slate-500 uppercase font-mono">${d.platform}</div>
+                </div>
+              </div>
+            </td>
+            <td class="p-3 font-mono text-[11px] text-cyan-300 max-w-[120px] truncate" title="${d.device_id}">${d.device_id}</td>
+            <td class="p-3 capitalize text-slate-400 font-mono">${d.device_type}</td>
+            <td class="p-3">${wsStatus}</td>
+            <td class="p-3">${fcmStatus}</td>
+            <td class="p-3 text-[11px] text-slate-400 font-mono whitespace-nowrap">${lastSeenStr}</td>
+            <td class="p-3 text-right">
+              <button onclick="dispatchAlert('${d.device_id}')" class="px-2.5 py-1.5 rounded-lg bg-dark-700 hover:bg-cyan-600 hover:text-white border border-dark-600 text-cyan-300 font-bold text-xs transition flex items-center space-x-1 ml-auto">
+                <span>⚡</span>
+                <span>Test Device</span>
+              </button>
+            </td>
+          </tr>`;
+        }).join('');
+      } catch (err) {
+        console.error('Error fetching user devices:', err);
+      }
+    }
+
+    function closeUserDeviceModal() {
+      const modal = document.getElementById('userDeviceModal');
+      if (modal) modal.classList.add('hidden');
+      currentModalUserId = null;
+    }
+
+    async function dispatchAlert(targetDeviceId) {
+      if (!currentModalUserId) return;
+
+      const symbol = document.getElementById('testSymbol')?.value || 'XAUUSD';
+      const timeframe = document.getElementById('testTimeframe')?.value || 'M15';
+      const level = parseFloat(document.getElementById('testLevel')?.value || '2350.50');
+      const sweepType = document.getElementById('testSweepType')?.value || 'BUY_SIDE_LIQUIDITY_SWEEP';
+      const alarmMode = document.getElementById('testAlarmMode')?.value || 'continuous';
+
+      const feedbackBox = document.getElementById('dispatchFeedbackBox');
+      const feedbackTitle = document.getElementById('dispatchFeedbackTitle');
+      const feedbackDetail = document.getElementById('dispatchFeedbackDetail');
+      const breakdownList = document.getElementById('dispatchBreakdownList');
+
+      if (feedbackBox) {
+        feedbackBox.classList.remove('hidden');
+        feedbackBox.className = 'p-4 rounded-xl border bg-cyan-950/40 border-cyan-800 text-cyan-300 text-xs space-y-2';
+        if (feedbackTitle) feedbackTitle.innerHTML = '<span>⏳ Dispatching test alert...</span>';
+        if (feedbackDetail) feedbackDetail.innerText = `Target: ${targetDeviceId} | ${symbol} ${sweepType} at ${level} (${alarmMode})`;
+        if (breakdownList) breakdownList.innerHTML = '';
+      }
+
+      try {
+        const res = await fetch(`/admin/users/${currentModalUserId}/test-alert`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            target_device_id: targetDeviceId,
+            symbol: symbol,
+            timeframe: timeframe,
+            level: level,
+            sweep_type: sweepType,
+            alarm_mode: alarmMode
+          })
+        }).then(r => r.json());
+
+        if (!res.success) {
+          if (feedbackBox) feedbackBox.className = 'p-4 rounded-xl border bg-rose-950/40 border-rose-800 text-rose-300 text-xs space-y-2';
+          if (feedbackTitle) feedbackTitle.innerHTML = `<span>❌ Dispatch Failed: ${res.error || 'Unknown error'}</span>`;
+          return;
+        }
+
+        if (feedbackBox) {
+          feedbackBox.className = 'p-4 rounded-xl border bg-emerald-950/50 border-emerald-800 text-emerald-300 text-xs space-y-2';
+          if (feedbackTitle) {
+            feedbackTitle.innerHTML = `<span>✅ Test Alert Dispatched to ${targetDeviceId === 'ALL' ? 'ALL Devices' : targetDeviceId} (${res.devices_targeted_count} targeted)</span>`;
+          }
+          if (feedbackDetail) {
+            feedbackDetail.innerText = `WS Sent: ${res.any_ws_sent ? 'YES' : 'NO'} | FCM Sent: ${res.any_fcm_sent ? 'YES' : 'NO'} | Time: ${new Date().toLocaleTimeString()}`;
+          }
+          if (breakdownList && res.results) {
+            breakdownList.innerHTML = res.results.map(r => {
+              const wsLabel = r.ws_sent ? '<span class="text-emerald-400">WS Delivered</span>' : '<span class="text-slate-500">WS Disconnected</span>';
+              const fcmLabel = r.fcm_sent
+                ? `<span class="text-emerald-400">FCM Sent (ID: ${r.fcm_message_id ? r.fcm_message_id.split('/').pop() : 'OK'})</span>`
+                : (r.fcm_error ? `<span class="text-rose-400 font-mono">FCM Error: ${r.fcm_error}</span>` : '<span class="text-slate-500">No FCM</span>');
+              return `<div class="p-2 rounded bg-dark-900/80 border border-dark-700/80 flex items-center justify-between text-[11px] font-mono">
+                <span class="text-slate-300 font-bold">${r.device_name} (${r.device_id}):</span>
+                <span class="space-x-3">${wsLabel} &bull; ${fcmLabel}</span>
+              </div>`;
+            }).join('');
+          }
+        }
+
+        // Refresh audits and users in background
+        fetchAllData();
+      } catch (err) {
+        if (feedbackBox) {
+          feedbackBox.className = 'p-4 rounded-xl border bg-rose-950/40 border-rose-800 text-rose-300 text-xs space-y-2';
+          if (feedbackTitle) feedbackTitle.innerHTML = `<span>❌ Error: ${err}</span>`;
+        }
+      }
+    }
+
+    function renderFiredTable() {
+      const search = (document.getElementById('filterFiredSearch').value || '').toLowerCase().trim();
+      const typeFilter = document.getElementById('filterFiredType').value;
+
+      const filtered = rawFired.filter(item => {
+        if (typeFilter !== 'ALL' && item.alert_type !== typeFilter) return false;
+        if (search) {
+          const matchSym = (item.symbol || '').toLowerCase().includes(search);
+          const matchUser = (item.user_email || '').toLowerCase().includes(search);
+          const matchEvent = (item.event_type || '').toLowerCase().includes(search);
+          const matchTitle = (item.alert_title || '').toLowerCase().includes(search);
+          if (!matchSym && !matchUser && !matchEvent && !matchTitle) return false;
+        }
+        return true;
+      });
+
+      document.getElementById('firedFilteredCount').innerText = filtered.length;
+      const tbody = document.getElementById('firedTableBody');
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="8" class="text-center p-8 text-slate-500">No fired alerts recorded matching the criteria.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(item => {
+        const typeBadge = item.alert_type === 'WORKFLOW'
+          ? `<span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-purple-900/60 text-purple-300 border border-purple-700/60">WORKFLOW</span>`
+          : `<span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-cyan-900/60 text-cyan-300 border border-cyan-700/60">SINGLE</span>`;
+
+        const wsBadge = item.ws_delivered
+          ? `<span class="px-1.5 py-0.5 rounded text-[10px] bg-emerald-950 text-emerald-400 border border-emerald-800">WS OK</span>`
+          : `<span class="px-1.5 py-0.5 rounded text-[10px] bg-slate-800 text-slate-500">WS -</span>`;
+
+        const fcmBadge = item.fcm_sent
+          ? `<span class="px-1.5 py-0.5 rounded text-[10px] bg-emerald-950 text-emerald-400 border border-emerald-800">FCM OK</span>`
+          : (item.fcm_error
+              ? `<span class="px-1.5 py-0.5 rounded text-[10px] bg-rose-950 text-rose-400 border border-rose-800" title="${item.fcm_error}">FCM ERR</span>`
+              : `<span class="px-1.5 py-0.5 rounded text-[10px] bg-slate-800 text-slate-500">FCM -</span>`);
+
+        const timeStr = item.triggered_at ? new Date(item.triggered_at).toLocaleString() : '-';
+        const ohlc = item.candle ? `O:${item.candle.open} H:${item.candle.high} L:${item.candle.low} C:${item.candle.close}` : '-';
+
+        return `<tr class="hover:bg-dark-700/30 transition">
+          <td class="p-3.5 font-mono text-slate-400 whitespace-nowrap">${timeStr}</td>
+          <td class="p-3.5 whitespace-nowrap">${typeBadge}</td>
+          <td class="p-3.5">
+            <div class="font-semibold text-white">${item.symbol} &bull; <span class="text-cyan-400">${item.event_type}</span></div>
+            <div class="text-[11px] text-slate-400 truncate max-w-xs">${item.alert_title || '-'}</div>
+          </td>
+          <td class="p-3.5 font-mono text-slate-300">${item.user_email || '-'}</td>
+          <td class="p-3.5 font-mono font-bold text-amber-300">${item.trigger_price ? item.trigger_price.toFixed(5) : '-'}</td>
+          <td class="p-3.5 font-mono text-[11px] text-slate-400 whitespace-nowrap">${ohlc}</td>
+          <td class="p-3.5 font-mono text-[11px] text-slate-300 max-w-xs truncate" title="${item.execution_formula || ''}">${item.execution_formula || '-'}</td>
+          <td class="p-3.5 whitespace-nowrap space-x-1">${wsBadge} ${fcmBadge}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    function renderConfiguredTable() {
+      const search = (document.getElementById('filterConfigSearch').value || '').toLowerCase().trim();
+      const typeFilter = document.getElementById('filterConfigType').value;
+      const statusFilter = document.getElementById('filterConfigStatus').value;
+
+      const filtered = rawConfigured.filter(item => {
+        if (typeFilter !== 'ALL' && item.alert_type !== typeFilter) return false;
+        if (statusFilter === 'ACTIVE' && !item.is_active) return false;
+        if (statusFilter === 'INACTIVE' && item.is_active) return false;
+        if (search) {
+          const matchSym = (item.symbol || '').toLowerCase().includes(search);
+          const matchUser = (item.user_email || '').toLowerCase().includes(search);
+          const matchTitle = (item.title || '').toLowerCase().includes(search);
+          const matchFormula = (item.formula || '').toLowerCase().includes(search);
+          if (!matchSym && !matchUser && !matchTitle && !matchFormula) return false;
+        }
+        return true;
+      });
+
+      document.getElementById('configFilteredCount').innerText = filtered.length;
+      const tbody = document.getElementById('configuredTableBody');
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="8" class="text-center p-8 text-slate-500">No configured rules found matching filters.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(item => {
+        const statusBadge = item.is_active
+          ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-950 text-emerald-400 border border-emerald-800">ACTIVE</span>`
+          : `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-400 border border-slate-700">PAUSED</span>`;
+
+        const typeBadge = item.alert_type === 'WORKFLOW'
+          ? `<span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-purple-900/60 text-purple-300 border border-purple-700/60">WORKFLOW</span>`
+          : `<span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-cyan-900/60 text-cyan-300 border border-cyan-700/60">SINGLE</span>`;
+
+        const modeBadge = item.alarm_mode === 'continuous'
+          ? `<span class="px-1.5 py-0.5 rounded text-[10px] bg-rose-950 text-rose-300 border border-rose-900">Continuous Ring</span>`
+          : `<span class="px-1.5 py-0.5 rounded text-[10px] bg-slate-800 text-slate-300">Timed Push</span>`;
+
+        const createdStr = item.created_at ? new Date(item.created_at).toLocaleDateString() : '-';
+
+        return `<tr class="hover:bg-dark-700/30 transition">
+          <td class="p-3.5 whitespace-nowrap">${statusBadge}</td>
+          <td class="p-3.5 whitespace-nowrap">${typeBadge}</td>
+          <td class="p-3.5 font-semibold text-white max-w-xs truncate">${item.title}</td>
+          <td class="p-3.5 font-mono text-cyan-300">${item.symbol} &bull; <span class="text-slate-400">${item.timeframe}</span></td>
+          <td class="p-3.5 font-mono text-[11px] text-slate-300 max-w-sm truncate" title="${item.formula || ''}">${item.formula || '-'}</td>
+          <td class="p-3.5 whitespace-nowrap">${modeBadge}</td>
+          <td class="p-3.5 font-mono text-slate-400">${item.user_email || '-'}</td>
+          <td class="p-3.5 font-mono text-slate-500 whitespace-nowrap">${createdStr}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function fetchSettings() {
+      try {
+        const res = await fetch('/admin/settings').then(r => r.json());
+        if (!res) return;
+
+        // MT5 Path input
+        const inputPath = document.getElementById('inputMt5Path');
+        if (inputPath && !inputPath.dataset.userEdited) {
+          inputPath.value = res.mt5_path || '';
+        }
+
+        // Status badge
+        const badge = document.getElementById('mt5PathStatusBadge');
+        if (badge) {
+          if (res.mt5_connected) {
+            badge.className = 'px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-950 text-emerald-400 border border-emerald-800';
+            badge.innerText = 'Connected';
+          } else {
+            badge.className = 'px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-950 text-amber-400 border border-amber-800';
+            badge.innerText = 'Disconnected';
+          }
+        }
+
+        // Auto-detected paths chips
+        const chipsContainer = document.getElementById('detectedPathsChips');
+        if (chipsContainer) {
+          if (res.detected_mt5_paths && res.detected_mt5_paths.length > 0) {
+            chipsContainer.innerHTML = res.detected_mt5_paths.map(p => `
+              <button onclick="selectDetectedPath('${p.replace(/\\/g, '\\\\')}')" class="px-2.5 py-1 rounded-lg bg-dark-800 hover:bg-dark-700 border border-cyan-800/80 text-cyan-300 hover:text-white font-mono text-[11px] transition flex items-center space-x-1.5 shadow-sm">
+                <span>📁</span>
+                <span>${p}</span>
+              </button>
+            `).join('');
+          } else {
+            chipsContainer.innerHTML = `<span class="text-slate-500 text-[11px]">No standard installations detected. Enter path manually or use default.</span>`;
+          }
+        }
+
+        // Validation box
+        if (res.mt5_validation) {
+          showPathValidation(res.mt5_validation);
+        }
+
+        // Persisted settings table
+        renderSettingsTable(res.settings || []);
+      } catch (e) {
+        console.error('Failed to load settings:', e);
+      }
+    }
+
+    function selectDetectedPath(path) {
+      const input = document.getElementById('inputMt5Path');
+      input.value = path;
+      input.dataset.userEdited = 'true';
+      validateMt5Path();
+    }
+
+    function showPathValidation(val) {
+      const box = document.getElementById('pathValidationBox');
+      const title = document.getElementById('pathValidationTitle');
+      const msg = document.getElementById('pathValidationMsg');
+      if (!box || !title || !msg) return;
+      box.classList.remove('hidden');
+
+      if (val.valid) {
+        box.className = 'p-3.5 rounded-xl border bg-emerald-950/40 border-emerald-800/80 text-emerald-300 text-xs';
+        title.innerHTML = '<span>✅</span><span>Valid Terminal Executable</span>';
+        msg.innerText = val.message || 'File exists and is recognized as an executable.';
+      } else {
+        box.className = 'p-3.5 rounded-xl border bg-rose-950/40 border-rose-800/80 text-rose-300 text-xs';
+        title.innerHTML = '<span>⚠️</span><span>Invalid Path</span>';
+        msg.innerText = val.message || 'File not found or not an executable.';
+      }
+    }
+
+    async function validateMt5Path() {
+      const path = document.getElementById('inputMt5Path').value;
+      try {
+        const res = await fetch('/admin/settings/mt5-path/validate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: path })
+        }).then(r => r.json());
+        showPathValidation(res);
+      } catch (err) {
+        alert('Validation error: ' + err);
+      }
+    }
+
+    async function saveMt5Path() {
+      const path = document.getElementById('inputMt5Path').value;
+      try {
+        const res = await fetch('/admin/settings/mt5-path', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: path, reconnect: true })
+        }).then(r => r.json());
+
+        if (res.validation) showPathValidation(res.validation);
+        alert(res.reconnected ? 'MT5 Path saved and reconnected successfully!' : 'Path saved. MT5 is running in mock mode or waiting for connection.');
+        fetchSettings();
+        fetchAllData();
+      } catch (err) {
+        alert('Failed to save MT5 path: ' + err);
+      }
+    }
+
+    async function saveCustomSetting() {
+      const key = (document.getElementById('newSettingKey').value || '').trim();
+      const val = (document.getElementById('newSettingValue').value || '').trim();
+      const desc = (document.getElementById('newSettingDesc').value || '').trim();
+
+      if (!key) {
+        alert('Please enter a setting key.');
+        return;
+      }
+
+      try {
+        await fetch('/admin/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: key, value: val, description: desc })
+        });
+        document.getElementById('newSettingKey').value = '';
+        document.getElementById('newSettingValue').value = '';
+        document.getElementById('newSettingDesc').value = '';
+        fetchSettings();
+      } catch (err) {
+        alert('Failed to save setting: ' + err);
+      }
+    }
+
+    function renderSettingsTable(settingsList) {
+      const tbody = document.getElementById('settingsTableBody');
+      if (!tbody) return;
+      if (!settingsList || settingsList.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="5" class="p-4 text-center text-slate-500">No settings found.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = settingsList.map(s => {
+        const updated = s.updated_at ? new Date(s.updated_at).toLocaleString() : '-';
+        return `<tr class="hover:bg-dark-700/30 transition">
+          <td class="p-3 font-mono font-bold text-cyan-300">${s.key}</td>
+          <td class="p-3 font-mono text-slate-200 max-w-xs truncate" title="${s.value}">${s.value || '<span class="text-slate-500 italic">(empty)</span>'}</td>
+          <td class="p-3 text-slate-400">${s.description || '-'}</td>
+          <td class="p-3 font-mono text-slate-500">${updated}</td>
+          <td class="p-3 text-right">
+            <button onclick="editSettingPrompt('${s.key}', '${(s.value || '').replace(/'/g, "\\'")}')" class="px-2.5 py-1 rounded bg-dark-700 hover:bg-dark-600 text-xs text-slate-300">Edit</button>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+
+    function editSettingPrompt(key, currentVal) {
+      const newVal = prompt('Update value for setting "' + key + '":', currentVal);
+      if (newVal !== null) {
+        fetch('/admin/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: key, value: newVal })
+        }).then(() => fetchSettings());
+      }
+    }
+
+    // Auto-refresh timer loop
+    setInterval(() => {
+      const toggle = document.getElementById('autoRefreshToggle');
+      if (toggle && toggle.checked) {
+        fetchAllData();
+      }
+    }, 5000);
+
+    // Initial load
+    fetchAllData();
+    fetchSettings();
+  </script>
+</body>
+</html>
+"""

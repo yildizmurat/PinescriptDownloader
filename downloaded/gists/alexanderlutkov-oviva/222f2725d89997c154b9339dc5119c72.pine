@@ -1,0 +1,848 @@
+# BigQuery Report Query Optimization — Experiment Study
+
+**Ticket:** [ADB-45](https://oviva-ag.atlassian.net/browse/ADB-45)  
+**Team:** Chiron  
+**Date:** April 2026  
+**Playground project:** [`ovi-mars-playground`](https://console.cloud.google.com/bigquery?project=ovi-mars-playground)
+
+---
+
+## Table of Contents
+
+1. [What this document covers](#1-what-this-document-covers)
+2. [Playground infrastructure](#2-playground-infrastructure)
+3. [Source table partitioning (recommended for data platform)](#3-source-table-partitioning)
+4. [CTE conversion — eliminating temp tables](#4-cte-conversion--eliminating-temp-tables)
+5. [Query parallelization](#5-query-parallelization)
+6. [Other experiments (curated views, scan consolidation)](#6-other-experiments)
+7. [Full results summary](#7-full-results-summary)
+8. [Assumptions vs reality](#8-assumptions-vs-reality)
+9. [How to reproduce](#9-how-to-reproduce)
+
+---
+
+## 1. What this document covers
+
+The `medical-reporting` service generates PDF doctors reports for DiGA patients. Each report triggers a BigQuery query that scans multiple large tables — the heaviest one (`obesity_patient_report`, 560 lines) scans ~55 GB in PROD and takes ~24 seconds.
+
+We set up a [playground environment](https://console.cloud.google.com/bigquery?project=ovi-mars-playground) with synthetic data at PROD scale (609M measurement rows) and benchmarked 6 optimization strategies with real BigQuery executions. Every experiment was run at least 2 times, with `--nouse_cache` to avoid warm-cache effects, and timed via BigQuery job metadata (not wall clock).
+
+**Bottom line:** The two biggest wins are [query parallelization](#5-query-parallelization) (-60% time) and [CTE conversion](#4-cte-conversion--eliminating-temp-tables) (-17% time, -33% bytes). Both are shipped. [Source table partitioning](#3-source-table-partitioning) gives -85% bytes scanned and is recommended as a request to the data platform team.
+
+---
+
+## 2. Playground infrastructure
+
+### Datasets
+
+| Dataset | Purpose | Link |
+|---|---|---|
+| `chiron_experiment_src` | Raw source tables (14 tables, PROD-scale volumes) | [Browse](https://console.cloud.google.com/bigquery?project=ovi-mars-playground&d=chiron_experiment_src&p=ovi-mars-playground&page=dataset) |
+| `chiron_experiment` | Passthrough views + curated views (mirrors `consumer_medical_reporting`) | [Browse](https://console.cloud.google.com/bigquery?project=ovi-mars-playground&d=chiron_experiment&p=ovi-mars-playground&page=dataset) |
+
+### Synthetic data volumes
+
+Generated to match PROD:
+
+| Source table | Rows | PROD equivalent |
+|---|---|---|
+| `APPS_TRACKER_MEASUREMENT_TE` | 609M | ~120 GB, largest table |
+| `CORE_USER_TE` | 455K | User accounts |
+| `CORE_PATIENT_PROFILE_TE` | 455K | Patient profiles |
+| `CORE_PATIENT_PROFILE_KV_TE` | ~2M | Key-value attributes |
+| `APPS_PATIENT_TASK_CONCLUSION_DAILY_TE` | 116M | Daily task completions |
+| `APPS_CONTENT_VIEW_TIME_TE` | 44M | Content view tracking |
+| `CORE_MESSAGE_TE` | 14M | Chat messages |
+| `DIET_SUGGESTIONS_MEAL_LOG_ANALYSIS_TE` | 5M | Meal nutrition analysis |
+| + 6 smaller tables | various | Schedules, reactions, goals, courses |
+
+### Benchmark users
+
+| Label | UUID | USER_ID | Measurements | Notes |
+|---|---|---|---|---|
+| Heavy | `00000000-bench-heavy-user-000000000001` | 1 | 365,786 | Matches PROD top-1 user exactly (12 series, 339-day span) |
+| Light | `00000000-bench-light-user-000000000002` | 2 | 0 | Valid subscription, zero measurements |
+
+The heavy user was calibrated on 2026-04-21 to match PROD `stats_26 #1` exactly — 365,786 measurements across 12 distinct series over a 339-day date range. This ensures our benchmarks reflect worst-case real patients.
+
+### PROD baseline (for comparison)
+
+Ran the actual production query against PROD BigQuery:
+
+| Benchmark | Time | Bytes scanned | Slot ms |
+|---|---|---|---|
+| BM1: single measurement scan | 1,961ms | 15,597 MB | 319,458 |
+| BM2: triple measurement scan + nutrition | 4,367ms | 40,334 MB | 2,408,679 |
+| BM3: full obesity patient report | 23,568ms | 55,286 MB | 7,840,889 |
+
+---
+
+## 3. Source table partitioning
+
+> **Status:** Proposed to data platform team. Outside Chiron scope but has the biggest byte-reduction impact.
+
+### The problem
+
+`APPS_TRACKER_MEASUREMENT_TE` is the largest table (609M rows, ~120 GB). Every report query scans the entire table even though it only needs one patient's data from a recent date range. Without partitioning or clustering, BigQuery does a full table scan every time.
+
+### What we tested
+
+We created a partitioned copy of the measurement table in the playground and ran the same report query against it. Three partitioning strategies were evaluated, each tested with 2 runs per strategy, using a single-patient measurement scan with `--nouse_cache`:
+
+| Strategy | Avg time | Bytes scanned | Byte reduction |
+|---|---|---|---|
+| **Baseline** — unpartitioned | 1,293ms | 27,717 MB | — |
+| **S1** — partition by DATE(DATE_REFERENCE), cluster by USER_ID + SERIES_ID | 1,204ms | 1,101 MB | **-96%** |
+| **S2** — partition by DATE(DATE_CREATED), cluster by USER_ID | 1,229ms | 2,850 MB | -90% |
+| **S3** — cluster by USER_ID + SERIES_ID only | 1,224ms | 30 MB | -99.9% |
+
+### Why S1 is recommended over S3
+
+S3 shows better numbers in this test (30 MB vs 1.1 GB), but S1 is more robust for production:
+
+- **Clustering degrades over time** as new data is appended out of order. Partitioning doesn't — it's structural.
+- **Partition pruning is guaranteed** (BigQuery always skips partitions outside the WHERE range). Clustering is best-effort (BigQuery may still scan some irrelevant blocks).
+- **S1 helps both** date-range queries (partition prune) and user-specific queries (cluster filter). S3 only helps user-specific.
+- The 96% vs 99.9% difference is academic in practice — both are fast enough.
+
+### Compatibility verification
+
+We tested all known consumer query patterns against the S1-partitioned table to confirm nothing breaks:
+
+| Consumer | Query pattern | Works? | Notes |
+|---|---|---|---|
+| **medical-reporting** (6 query files) | USER_ID + DATE_REFERENCE filter | Yes | Both partition pruning and cluster filtering activate |
+| **ai-companion** (2 models) | SERIES_ID + DATE_CREATED filter | Yes | Partition on DATE_REFERENCE doesn't help (filters DATE_CREATED), but not worse |
+| **coach-task-manager** (2 models) | USER_ID filter | Yes | Cluster on USER_ID helps |
+| **Full table scan** (COUNT) | No filter | Yes | Metadata-only, 0 MB |
+
+We ran each consumer pattern twice against the partitioned table. **No consumer is broken or degraded.** The ai-companion query doesn't benefit from DATE_REFERENCE partitioning but doesn't get worse either.
+
+### Full report query with partitioned source
+
+We also ran the complete obesity patient report (BM3) against the partitioned source:
+
+| Experiment | Run 1 | Run 2 | Avg time | Bytes |
+|---|---|---|---|---|
+| Baseline (unpartitioned) | 16,271ms | 16,555ms | 16,413ms | 84,167 MB |
+| Partitioned source | 12,930ms | 15,987ms | 14,459ms | **12,527 MB** |
+
+**-85% bytes scanned**, -12% time. Time improvement is modest on playground because on-demand slot allocation has fixed overhead regardless of data volume. In PROD with reserved slots, the time improvement would likely be larger.
+
+### What the data platform team needs to do
+
+```sql
+-- Recreate the table with partitioning and clustering
+CREATE OR REPLACE TABLE `rawdataset_core.APPS_TRACKER_MEASUREMENT_TE`
+PARTITION BY DATE(DATE_REFERENCE)
+CLUSTER BY USER_ID, SERIES_ID
+AS SELECT * FROM `rawdataset_core.APPS_TRACKER_MEASUREMENT_TE`;
+```
+
+Changes for consumers: **nothing.** All existing views, staging models, and queries continue to work unchanged. The table schema is identical. BigQuery automatically applies partition pruning and cluster filtering when it detects matching WHERE clauses. Datastream ingestion also continues to work — the partition column (`DATE_REFERENCE`) already exists in the source data.
+
+### Other large tables (same approach applies independently)
+
+| Table | Rows | Recommended strategy | Estimated byte reduction |
+|---|---|---|---|
+| APPS_TRACKER_MEASUREMENT_TE | 609M | Partition by DATE(DATE_REFERENCE), cluster by USER_ID and SERIES_ID | 96% fewer bytes |
+| APPS_PATIENT_TASK_CONCLUSION_DAILY_TE | 116M | Partition by DATE(DATE_REFERENCE), cluster by SCHEDULE_ID | ~80% fewer bytes |
+| APPS_CONTENT_VIEW_TIME_TE | 44M | Partition by DAY, cluster by PATIENT_USER_ID | ~90% fewer bytes |
+| CORE_MESSAGE_TE | 14M | Partition by DATE(DATE_CREATED), cluster by FROM_USER | ~90% fewer bytes |
+
+---
+
+## 4. CTE conversion — eliminating temp tables
+
+> **Status:** Shipped as [MEDREP-404](https://oviva-ag.atlassian.net/browse/MEDREP-404). Feature toggle `chiron-enable-cte-queries` added in [MEDREP-463](https://oviva-ag.atlassian.net/browse/MEDREP-463) (default: enabled, toggle off to restore pre-CTE behavior).
+
+### What changed
+
+The original report queries used multi-statement scripts — 4 `CREATE TEMP TABLE` statements followed by a `WITH` block. Each `CREATE TEMP TABLE` is a separate BigQuery job stage with its own scheduling, execution, and materialization overhead.
+
+We converted everything into a single `WITH` query where all temp tables become CTEs. BigQuery now sees the entire query plan at once and can:
+
+- **Merge redundant table reads** — e.g., `_measurements` and `_height` CTEs both scan `apps_tracker_measurement`. BigQuery deduplicates the scan.
+- **Execute independent CTE branches in parallel** within a single job.
+- **Skip materializing intermediate results** to temp storage.
+
+### Results (2 runs each, heavy user with 365K measurements)
+
+| Experiment | Run 1 | Run 2 | Avg time | Bytes |
+|---|---|---|---|---|
+| Baseline (temp tables) | 16,271ms | 16,555ms | 16,413ms | 84,167 MB |
+| All CTEs (no temp tables) | 14,669ms | 12,501ms | 13,585ms | 56,449 MB |
+
+**-17% time, -33% bytes.** BigQuery scanned 56 GB instead of 84 GB because it internally recognized that `_measurements` and `_height` CTEs read the same source table and merged the reads.
+
+### Implementation note
+
+Requires careful handling of `BIGNUMERIC` type coercion — BigQuery is stricter about types in CTE context than in temp table context. The CTE version explicitly casts where needed.
+
+---
+
+## 5. Query parallelization
+
+> **Status:** Shipped as [MEDREP-405](https://oviva-ag.atlassian.net/browse/MEDREP-405).
+
+### What changed
+
+Split the single 560-line BigQuery script into 5 independent queries. Run portion A (patient identity) first — it's tiny and fast. Then fire B (measurements), C (schedules + conclusions), D (content + messages + reactions), E (nutrition) in parallel from Java using `CompletableFuture`.
+
+### Why it works
+
+The original query executes as a sequential multi-statement script. Even though BigQuery parallelizes _within_ each statement, the statements themselves run one after another. Splitting into independent queries and running them concurrently from the application layer eliminates the sequential bottleneck.
+
+### Individual portion timing
+
+| Portion | Description | Time | Bytes |
+|---|---|---|---|
+| A | Patient identity (user + profile + KV attributes) | 933ms | 120 MB |
+| B | Measurements (weight, BP, steps, meals, height) | 681ms | 49,777 MB |
+| C | Schedules + task conclusions | 1,229ms | 4,199 MB |
+| D | Content views + messages + reactions + goals | 713ms | 1,901 MB |
+| E | Nutrition (meal log analysis join) | 720ms | 31,633 MB |
+
+### Concurrent execution (2 runs, `bq` CLI)
+
+| Run | A (sequential) | B\|C\|D\|E (parallel) | Total wall time |
+|---|---|---|---|
+| 1 | 2,165ms | 4,884ms | 7,049ms |
+| 2 | 2,041ms | 4,689ms | 6,730ms |
+
+~1s per query is `bq` CLI overhead. The Java BigQuery client has ~100ms overhead per call, so PROD estimate is 23.6s → ~9-10s.
+
+### Parallel test script
+
+See [Section 9: How to reproduce](#9-how-to-reproduce) for the full `test_parallel.sh` script.
+
+---
+
+## 6. Other experiments
+
+### Curated views (#3/5) — no speed improvement
+
+Created 11 curated views with column pruning, `DATE_DELETED IS NULL` pre-filter, series name mapping, and pre-joins.
+
+**Result (2 runs):** 16,096ms avg, 84,562 MB — essentially identical to baseline (16,413ms, 84,167 MB). **-2% time (within noise), 0% byte change.**
+
+**Why:** BigQuery already pushes column pruning through `SELECT *` views automatically. A query that reads 3 columns from a view that does `SELECT *` from a table will only scan those 3 columns from storage. Our curated views don't reduce I/O because the optimizer already does this.
+
+**Value:** Code quality, domain abstraction, API-aligned naming. Worth doing for maintainability, not for performance.
+
+### Scan consolidation (#6/7) — failed, made things worse
+
+Merged 3 separate measurement scans (120-day, 730-day, meal-log) into 1 wider temp table (730-day window), then derived subsets.
+
+**Result (2 runs):** 19,807ms avg, 88,258 MB — **+21% slower, +5% more bytes** than baseline.
+
+**Why it failed:**
+1. BigQuery caches between script statements, so repeated scans of the same table are largely served from cache.
+2. The wider temp table materializes more rows than any individual scan needs.
+3. Deriving subsets from the consolidated table adds CTE overhead.
+
+### Partitioned + curated views (#8) — marginal over partitioning alone
+
+**Result (2 runs):** 15,236ms avg, 12,565 MB — virtually identical to partitioning alone (14,459ms, 12,527 MB).
+
+Confirms that view-level optimizations don't stack with partitioning. The byte reduction comes entirely from partition pruning.
+
+---
+
+## 7. Full results summary
+
+All experiments on playground, heavy user (365,786 measurements), 2 runs each, `--nouse_cache`.
+
+| # | Optimization | Avg time | Time change | Bytes | Bytes change | Chiron scope? | Verdict |
+|---|---|---|---|---|---|---|---|
+| 0 | Baseline (passthrough views, unpartitioned) | 16,413ms | — | 84,167 MB | — | — | — |
+| 1 | [Query parallelization](#5-query-parallelization) | **6,640ms** | **-60%** | same | 0% | **Yes** | **Best time win** |
+| 9 | [CTE conversion](#4-cte-conversion--eliminating-temp-tables) | 13,585ms | **-17%** | 56,449 MB | **-33%** | **Yes** | **Second best** |
+| 2 | [Source table partitioning](#3-source-table-partitioning) | 14,459ms | -12% | **12,527 MB** | **-85%** | No (data platform) | **Best byte win** |
+| 8 | Partitioned + curated views | 15,236ms | -7% | 12,565 MB | -85% | Partial | Marginal over #2 |
+| 3/5 | Curated views only | 16,096ms | -2% | 84,562 MB | 0% | Yes | Code quality only |
+| 6/7 | Scan consolidation | 19,807ms | +21% | 88,258 MB | +5% | Yes | **Failed** |
+
+### PROD projection
+
+PROD baseline: 23.6s. Playground baseline: 16.4s (ratio: 1.44x).
+
+| Optimization | Playground | Projected PROD | vs 23.6s |
+|---|---|---|---|
+| Query parallelization | 6.6s | ~9-10s | **~-58%** |
+| CTE conversion | 13.6s | ~19-20s | ~-17% |
+| Source table partitioning | 14.5s | ~21s | ~-12% time, **-85% bytes** |
+
+### Shipped changes
+
+| Priority | Action | Ticket | Status |
+|---|---|---|---|
+| 1 | Query parallelization | [MEDREP-405](https://oviva-ag.atlassian.net/browse/MEDREP-405) | Shipped |
+| 2 | CTE conversion | [MEDREP-404](https://oviva-ag.atlassian.net/browse/MEDREP-404) | Shipped (toggle: [MEDREP-463](https://oviva-ag.atlassian.net/browse/MEDREP-463)) |
+| 3 | Curated dbt views | [ADB-45](https://oviva-ag.atlassian.net/browse/ADB-45) | In progress |
+| 4 | Source table partitioning | — | Proposed to data platform |
+
+---
+
+## 8. Assumptions vs reality
+
+Before running experiments, we had projections from cost analysis documents and our own estimates. Here's what held up and what didn't:
+
+| Assumption | Projected | Actual | Verdict |
+|---|---|---|---|
+| Query scans ~106 GB per execution | 106 GB | 55 GB (PROD), 84 GB (playground) | Overestimate |
+| Cost ~$0.53 per report | $0.53 | ~$0.27 (PROD) | Overestimate |
+| Measurement scans = 96% of cost | 96% | 73% bytes, 19% time | Partially wrong |
+| Partitioning gives ~95% byte reduction | 95% | 85-96% depending on strategy | **Close** |
+| Scan consolidation saves time | -30% projected | +21% slower | **Wrong** |
+| Curated views reduce bytes | 80→5-10 GB | 84→84 GB | **Wrong** |
+| Column pruning through views helps | Significant | 0% (BQ already does this) | **Wrong** |
+| Query parallelization saves time | -81% projected | -60% verified | **Confirmed** |
+| Eliminating temp tables helps | Unknown | -17% time, -33% bytes | **Confirmed** |
+
+---
+
+## 9. How to reproduce
+
+### Prerequisites
+
+- `gcloud` CLI authenticated with access to `ovi-mars-playground`
+- `bq` CLI (comes with gcloud SDK)
+- Project: [`ovi-mars-playground`](https://console.cloud.google.com/bigquery?project=ovi-mars-playground)
+
+### Benchmark runner script
+
+Runs any SQL file N times against the playground and reports time/bytes/slots from BigQuery job metadata:
+
+```bash
+#!/bin/bash
+# run_experiment.sh — run a benchmark SQL file N times and report stats
+set -euo pipefail
+PROJECT="ovi-mars-playground"
+SQL_FILE="${1:?Usage: $0 <sql_file> [runs] [label]}"
+RUNS="${2:-3}"
+LABEL="${3:-$(basename "$SQL_FILE" .sql)}"
+
+echo "=== $LABEL ($RUNS runs) ==="
+for i in $(seq 1 "$RUNS"); do
+  JOB="exp_${LABEL}_${i}_$(date +%s)"
+  bq query --project_id="$PROJECT" --use_legacy_sql=false --nouse_cache \
+    --max_rows=0 --job_id="$JOB" < "$SQL_FILE" > /dev/null 2>&1
+  bq show --format=json --location=europe-west3 -j "${PROJECT}:${JOB}" 2>/dev/null \
+    | python3 -c "
+import sys,json
+j=json.load(sys.stdin)
+s=j['statistics']['query']
+c=int(j['statistics']['creationTime'])
+e=int(j['statistics']['endTime'])
+bp=int(s['totalBytesProcessed'])
+sm=int(s['totalSlotMs'])
+print(f'  Run $i: {(e-c)}ms | {bp//1048576} MB | slots: {sm:,}')
+"
+done
+```
+
+Usage:
+```bash
+chmod +x run_experiment.sh
+./run_experiment.sh bm3_baseline.sql 3 "baseline"
+./run_experiment.sh bm3_cte_only.sql 3 "cte"
+```
+
+### Parallel execution test script
+
+Tests the parallelization approach by running A sequentially, then B/C/D/E as concurrent `bq` processes:
+
+```bash
+#!/bin/bash
+# test_parallel.sh — A sequential, then B|C|D|E in parallel
+set -euo pipefail
+PROJECT="ovi-mars-playground"
+TS=$(date +%s)
+
+echo "=== Step 1: Run A (patient identity) ==="
+START_A=$(python3 -c "import time; print(int(time.time()*1000))")
+bq query --project_id=$PROJECT --use_legacy_sql=false --nouse_cache --max_rows=0 \
+  --job_id="par_a_$TS" "
+SELECT u.USER_ID, u.UUID, u.FIRST_NAME, u.LAST_NAME, pp.DATE_OF_BIRTH, pp.GENDER,
+  MAX(IF(kv._KEY='app.diga.subscription.endDate',kv._VALUE,NULL)) AS sub_end,
+  MAX(IF(kv._KEY='app.onboarding.dateFinished',kv._VALUE,NULL)) AS onboard,
+  MAX(IF(kv._KEY='app.diga.subscription.counter',kv._VALUE,NULL)) AS counter
+FROM \`chiron_experiment.core_user\` u
+JOIN \`chiron_experiment.core_patient_profile\` pp ON u.USER_ID=pp.USER_ID
+LEFT JOIN \`chiron_experiment.core_patient_profile_kv\` kv ON pp.PROFILE_ID=kv.PROFILE_ID
+WHERE u.UUID='00000000-bench-heavy-user-000000000001' AND u.ARCHIVED_AT IS NULL
+GROUP BY 1,2,3,4,5,6
+" > /dev/null 2>&1
+END_A=$(python3 -c "import time; print(int(time.time()*1000))")
+echo "  A done: $((END_A - START_A))ms"
+
+echo "=== Step 2: Fire B, C, D, E in parallel ==="
+START_PAR=$(python3 -c "import time; print(int(time.time()*1000))")
+
+# B: measurements
+bq query --project_id=$PROJECT --use_legacy_sql=false --nouse_cache --max_rows=0 \
+  --job_id="par_b_$TS" "
+SELECT SERIES_ID, SOURCE, MM_VALUE, DATE_REFERENCE, DATE_CREATED, UUID
+FROM \`chiron_experiment.apps_tracker_measurement\` m
+WHERE m.USER_ID=1 AND m.DATE_DELETED IS NULL
+  AND m.DATE_REFERENCE>=DATE_SUB(CURRENT_DATE(),INTERVAL 730 DAY)
+" > /dev/null 2>&1 &
+PID_B=$!
+
+# C: schedules + conclusions
+bq query --project_id=$PROJECT --use_legacy_sql=false --nouse_cache --max_rows=0 \
+  --job_id="par_c_$TS" "
+SELECT s.ID,s.GOAL,s.VALID_FROM,s.VALID_TO,s.COMPLETION_SOURCE,
+  s.ACTIVE_ON_MONDAY,s.ACTIVE_ON_TUESDAY,s.ACTIVE_ON_WEDNESDAY,
+  s.ACTIVE_ON_THURSDAY,s.ACTIVE_ON_FRIDAY,s.ACTIVE_ON_SATURDAY,s.ACTIVE_ON_SUNDAY,
+  c.COMPLETION,c.DATE_REFERENCE AS conclusion_date
+FROM \`chiron_experiment.apps_patient_task_schedule\` s
+LEFT JOIN \`chiron_experiment.apps_patient_task_conclusion_daily\` c ON c.SCHEDULE_ID=s.ID
+WHERE s.USER_ID=1 AND s.COMPLETION_SOURCE IN('MANUAL','MEASUREMENT')
+" > /dev/null 2>&1 &
+PID_C=$!
+
+# D: content + messages + reactions + goals
+bq query --project_id=$PROJECT --use_legacy_sql=false --nouse_cache --max_rows=0 \
+  --job_id="par_d_$TS" "
+SELECT 'cv' AS src,CAST(cvt.CONTENT_ID AS STRING) AS val,CAST(cvt.DAY AS STRING) AS dt
+FROM \`chiron_experiment.apps_content_view_time\` cvt WHERE cvt.PATIENT_USER_ID=1
+UNION ALL SELECT 'msg','',CAST(msg.DATE_CREATED AS STRING)
+FROM \`chiron_experiment.core_message\` msg WHERE msg.FROM_USER=1
+UNION ALL SELECT 'react','',CAST(react.CREATED_AT AS STRING)
+FROM \`chiron_experiment.core_user_chat_reaction\` react WHERE react.USER_ID=1
+UNION ALL SELECT 'goal',CAST(tg.GOAL_VALUE AS STRING),''
+FROM \`chiron_experiment.apps_bct_tracked_goal\` tg WHERE tg.USER_ID=1 AND tg.GOAL_ID=1
+" > /dev/null 2>&1 &
+PID_D=$!
+
+# E: nutrition
+bq query --project_id=$PROJECT --use_legacy_sql=false --nouse_cache --max_rows=0 \
+  --job_id="par_e_$TS" "
+SELECT DATE(atm.DATE_CREATED) AS log_date,
+  SUM(SAFE_CAST(JSON_VALUE(mla.ANALYSIS_RESULT,'\$.nutrients.directTotals.carbohydrates') AS FLOAT64)) AS carbs,
+  SUM(SAFE_CAST(JSON_VALUE(mla.ANALYSIS_RESULT,'\$.nutrients.directTotals.dietaryFibre') AS FLOAT64)) AS fibre,
+  SUM(SAFE_CAST(JSON_VALUE(mla.ANALYSIS_RESULT,'\$.nutrients.directTotals.fat') AS FLOAT64)) AS fat,
+  SUM(SAFE_CAST(JSON_VALUE(mla.ANALYSIS_RESULT,'\$.nutrients.directTotals.protein') AS FLOAT64)) AS protein,
+  SUM(SAFE_CAST(JSON_VALUE(mla.ANALYSIS_RESULT,'\$.nutrients.directTotals.sugars') AS FLOAT64)) AS sugars
+FROM \`chiron_experiment.diet_suggestions_meal_log_analysis\` mla
+INNER JOIN \`chiron_experiment.apps_tracker_measurement\` atm
+  ON mla.MEAL_LOG_ID=atm.UUID AND atm.USER_ID=1
+  AND atm.DATE_CREATED>=DATE_SUB(CURRENT_DATE(),INTERVAL 30 DAY)
+WHERE JSON_VALUE(mla.ANALYSIS_RESULT,'\$.type')='SUCCESS'
+GROUP BY 1
+" > /dev/null 2>&1 &
+PID_E=$!
+
+echo "  Waiting for B($PID_B) C($PID_C) D($PID_D) E($PID_E)..."
+wait $PID_B $PID_C $PID_D $PID_E
+END_PAR=$(python3 -c "import time; print(int(time.time()*1000))")
+
+echo ""
+echo "=== Results ==="
+echo "  A (sequential): $((END_A - START_A))ms"
+echo "  B|C|D|E (parallel): $((END_PAR - START_PAR))ms"
+echo "  Total: $(( (END_A - START_A) + (END_PAR - START_PAR) ))ms"
+```
+
+### Benchmark queries (playground versions)
+
+All queries below use the playground dataset (`chiron_experiment`) and synthetic benchmark user. Replace the UUID/USER_ID if testing with a different user.
+
+#### BM1: Single measurement scan
+
+```sql
+SELECT
+  m.SERIES_ID, m.SOURCE, m.MM_VALUE, m.DATE_REFERENCE, m.DATE_CREATED
+FROM `chiron_experiment.apps_tracker_measurement` m
+WHERE m.USER_ID = (
+    SELECT USER_ID FROM `chiron_experiment.core_user`
+    WHERE UUID = '00000000-bench-heavy-user-000000000001' AND ARCHIVED_AT IS NULL
+  )
+  AND m.DATE_DELETED IS NULL
+  AND m.DATE_REFERENCE >= DATE_SUB(CURRENT_DATE(), INTERVAL 120 DAY);
+```
+
+#### BM2: Triple measurement scan + nutrition
+
+```sql
+WITH
+patient AS (
+  SELECT USER_ID FROM `chiron_experiment.core_user`
+  WHERE UUID = '00000000-bench-heavy-user-000000000001' AND ARCHIVED_AT IS NULL
+),
+scan1_measurements AS (
+  SELECT COUNT(*) AS row_count, SUM(m.MM_VALUE) AS total_value
+  FROM `chiron_experiment.apps_tracker_measurement` m
+  JOIN patient p ON m.USER_ID = p.USER_ID
+  WHERE m.DATE_DELETED IS NULL
+    AND m.DATE_REFERENCE >= DATE_SUB(CURRENT_DATE(), INTERVAL 120 DAY)
+),
+scan2_height AS (
+  SELECT CASE WHEN m.MM_VALUE < 3 THEN m.MM_VALUE * 100 ELSE m.MM_VALUE END AS height_cm
+  FROM `chiron_experiment.apps_tracker_measurement` m
+  JOIN patient p ON m.USER_ID = p.USER_ID
+  WHERE m.SERIES_ID = 6 AND m.DATE_DELETED IS NULL
+    AND m.DATE_REFERENCE >= DATE_SUB(CURRENT_DATE(), INTERVAL 730 DAY)
+  ORDER BY m.DATE_REFERENCE DESC LIMIT 1
+),
+scan3_nutrition AS (
+  SELECT
+    DATE(atm.DATE_CREATED) AS log_date,
+    SUM(SAFE_CAST(JSON_VALUE(mla.ANALYSIS_RESULT, '$.nutrients.directTotals.carbohydrates') AS FLOAT64)) AS daily_carbs,
+    SUM(SAFE_CAST(JSON_VALUE(mla.ANALYSIS_RESULT, '$.nutrients.directTotals.dietaryFibre') AS FLOAT64)) AS daily_fibre,
+    SUM(SAFE_CAST(JSON_VALUE(mla.ANALYSIS_RESULT, '$.nutrients.directTotals.fat') AS FLOAT64)) AS daily_fat,
+    SUM(SAFE_CAST(JSON_VALUE(mla.ANALYSIS_RESULT, '$.nutrients.directTotals.protein') AS FLOAT64)) AS daily_protein,
+    SUM(SAFE_CAST(JSON_VALUE(mla.ANALYSIS_RESULT, '$.nutrients.directTotals.sugars') AS FLOAT64)) AS daily_sugars
+  FROM `chiron_experiment.diet_suggestions_meal_log_analysis` mla
+  INNER JOIN patient p ON TRUE
+  INNER JOIN `chiron_experiment.apps_tracker_measurement` atm
+    ON mla.MEAL_LOG_ID = atm.UUID AND atm.USER_ID = p.USER_ID
+    AND atm.DATE_CREATED >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY)
+  WHERE JSON_VALUE(mla.ANALYSIS_RESULT, '$.type') = 'SUCCESS'
+  GROUP BY log_date
+)
+SELECT
+  s1.row_count AS measurement_rows, s2.height_cm, s3.daily_protein
+FROM scan1_measurements s1
+LEFT JOIN scan2_height s2 ON TRUE
+LEFT JOIN (SELECT SUM(daily_protein) AS daily_protein FROM scan3_nutrition) s3 ON TRUE;
+```
+
+#### BM3: Full obesity patient report
+
+<details>
+<summary>Click to expand — full 420-line query (playground dataset, synthetic user)</summary>
+
+```sql
+CREATE TEMP TABLE _patient AS
+SELECT
+  u.USER_ID AS patient_user_id, u.UUID AS patient_uuid,
+  u.FIRST_NAME AS patient_first_name, u.LAST_NAME AS patient_last_name,
+  pp.DATE_OF_BIRTH AS patient_date_of_birth, pp.GENDER AS patient_gender,
+  DATE_SUB(DATE(MAX(IF(kv._KEY = 'app.diga.subscription.endDate', kv._VALUE, NULL))), INTERVAL 90 DAY) AS report_start_date,
+  LEAST(CURRENT_DATE(), DATE_SUB(DATE(MAX(IF(kv._KEY = 'app.diga.subscription.endDate', kv._VALUE, NULL))), INTERVAL 1 DAY)) AS report_end_date,
+  DATE(MAX(IF(kv._KEY = 'app.diga.subscription.endDate', kv._VALUE, NULL))) AS program_goal_date,
+  DATE_DIFF(CURRENT_DATE(), DATE_SUB(DATE(MAX(IF(kv._KEY = 'app.diga.subscription.endDate', kv._VALUE, NULL))), INTERVAL 90 DAY), DAY) AS days_in_program,
+  DATE(MAX(IF(kv._KEY = 'app.onboarding.dateFinished', kv._VALUE, NULL))) AS onboarding_date,
+  SAFE_CAST(MAX(IF(kv._KEY = 'app.diga.subscription.counter', kv._VALUE, NULL)) AS INT64) AS subscription_counter
+FROM `chiron_experiment.core_user` u
+JOIN `chiron_experiment.core_patient_profile` pp ON u.USER_ID = pp.USER_ID
+LEFT JOIN `chiron_experiment.core_patient_profile_kv` kv ON pp.PROFILE_ID = kv.PROFILE_ID
+  AND kv._KEY IN ('app.diga.subscription.endDate', 'app.onboarding.dateFinished', 'app.diga.subscription.counter')
+WHERE u.UUID = '00000000-bench-heavy-user-000000000001' AND u.ARCHIVED_AT IS NULL
+GROUP BY u.USER_ID, u.UUID, u.FIRST_NAME, u.LAST_NAME, pp.DATE_OF_BIRTH, pp.GENDER
+HAVING MAX(IF(kv._KEY = 'app.diga.subscription.endDate', kv._VALUE, NULL)) IS NOT NULL;
+
+CREATE TEMP TABLE _measurements AS
+SELECT m.SERIES_ID, m.SOURCE, m.MM_VALUE, m.DATE_REFERENCE, m.DATE_CREATED
+FROM `chiron_experiment.apps_tracker_measurement` m
+JOIN _patient pd ON m.USER_ID = pd.patient_user_id
+WHERE m.DATE_DELETED IS NULL
+  AND m.DATE_REFERENCE >= DATE_SUB(CURRENT_DATE(), INTERVAL 120 DAY)
+  AND DATE(m.DATE_REFERENCE) BETWEEN pd.report_start_date AND pd.report_end_date;
+
+CREATE TEMP TABLE _height AS
+SELECT CASE WHEN m.MM_VALUE < 3 THEN m.MM_VALUE * 100 ELSE m.MM_VALUE END AS height_cm
+FROM `chiron_experiment.apps_tracker_measurement` m
+JOIN _patient pd ON m.USER_ID = pd.patient_user_id
+WHERE m.SERIES_ID = 6 AND m.DATE_DELETED IS NULL
+  AND m.DATE_REFERENCE >= DATE_SUB(CURRENT_DATE(), INTERVAL 730 DAY)
+ORDER BY m.DATE_REFERENCE DESC LIMIT 1;
+
+CREATE TEMP TABLE _schedules AS
+SELECT sched.ID, sched.GOAL, sched.VALID_FROM, sched.VALID_TO,
+  sched.ACTIVE_ON_SUNDAY, sched.ACTIVE_ON_MONDAY, sched.ACTIVE_ON_TUESDAY,
+  sched.ACTIVE_ON_WEDNESDAY, sched.ACTIVE_ON_THURSDAY, sched.ACTIVE_ON_FRIDAY,
+  sched.ACTIVE_ON_SATURDAY
+FROM `chiron_experiment.apps_patient_task_schedule` sched
+JOIN _patient pd ON sched.USER_ID = pd.patient_user_id
+WHERE sched.COMPLETION_SOURCE IN ('MANUAL', 'MEASUREMENT');
+
+WITH
+patient_course AS (
+  SELECT c.CMS_ENTRY_ID AS course_cms_id, c.TITLE AS course_title
+  FROM _patient pd
+  JOIN `chiron_experiment.content_course_course` c
+    ON c.CMS_ENTRY_ID = CASE
+      WHEN pd.subscription_counter = 0 THEN '6VK0JlsOxRq2mJ1zL7wb6q'
+      WHEN pd.subscription_counter = 1 THEN '44EaQBcSKLTiJXEJe1XvCe'
+      ELSE '38d1j7pQ8ucYAOPDVbaF7D' END
+),
+chapter_lessons AS (
+  SELECT cl.LESSON_CMS_ENTRY_ID AS lesson_cms_id, cc.CHAPTER_ORDER AS chapter_order
+  FROM patient_course pc
+  JOIN `chiron_experiment.content_course_course_chapter` cc ON cc.COURSE_CMS_ENTRY_ID = pc.course_cms_id
+  JOIN `chiron_experiment.content_course_chapter_lesson` cl ON cl.CHAPTER_CMS_ENTRY_ID = cc.CHAPTER_CMS_ENTRY_ID
+),
+weight_data AS (
+  SELECT
+    (SELECT MM_VALUE FROM _measurements WHERE SERIES_ID = 13 ORDER BY DATE_REFERENCE ASC LIMIT 1) AS start_weight,
+    (SELECT MM_VALUE FROM _measurements WHERE SERIES_ID = 13 ORDER BY DATE_REFERENCE DESC LIMIT 1) AS current_weight
+),
+bmi_data AS (
+  SELECT
+    COALESCE(
+      (SELECT REPLACE(FORMAT('%.1f', MM_VALUE), '.', ',') FROM _measurements WHERE SERIES_ID = 37 ORDER BY DATE_REFERENCE ASC LIMIT 1),
+      CASE WHEN hd.height_cm IS NOT NULL AND hd.height_cm > 0 AND wd.start_weight IS NOT NULL
+        THEN REPLACE(FORMAT('%.1f', wd.start_weight / POW(hd.height_cm / 100, 2)), '.', ',') ELSE NULL END
+    ) AS first_bmi_formatted,
+    COALESCE(
+      (SELECT REPLACE(FORMAT('%.1f', MM_VALUE), '.', ',') FROM _measurements WHERE SERIES_ID = 37 ORDER BY DATE_REFERENCE DESC LIMIT 1),
+      CASE WHEN hd.height_cm IS NOT NULL AND hd.height_cm > 0 AND wd.current_weight IS NOT NULL
+        THEN REPLACE(FORMAT('%.1f', wd.current_weight / POW(hd.height_cm / 100, 2)), '.', ',') ELSE NULL END
+    ) AS last_bmi_formatted
+  FROM weight_data wd LEFT JOIN _height hd ON TRUE
+),
+weight_measurement_stats AS (
+  SELECT COUNT(*) AS measurement_count, MIN(DATE_REFERENCE) AS first_measurement_date, MAX(DATE_REFERENCE) AS last_measurement_date
+  FROM _measurements WHERE SERIES_ID = 13
+),
+weight_measurements_data AS (
+  SELECT ARRAY_AGG(STRUCT(FORMAT_DATE('%Y-%m-%d', DATE(DATE_REFERENCE)) AS date, ROUND(MM_VALUE, 1) AS weight) ORDER BY DATE_REFERENCE) AS weight_measurements
+  FROM _measurements WHERE SERIES_ID = 13
+),
+goal_data AS (
+  SELECT SAFE_CAST(tg.GOAL_VALUE AS FLOAT64) AS goal_weight
+  FROM `chiron_experiment.apps_bct_tracked_goal` tg
+  JOIN _patient pd ON tg.USER_ID = pd.patient_user_id
+  WHERE tg.GOAL_ID = 1 ORDER BY tg.DATE_CREATED DESC LIMIT 1
+),
+steps_per_day AS (
+  SELECT DATE(DATE_REFERENCE) AS steps_date, SUM(MM_VALUE) AS steps
+  FROM _measurements WHERE SERIES_ID = 43 GROUP BY DATE(DATE_REFERENCE)
+),
+steps_data AS (
+  SELECT ROUND(AVG(steps)) AS avg_steps_per_day, COUNT(DISTINCT steps_date) AS days_with_steps FROM steps_per_day
+),
+learn_days AS (
+  SELECT DISTINCT DATE(cvt.DAY) AS active_day
+  FROM `chiron_experiment.apps_content_view_time` cvt
+  JOIN _patient pd ON cvt.PATIENT_USER_ID = pd.patient_user_id
+  INNER JOIN chapter_lessons cl ON cvt.CONTENT_ID = cl.lesson_cms_id
+  WHERE cvt.DAY BETWEEN pd.report_start_date AND pd.report_end_date
+),
+measurement_active_days AS (
+  SELECT DISTINCT DATE(pm.DATE_CREATED) AS active_day
+  FROM _measurements pm CROSS JOIN _patient pd
+  WHERE ((pm.SERIES_ID = 13 AND pm.SOURCE = 0) OR (pm.SERIES_ID = 9 AND pm.SOURCE IN (0, 10))
+     OR (pm.SERIES_ID = 46 AND pm.SOURCE = 0) OR pm.SERIES_ID NOT IN (9, 13, 46))
+    AND DATE(pm.DATE_CREATED) BETWEEN pd.report_start_date AND pd.report_end_date
+),
+goal_completions AS (
+  SELECT DATE(conc.DATE_REFERENCE) AS completion_date
+  FROM `chiron_experiment.apps_patient_task_conclusion_daily` conc
+  JOIN _schedules sched ON conc.SCHEDULE_ID = sched.ID
+  CROSS JOIN _patient pd
+  WHERE conc.COMPLETION >= sched.GOAL
+    AND ((DATE(conc.DATE_REFERENCE) BETWEEN DATE(sched.VALID_FROM) AND DATE(sched.VALID_TO))
+      OR (DATE(conc.DATE_REFERENCE) >= DATE(sched.VALID_FROM) AND sched.VALID_TO IS NULL))
+    AND ((EXTRACT(DAYOFWEEK FROM conc.DATE_REFERENCE) = 1 AND sched.ACTIVE_ON_SUNDAY = 1) OR
+      (EXTRACT(DAYOFWEEK FROM conc.DATE_REFERENCE) = 2 AND sched.ACTIVE_ON_MONDAY = 1) OR
+      (EXTRACT(DAYOFWEEK FROM conc.DATE_REFERENCE) = 3 AND sched.ACTIVE_ON_TUESDAY = 1) OR
+      (EXTRACT(DAYOFWEEK FROM conc.DATE_REFERENCE) = 4 AND sched.ACTIVE_ON_WEDNESDAY = 1) OR
+      (EXTRACT(DAYOFWEEK FROM conc.DATE_REFERENCE) = 5 AND sched.ACTIVE_ON_THURSDAY = 1) OR
+      (EXTRACT(DAYOFWEEK FROM conc.DATE_REFERENCE) = 6 AND sched.ACTIVE_ON_FRIDAY = 1) OR
+      (EXTRACT(DAYOFWEEK FROM conc.DATE_REFERENCE) = 7 AND sched.ACTIVE_ON_SATURDAY = 1))
+    AND DATE(conc.DATE_REFERENCE) BETWEEN pd.report_start_date AND pd.report_end_date
+),
+goal_days AS (SELECT DISTINCT completion_date AS active_day FROM goal_completions),
+goals_reached_data AS (SELECT COUNT(*) AS goals_reached FROM goal_completions),
+chat_message_days AS (
+  SELECT DISTINCT DATE(msg.DATE_CREATED) AS active_day
+  FROM `chiron_experiment.core_message` msg
+  JOIN _patient pd ON msg.FROM_USER = pd.patient_user_id
+  WHERE DATE(msg.DATE_CREATED) BETWEEN pd.report_start_date AND pd.report_end_date
+),
+chat_reaction_days AS (
+  SELECT DISTINCT DATE(react.CREATED_AT) AS active_day
+  FROM `chiron_experiment.core_user_chat_reaction` react
+  JOIN _patient pd ON react.USER_ID = pd.patient_user_id
+  WHERE DATE(react.CREATED_AT) BETWEEN pd.report_start_date AND pd.report_end_date
+),
+all_active_days AS (
+  SELECT active_day FROM learn_days UNION DISTINCT
+  SELECT active_day FROM measurement_active_days UNION DISTINCT
+  SELECT active_day FROM goal_days UNION DISTINCT
+  SELECT active_day FROM chat_message_days UNION DISTINCT
+  SELECT active_day FROM chat_reaction_days
+),
+adherence_data AS (
+  SELECT adc.active_day_count AS days_with_app_usage,
+    ROUND(adc.active_day_count / GREATEST(LEAST(pd.days_in_program + 1, 90), 1) * 100, 0) AS adherence_percent
+  FROM (SELECT COUNT(*) AS active_day_count FROM all_active_days) adc CROSS JOIN _patient pd
+),
+meal_data AS (SELECT COUNT(*) AS meal_count FROM _measurements WHERE SERIES_ID = 46),
+chapters_data AS (
+  SELECT COUNT(DISTINCT cl.chapter_order) AS chapters_read
+  FROM `chiron_experiment.apps_content_view_time` cvt
+  JOIN _patient pd ON cvt.PATIENT_USER_ID = pd.patient_user_id
+  INNER JOIN chapter_lessons cl ON cvt.CONTENT_ID = cl.lesson_cms_id
+  WHERE cvt.DAY BETWEEN pd.report_start_date AND pd.report_end_date
+),
+cardio_data AS (
+  SELECT ROUND((SELECT COUNT(*) FROM _measurements WHERE SERIES_ID = 41) /
+    GREATEST(DATE_DIFF(pd.report_end_date, pd.report_start_date, DAY) / 7.0, 1), 1) AS avg_cardio_sessions_per_week
+  FROM _patient pd
+),
+tdee_calc AS (
+  SELECT wd.current_weight AS weight_kg, hd.height_cm, pd.patient_gender, pd.onboarding_date, pd.subscription_counter,
+    CASE WHEN hd.height_cm IS NOT NULL AND pd.patient_gender IS NOT NULL THEN
+      ((10 * wd.current_weight + 6.25 * hd.height_cm - 5 * COALESCE(DATE_DIFF(CURRENT_DATE(), pd.patient_date_of_birth, YEAR), 51))
+       + CASE WHEN pd.patient_gender = 'MALE' THEN 5 WHEN pd.patient_gender = 'FEMALE' THEN -161 ELSE -76 END) * 1.375
+      ELSE wd.current_weight * 30 END AS tdee,
+    CASE WHEN pd.subscription_counter IS NOT NULL AND pd.subscription_counter > 0 THEN 500
+      WHEN pd.onboarding_date IS NULL THEN 500
+      ELSE (CASE LEAST(GREATEST(CAST(FLOOR(DATE_DIFF(CURRENT_DATE(), pd.onboarding_date, DAY) / 7) + 1 AS INT64), 1), 12)
+        WHEN 1 THEN -300 WHEN 2 THEN -100 WHEN 3 THEN 0 WHEN 4 THEN 100 WHEN 5 THEN 200
+        WHEN 6 THEN 300 WHEN 7 THEN 400 ELSE 500 END) END AS deficit,
+    CASE WHEN pd.patient_gender = 'MALE' THEN 1500 ELSE 1200 END AS safety_floor
+  FROM _patient pd LEFT JOIN _height hd ON TRUE LEFT JOIN weight_data wd ON TRUE
+),
+tdee_with_safe AS (SELECT weight_kg, GREATEST(tdee - deficit, safety_floor) AS safe_tdee FROM tdee_calc),
+calculated_thresholds AS (
+  SELECT FLOOR(weight_kg * 0.83 * 0.7) AS protein_normal_start, FLOOR(weight_kg * 2) AS protein_normal_end,
+    FLOOR(weight_kg * 3) AS protein_max_end, 50 AS carb_normal_start, FLOOR(0.45 * safe_tdee / 4) AS carb_normal_end,
+    FLOOR(0.70 * safe_tdee / 4) AS carb_max_end, FLOOR(0.15 * safe_tdee / 9) AS fat_normal_start,
+    FLOOR(0.30 * safe_tdee / 9) AS fat_normal_end, 200 AS fat_max_end, 19 AS fibre_normal_start,
+    70 AS fibre_normal_end, 140 AS fibre_max_end, FLOOR(0.15 * safe_tdee / 4) AS sugar_normal_end, 200 AS sugar_max_end
+  FROM tdee_with_safe WHERE weight_kg IS NOT NULL
+),
+static_thresholds AS (
+  SELECT 50 AS protein_normal_start, 270 AS protein_normal_end, 500 AS protein_max_end,
+    50 AS carb_normal_start, 300 AS carb_normal_end, 600 AS carb_max_end,
+    25 AS fat_normal_start, 70 AS fat_normal_end, 200 AS fat_max_end,
+    19 AS fibre_normal_start, 70 AS fibre_normal_end, 140 AS fibre_max_end,
+    70 AS sugar_normal_end, 200 AS sugar_max_end
+),
+nutrition_thresholds AS (
+  SELECT COALESCE(c.protein_normal_start, s.protein_normal_start) AS protein_normal_start,
+    COALESCE(c.protein_normal_end, s.protein_normal_end) AS protein_normal_end,
+    COALESCE(c.protein_max_end, s.protein_max_end) AS protein_max_end,
+    COALESCE(c.carb_normal_start, s.carb_normal_start) AS carb_normal_start,
+    COALESCE(c.carb_normal_end, s.carb_normal_end) AS carb_normal_end,
+    COALESCE(c.carb_max_end, s.carb_max_end) AS carb_max_end,
+    COALESCE(c.fat_normal_start, s.fat_normal_start) AS fat_normal_start,
+    COALESCE(c.fat_normal_end, s.fat_normal_end) AS fat_normal_end,
+    COALESCE(c.fat_max_end, s.fat_max_end) AS fat_max_end,
+    COALESCE(c.fibre_normal_start, s.fibre_normal_start) AS fibre_normal_start,
+    COALESCE(c.fibre_normal_end, s.fibre_normal_end) AS fibre_normal_end,
+    COALESCE(c.fibre_max_end, s.fibre_max_end) AS fibre_max_end,
+    COALESCE(c.sugar_normal_end, s.sugar_normal_end) AS sugar_normal_end,
+    COALESCE(c.sugar_max_end, s.sugar_max_end) AS sugar_max_end
+  FROM static_thresholds s LEFT JOIN calculated_thresholds c ON 1 = 1
+),
+nutrition_daily AS (
+  SELECT DATE(atm.DATE_CREATED) AS log_date,
+    SUM(SAFE_CAST(JSON_VALUE(mla.ANALYSIS_RESULT, '$.nutrients.directTotals.carbohydrates') AS FLOAT64)) AS daily_carbs,
+    SUM(SAFE_CAST(JSON_VALUE(mla.ANALYSIS_RESULT, '$.nutrients.directTotals.dietaryFibre') AS FLOAT64)) AS daily_fibre,
+    SUM(SAFE_CAST(JSON_VALUE(mla.ANALYSIS_RESULT, '$.nutrients.directTotals.fat') AS FLOAT64)) AS daily_fat,
+    SUM(SAFE_CAST(JSON_VALUE(mla.ANALYSIS_RESULT, '$.nutrients.directTotals.protein') AS FLOAT64)) AS daily_protein,
+    SUM(SAFE_CAST(JSON_VALUE(mla.ANALYSIS_RESULT, '$.nutrients.directTotals.sugars') AS FLOAT64)) AS daily_sugars
+  FROM `chiron_experiment.diet_suggestions_meal_log_analysis` mla
+  INNER JOIN _patient pd ON TRUE
+  INNER JOIN `chiron_experiment.apps_tracker_measurement` atm
+    ON mla.MEAL_LOG_ID = atm.UUID AND atm.USER_ID = pd.patient_user_id
+    AND atm.DATE_CREATED >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY)
+  WHERE JSON_VALUE(mla.ANALYSIS_RESULT, '$.type') = 'SUCCESS'
+  GROUP BY log_date
+),
+nutrition_averages AS (
+  SELECT AVG(daily_carbs) AS avg_carbohydrates, AVG(daily_fibre) AS avg_dietary_fibre,
+    AVG(daily_fat) AS avg_fat, AVG(daily_protein) AS avg_protein, AVG(daily_sugars) AS avg_sugars
+  FROM nutrition_daily
+),
+nutrition_trends_data AS (
+  SELECT ARRAY[
+    STRUCT('Kohlenhydrate' AS label, CASE WHEN COALESCE(na.avg_carbohydrates, 0) < th.carb_normal_start THEN 'yellow' WHEN COALESCE(na.avg_carbohydrates, 0) BETWEEN th.carb_normal_start AND th.carb_normal_end THEN 'green' ELSE 'red' END AS color, CAST(ROUND(COALESCE(na.avg_carbohydrates, 0)) AS INT64) AS consumption),
+    STRUCT('Fett' AS label, CASE WHEN COALESCE(na.avg_fat, 0) < th.fat_normal_start THEN 'yellow' WHEN COALESCE(na.avg_fat, 0) BETWEEN th.fat_normal_start AND th.fat_normal_end THEN 'green' ELSE 'red' END AS color, CAST(ROUND(COALESCE(na.avg_fat, 0)) AS INT64) AS consumption),
+    STRUCT('Protein' AS label, CASE WHEN COALESCE(na.avg_protein, 0) < th.protein_normal_start THEN 'yellow' WHEN COALESCE(na.avg_protein, 0) BETWEEN th.protein_normal_start AND th.protein_normal_end THEN 'green' ELSE 'red' END AS color, CAST(ROUND(COALESCE(na.avg_protein, 0)) AS INT64) AS consumption),
+    STRUCT('Ballaststoffe' AS label, CASE WHEN COALESCE(na.avg_dietary_fibre, 0) < th.fibre_normal_start THEN 'yellow' WHEN COALESCE(na.avg_dietary_fibre, 0) BETWEEN th.fibre_normal_start AND th.fibre_normal_end THEN 'green' ELSE 'red' END AS color, CAST(ROUND(COALESCE(na.avg_dietary_fibre, 0)) AS INT64) AS consumption),
+    STRUCT('Zucker' AS label, CASE WHEN COALESCE(na.avg_sugars, 0) <= th.sugar_normal_end THEN 'green' ELSE 'red' END AS color, CAST(ROUND(COALESCE(na.avg_sugars, 0)) AS INT64) AS consumption)
+  ] AS nutrition_trends,
+  NOT (COALESCE(na.avg_carbohydrates, 0) = 0 AND COALESCE(na.avg_fat, 0) = 0 AND COALESCE(na.avg_protein, 0) = 0 AND COALESCE(na.avg_dietary_fibre, 0) = 0 AND COALESCE(na.avg_sugars, 0) = 0) AS has_nutrition_data
+  FROM nutrition_averages na CROSS JOIN nutrition_thresholds th
+)
+SELECT
+  pd.patient_first_name, pd.patient_last_name,
+  FORMAT_DATE('%Y-%m-%d', pd.patient_date_of_birth) AS patient_date_of_birth,
+  sd.avg_steps_per_day, sd.days_with_steps, ad.days_with_app_usage, md.meal_count,
+  FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%SZ', CURRENT_TIMESTAMP(), 'UTC') AS generated_timestamp,
+  CAST(LEAST(GREATEST(pd.days_in_program + 1, 1), 90) AS STRING) AS reportDay,
+  wms.measurement_count,
+  REPLACE(REPLACE(CAST(ROUND(wd.start_weight, 1) AS String), '.', ','), ',0', '') AS first_weight_formatted,
+  REPLACE(REPLACE(CAST(ROUND(wd.current_weight, 1) AS String), '.', ','), ',0', '') AS last_weight_formatted,
+  bd.first_bmi_formatted, bd.last_bmi_formatted,
+  FORMAT_DATE('%Y-%m-%d', DATE(wms.first_measurement_date)) AS first_measurement_date,
+  COALESCE(gd.goal_weight, ROUND(wd.start_weight * 0.95, 0)) AS goal_weight,
+  CAST(CAST(COALESCE(gd.goal_weight, ROUND(wd.start_weight * 0.95, 0)) AS INT64) AS STRING) AS goal_weight_formatted,
+  wmd.weight_measurements,
+  FORMAT_DATE('%Y-%m-%d', pd.report_start_date) AS program_start_date,
+  FORMAT_DATE('%Y-%m-%d', pd.program_goal_date) AS program_goal_date,
+  pc.course_title AS course_name, cd.chapters_read, grd.goals_reached,
+  REPLACE(REPLACE(CAST(crd.avg_cardio_sessions_per_week AS String), '.', ','), ',0', '') AS avg_cardio_sessions_per_week,
+  ntd.nutrition_trends, ntd.has_nutrition_data,
+  ad.days_with_app_usage >= (CASE WHEN LEAST(GREATEST(pd.days_in_program + 1, 1), 90) = 90 THEN 21 ELSE 14 END) AS app_usage_success,
+  cd.chapters_read >= (CASE WHEN LEAST(GREATEST(pd.days_in_program + 1, 1), 90) = 90 THEN 6 ELSE 4 END) AS chapters_read_success,
+  grd.goals_reached >= (CASE WHEN LEAST(GREATEST(pd.days_in_program + 1, 1), 90) = 90 THEN 26 ELSE 17 END) AS goals_reached_success,
+  md.meal_count >= (CASE WHEN LEAST(GREATEST(pd.days_in_program + 1, 1), 90) = 90 THEN 30 ELSE 20 END) AS meal_count_success
+FROM _patient pd
+LEFT JOIN patient_course pc ON TRUE LEFT JOIN weight_data wd ON TRUE
+LEFT JOIN _height hd ON TRUE LEFT JOIN bmi_data bd ON TRUE
+LEFT JOIN weight_measurement_stats wms ON TRUE LEFT JOIN weight_measurements_data wmd ON TRUE
+LEFT JOIN goal_data gd ON TRUE LEFT JOIN steps_data sd ON TRUE
+LEFT JOIN adherence_data ad ON TRUE LEFT JOIN meal_data md ON TRUE
+LEFT JOIN chapters_data cd ON TRUE LEFT JOIN goals_reached_data grd ON TRUE
+LEFT JOIN cardio_data crd ON TRUE LEFT JOIN nutrition_trends_data ntd ON TRUE;
+```
+
+</details>
+
+### Partitioning verification queries
+
+We verified that all consumer query patterns work correctly against the partitioned table. Here are the queries we ran (2 runs each, all returned correct results):
+
+```sql
+-- medical-reporting pattern: USER_ID + DATE_REFERENCE filter
+SELECT SERIES_ID, SOURCE, MM_VALUE, DATE_REFERENCE
+FROM `chiron_experiment.apps_tracker_measurement_v2` m
+WHERE m.USER_ID = 1 AND m.DATE_DELETED IS NULL
+  AND m.DATE_REFERENCE >= DATE_SUB(CURRENT_DATE(), INTERVAL 120 DAY);
+
+-- ai-companion pattern: SERIES_ID + DATE_CREATED filter (partition pruning does NOT help here)
+SELECT UUID, MM_VALUE, DATE_CREATED
+FROM `chiron_experiment.apps_tracker_measurement_v2` m
+WHERE m.SERIES_ID = 46 AND m.DATE_DELETED IS NULL
+  AND DATE_DIFF(CURRENT_DATE(), DATE(m.DATE_CREATED), DAY) <= 14;
+
+-- coach-task-manager pattern: USER_ID filter only
+SELECT SERIES_ID, MM_VALUE, DATE_REFERENCE
+FROM `chiron_experiment.apps_tracker_measurement_v2` m
+WHERE m.USER_ID = 1;
+
+-- Full table scan (metadata only, 0 bytes)
+SELECT COUNT(*) FROM `chiron_experiment.apps_tracker_measurement_v2`;
+```
+
+### Partitioning setup queries
+
+To reproduce the partitioning comparison, create a partitioned copy and run the same benchmark:
+
+```sql
+-- Create partitioned + clustered copy
+CREATE OR REPLACE TABLE `chiron_experiment_src.APPS_TRACKER_MEASUREMENT_PARTITIONED`
+PARTITION BY DATE(DATE_REFERENCE)
+CLUSTER BY USER_ID, SERIES_ID
+AS SELECT * FROM `chiron_experiment_src.APPS_TRACKER_MEASUREMENT_TE`;
+
+-- Create a view pointing to the partitioned table
+CREATE OR REPLACE VIEW `chiron_experiment.apps_tracker_measurement_v2` AS
+SELECT * FROM `chiron_experiment_src.APPS_TRACKER_MEASUREMENT_PARTITIONED`;
+```
+
+Then run the BM3 query swapping `apps_tracker_measurement` for `apps_tracker_measurement_v2` and compare bytes/time.
+
+### Note on variance
+
+Playground BigQuery uses on-demand pricing, which means slot allocation varies between runs. First runs are often slower (cold cache, slot ramp-up). We always use `--nouse_cache` and run each experiment at least twice. **Relative comparisons between experiments are meaningful; absolute numbers are not.** For this reason we report both runs and the average.

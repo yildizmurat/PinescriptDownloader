@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+/**
+ * @title VANTAGE CallbackModule (Enhanced & Corrected)
+ * @notice High-security Gnosis Safe module for atomic arbitrage execution.
+ * Author: gadget_saavy
+ * VANTAGE EXECUTION FLOW [INVARIANT 2.1]:
+ * [01] Enabled via Safe.enableModule(module) - PERSISTENT AUTHORITY
+ * [02] Backend calls executeArbitrage(...)
+ * [03] Module calls Safe.execTransactionFromModule(...)
+ * [04] Safe executes the Protocol Call (e.g. Aave.flashLoan)
+ * [05] Protocol Call occurs
+ * [06] Protocol invokes callback back into Module (e.g. executeOperation)
+ * [07] Module validates callback, executes Swaps, Repays, and Sweeps
+ */
+
+interface IERC20 {
+    function balanceOf(address) external view returns (uint256);
+    function transfer(address, uint256) external returns (bool);
+    function approve(address, uint256) external returns (bool);
+}
+
+interface ISafe {
+    function execTransactionFromModule(
+        address to,
+        uint256 value,
+        bytes calldata data,
+        uint8 operation
+    ) external returns (bool success);
+}
+
+contract CallbackModule {
+    /// -----------------------------------------------------------------------
+    /// IMMUTABLES & STATE
+    /// -----------------------------------------------------------------------
+    address public immutable safe;
+    address public immutable beneficiary;
+    address public immutable executor;
+    address public immutable aavePool;
+    address public immutable balancerVault;
+    address public immutable uniV4PoolManager;
+
+    // Ephemeral guards (one-shot per execution)
+    address private expectedCaller;
+    bytes32 private expectedPayloadHash;
+    bool private active;
+
+    /// -----------------------------------------------------------------------
+    /// REENTRANCY
+    /// -----------------------------------------------------------------------
+    uint256 private constant _NOT_ENTERED = 1;
+    uint256 private constant _ENTERED = 2;
+    uint256 private _status;
+
+    modifier nonReentrant() {
+        if (_status == _ENTERED) revert ReentrantCall();
+        _status = _ENTERED;
+        _;
+        _status = _NOT_ENTERED;
+    }
+
+    modifier onlyExecutor() {
+        if (msg.sender != executor) revert InvalidCaller();
+        _;
+    }
+
+    /// -----------------------------------------------------------------------
+    /// STRUCTS & EVENTS
+    /// -----------------------------------------------------------------------
+    struct Call {
+        address to;
+        uint256 value;
+        bytes data;
+    }
+
+    event ArbitrageExecuted(address indexed safe, bytes32 indexed payloadHash);
+    event Sweep(address indexed token, uint256 amount);
+
+    /// -----------------------------------------------------------------------
+    /// ERRORS
+    /// -----------------------------------------------------------------------
+    error InvalidTarget();
+    error CallFailed();
+    error TokenSweepFailed();
+    error EthSweepFailed();
+    error ReentrantCall();
+    error InvalidCaller();
+    error InvalidExecution();
+
+    /// -----------------------------------------------------------------------
+    /// CONSTRUCTOR
+    /// -----------------------------------------------------------------------
+    constructor(
+        address _safe, 
+        address _beneficiary, 
+        address _executor, 
+        address _aavePool,
+        address _balancerVault,
+        address _uniV4PoolManager
+    ) {
+        require(_safe != address(0), "ZERO_SAFE");
+        require(_beneficiary != address(0), "ZERO_BENEFICIARY");
+        require(_executor != address(0), "ZERO_EXECUTOR");
+        require(_aavePool != address(0), "ZERO_AAVE_POOL");
+        require(_balancerVault != address(0), "ZERO_BALANCER_VAULT");
+        require(_uniV4PoolManager != address(0), "ZERO_UNI_V4_MANAGER");
+
+        safe = _safe;
+        beneficiary = _beneficiary;
+        executor = _executor;
+        aavePool = _aavePool;
+        balancerVault = _balancerVault;
+        uniV4PoolManager = _uniV4PoolManager;
+        _status = _NOT_ENTERED;
+    }
+
+    receive() external payable {}
+
+    /// -----------------------------------------------------------------------
+    /// [02] MODULE ENTRYPOINT
+    /// -----------------------------------------------------------------------
+    function executeArbitrage(
+        address protocolCaller,
+        address protocolTarget,
+        uint256 value,
+        bytes calldata protocolCallData,
+        bytes calldata callbackPayload
+    ) external onlyExecutor nonReentrant returns (bool) {
+        // Arm execution
+        expectedCaller = protocolCaller;
+        expectedPayloadHash = keccak256(callbackPayload);
+        active = true;
+
+        // Execute protocol call via Safe
+        bool ok = ISafe(safe).execTransactionFromModule(
+            protocolTarget,
+            value,
+            protocolCallData,
+            0 // Enum.Operation.Call
+        );
+        if (!ok) revert CallFailed();
+
+        // Must have been disarmed by callback
+        if (active) revert InvalidExecution();
+
+        return true;
+    }
+
+    function executeArbitrageDirectly(
+        address protocolTarget,
+        uint256 value,
+        bytes calldata protocolCallData,
+        bytes calldata callbackPayload
+    ) external onlyExecutor nonReentrant returns (bool) {
+        // Arm execution
+        expectedCaller = protocolTarget;  // Protocol will call us back
+        expectedPayloadHash = keccak256(callbackPayload);
+        active = true;
+
+        // Execute protocol call DIRECTLY (not via Safe)
+        (bool ok, ) = protocolTarget.call{value: value}(protocolCallData);
+        if (!ok) revert CallFailed();
+
+        // Must have been disarmed by callback
+        if (active) revert InvalidExecution();
+
+        return true;
+    }
+
+    /// -----------------------------------------------------------------------
+    /// CALLBACK VALIDATION (NO STATE MUTATION)
+    /// -----------------------------------------------------------------------
+    function _validateCallback(bytes calldata payload) internal view {
+        if (!active) revert InvalidExecution();
+        if (msg.sender != aavePool &&
+            msg.sender != balancerVault &&
+            msg.sender != uniV4PoolManager &&
+            msg.sender != expectedCaller) revert InvalidCaller();
+        if (keccak256(payload) != expectedPayloadHash) revert InvalidExecution();
+    }
+
+    /// -----------------------------------------------------------------------
+    /// CORE EXECUTION
+    /// -----------------------------------------------------------------------
+
+    /// @dev Execute calls only (approve + swap). No sweep, no disarm.
+    function _executeCalls(bytes calldata params) internal {
+        (Call[] memory calls, , ) =
+            abi.decode(params, (Call[], address[], uint256));
+
+        for (uint256 i = 0; i < calls.length; i++) {
+            Call memory c = calls[i];
+            if (c.to == address(0) || c.to == address(this) || c.to == safe) {
+                revert InvalidTarget();
+            }
+
+            (bool ok, ) = c.to.call{value: c.value}(c.data);
+            if (!ok) revert CallFailed();
+        }
+    }
+
+    /// @dev Sweep profits + bribe + disarm. Called AFTER repayment.
+    function _sweepAndDisarm(bytes calldata params) internal {
+        (, address[] memory sweepTokens, uint256 bribe) =
+            abi.decode(params, (Call[], address[], uint256));
+
+        // Pay Bribe to Builder (Conditional on success)
+        if (bribe > 0) {
+            (bool bribed, ) = block.coinbase.call{value: bribe}("");
+            require(bribed, "Bribe failed");
+        }
+
+        // Sweep ERC20 profits
+        for (uint256 i = 0; i < sweepTokens.length; i++) {
+            address token = sweepTokens[i];
+            uint256 bal = IERC20(token).balanceOf(address(this));
+            if (bal > 0) {
+                if (!IERC20(token).transfer(beneficiary, bal)) {
+                    revert TokenSweepFailed();
+                }
+                emit Sweep(token, bal);
+            }
+        }
+
+        // Sweep ETH
+        uint256 ethBal = address(this).balance;
+        if (ethBal > 0) {
+            (bool sent, ) = payable(beneficiary).call{value: ethBal}("");
+            if (!sent) revert EthSweepFailed();
+        }
+
+        // Disarm execution (FINAL STEP)
+        active = false;
+        emit ArbitrageExecuted(safe, expectedPayloadHash);
+    }
+
+    /// @dev Full perform for protocols that don't need post-repay sweep (Uniswap v4)
+    function _performArbitrage(bytes calldata params) internal {
+        _executeCalls(params);
+        _sweepAndDisarm(params);
+    }
+
+    /// -----------------------------------------------------------------------
+    /// [06] FLASH LOAN CALLBACKS
+    /// -----------------------------------------------------------------------
+
+    /// @notice Aave V3 flashLoan callback (array params)
+    function executeOperation(
+        address[] calldata assets,
+        uint256[] calldata amounts,
+        uint256[] calldata premiums,
+        address initiator,
+        bytes calldata params
+    ) external returns (bool) {
+        _validateCallback(params);
+        if (initiator != safe && initiator != address(this) && initiator != expectedCaller) revert InvalidCaller();
+
+        // 1. Execute swaps
+        _executeCalls(params);
+
+        // 2. Approve Aave to pull repayment
+        for (uint256 i = 0; i < assets.length; i++) {
+            uint256 owed = amounts[i] + premiums[i];
+            IERC20(assets[i]).approve(msg.sender, owed);
+        }
+
+        // 3. Sweep profits AFTER repayment approval (Aave pulls on return)
+        _sweepAndDisarm(params);
+
+        return true;
+    }
+
+    /// @notice Aave V3 flashLoanSimple callback (singular params)
+    function executeOperation(
+        address asset,
+        uint256 amount,
+        uint256 premium,
+        address initiator,
+        bytes calldata params
+    ) external returns (bool) {
+        _validateCallback(params);
+        if (initiator != safe && initiator != address(this) && initiator != expectedCaller) revert InvalidCaller();
+
+        // 1. Execute swaps
+        _executeCalls(params);
+
+        // 2. Approve Aave to pull repayment
+        uint256 owed = amount + premium;
+        IERC20(asset).approve(msg.sender, owed);
+
+        // 3. Sweep profits AFTER repayment approval
+        _sweepAndDisarm(params);
+
+        return true;
+    }
+
+    /// @notice Balancer flashLoan callback
+    function receiveFlashLoan(
+        IERC20[] calldata tokens,
+        uint256[] calldata amounts,
+        uint256[] calldata feeAmounts,
+        bytes calldata userData
+    ) external {
+        _validateCallback(userData);
+
+        // 1. Execute swaps
+        _executeCalls(userData);
+
+        // 2. Repay Balancer (must transfer back, not approve)
+        for (uint256 i = 0; i < tokens.length; i++) {
+            uint256 owed = amounts[i] + feeAmounts[i];
+            if (!tokens[i].transfer(msg.sender, owed)) {
+                revert TokenSweepFailed();
+            }
+        }
+
+        // 3. Sweep profits AFTER repayment
+        _sweepAndDisarm(userData);
+    }
+
+    /// -----------------------------------------------------------------------
+    /// [06b] UNISWAP v4 UNLOCK CALLBACK (ADDITIVE ONLY)
+    /// -----------------------------------------------------------------------
+    function unlockCallback(bytes calldata data)
+        external
+        returns (bytes memory)
+    {
+        _validateCallback(data);
+        _performArbitrage(data);
+        return bytes("");
+    }
+}

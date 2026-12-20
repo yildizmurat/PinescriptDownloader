@@ -1,0 +1,562 @@
+# Chart Data Pipeline V2 — Architecture Overview
+
+> **Status**: Design document — approved for implementation  
+> **Date**: 2026-04-11  
+> **Author**: Daniel + Claude  
+> **Repos**: 1_apeing-sol-engine, 2_apeing-backend, 3_apeing-fe  
+> **Implementation reference**: `chartdata-pipeline-v2.md` (full code-level detail)
+
+---
+
+## 1. Problem Statement
+
+Our chart data takes **400-800ms** to load because we proxy SolanaTracker's REST API for every chart request — even though we already have **sub-10ms raw trade data** from Geyser via sol-engine.
+
+The competitor (axiom.trade) serves chart data from CDN edge in **5-20ms** using their own data pipeline with binary encoding.
+
+**We have the data. We don't use it.**
+
+---
+
+## 2. Competitor Analysis (Axiom.trade)
+
+| Aspect | Axiom.trade | Source |
+|--------|-------------|--------|
+| **Stack** | Next.js on Vercel + Cloudflare CDN + Socket.IO + MongoDB | [YC Profile](https://www.ycombinator.com/companies/axiom), [backend fork](https://github.com/cutupdev/Axiom-Trade-Backend) |
+| **CDN** | Cloudflare with Speculation Rules for prefetch | Response headers in DevTools |
+| **Chart format** | Packed/binary arrays — NOT JSON objects with named properties | DevTools response inspection |
+| **Trade execution** | Sub-400ms via colocated RPC nodes | [Coin Bureau](https://coinbureau.com/review/axiom-trade-review) |
+| **Key insight** | They compute and serve chart data from their own pipeline, not proxying a third party | Architecture analysis |
+
+**What the DevTools screenshots show:**
+- `/memeinfo/*` endpoints returning encoded chart data
+- Compact binary WebSocket payloads
+- CDN cache headers with short TTLs + stale-while-revalidate
+- Cloudflare Speculation Rules header for hover prefetch
+
+---
+
+## 3. Our Current Architecture
+
+```
+Sol-Engine (Geyser gRPC, ~5ms from Solana)
+    │ raw CurveTrade/AmmTrade events
+    │ published to NATS as JSON
+    ▼
+Backend (solana-ws) receives via NATS subscription
+    │ handle_curve_trade() computes price from reserves
+    │ handle_amm_trade() computes AMM price from pool
+    │
+    │ ★ PRICE IS COMPUTED HERE — then discarded for charting ★
+    │
+    │ For chart data, we go BACK to SolanaTracker:
+    ▼
+Frontend /api/charts → SolanaTracker REST → JSON objects
+    OR
+Backend WS → SolanaTracker REST (10s cache) → individual protobuf per candle
+```
+
+### Key File References
+
+| Component | File | Role |
+|-----------|------|------|
+| Trade events | `engine-types/src/lib.rs:63-75` | `CurveTrade` — sol_amount, reserves, timestamp |
+| AMM trades | `engine-types/src/lib.rs:22-36` | `AmmTrade` — quote_amount, pool reserves, timestamp |
+| Price computation | `enrichment/pricing.rs:27-34` | `compute_price_in_sol(vsr, vtr)` — called on every trade |
+| AMM pricing | `enrichment/pricing.rs:133-140` | `compute_amm_price_in_sol(pool_quote, pool_base)` |
+| Curve trade handler | `geyser_consumer.rs:1550-1629` | Updates reserves, computes mcap — **no candle aggregation** |
+| AMM trade handler | `geyser_consumer.rs:2003-2078` | Updates pool reserves, computes AMM price — **no candle aggregation** |
+| Chart HTTP proxy | `app/api/charts/route.ts:1-67` | Proxies SolanaTracker REST, 30s edge cache |
+| Chart WS load | `handle_socket.rs:604-667` | Fetches from SolanaTracker, sends candles ONE BY ONE |
+| Chart prefetch | `chartPrefetch.ts:1-43` | Prefetches 7 days of 1m candles on hover |
+| Real-time chart | `dataFeeds.ts:164-302` | 140 lines of client-side OHLCV bucket computation |
+| Live price bus | `liveCandleBus.ts` | PriceData from TradesPanel → dataFeeds subscribeBars |
+| WS decoder | `dynamicWorker.ts` | Web Worker, ServerMessage envelope → oneof variant routing |
+| WS fallback decoder | `useSubscription.ts:139-198` | Main-thread protobuf decoder |
+
+---
+
+## 4. Five Critical Problems
+
+### Problem 1 — External Dependency for ALL Chart Data
+
+- Frontend `route.ts:3` hardcoded to `https://data.solanatracker.io`
+- Backend `handle_socket.rs:621` WS initial load also proxies SolanaTracker
+- Every chart load = 200-400ms network call to an external API
+- **Impact:** Latency bottleneck, single point of failure, API quota cost
+
+### Problem 2 — We Have Price Data But Don't Aggregate It
+
+- `geyser_consumer.rs:1604` — `compute_market_cap_usd(vsr, vtr, sol_price)` called on every trade
+- `geyser_consumer.rs:2067` — `compute_amm_price_in_sol(norm_quote, norm_base)` computed per AMM trade
+- These prices are broadcast to the UI, then **thrown away for charting**
+- **Impact:** We recompute what we already have, from a slower external source
+
+### Problem 3 — JSON Object Format (Wasteful Transfer)
+
+- `dataGetter.ts:1698-1713` — each candle: `{open, high, low, close, volume, time}` = ~120 bytes
+- Property names repeated per candle
+- 500 candles = ~60KB JSON vs ~24KB binary
+- **Impact:** 2.5x payload overhead
+
+### Problem 4 — One-By-One Historical Candle Sending
+
+- `handle_socket.rs:635-661` — wraps each candle in a full protobuf envelope with `message_type`, `room`, `data`, serializes and sends individually
+- 500 candles = 500 protobuf messages with 500 envelope overheads
+- **Impact:** Unnecessary serialization and network overhead
+
+### Problem 5 — Prefetch Over-Fetches by 10x
+
+- `chartPrefetch.ts:23` — fetches `now - 7 * 24 * 60 * 60` = **7 days of 1m candles = 10,080 candles** on hover
+- Initial chart view only needs ~1,440 candles (1 day of 1m)
+- **Impact:** Wastes bandwidth, SolanaTracker API quota, and memory
+
+---
+
+## 5. Target Architecture
+
+```
+Sol-Engine (Geyser gRPC, ~5ms)
+    │ CurveTrade / AmmTrade via NATS
+    ▼
+Backend solana-ws (geyser_consumer.rs)
+    │ handle_curve_trade() / handle_amm_trade()
+    │ already computes price_sol, volume, timestamp
+    │
+    │  ★ NEW: Feed CandleTick into CandleAggregator ★
+    ▼
+CandleAggregator (in-memory ring buffers)
+    │ Maintains 1s, 5s, 1m, 5m, 15m, 1h candles per mint
+    │ Flushes completed candles to Redis
+    ▼
+Redis (hot cache)
+    │ Sorted sets: candle:{mint}:{interval}
+    │ Score = timestamp, Value = bincode candle
+    ▼
+HTTP: GET /v2/chart/{mint}
+    │ 1. In-memory ring buffer (sub-μs)
+    │ 2. Redis sorted set (~1ms)
+    │ 3. SolanaTracker fallback (200-400ms, cold tokens only)
+    │
+    │ Response: protobuf CandleBatch (packed repeated fields)
+    ▼
+Cloudflare CDN Edge
+    │ s-maxage=5, stale-while-revalidate=30
+    │ Speculation Rules prefetch on hover
+    ▼
+Frontend
+    │ CandleBatch.fromBinary() → direct array access
+    ▼
+TradingView chart render
+```
+
+---
+
+## 6. Phase 1 — Candle Aggregator
+
+### Where It Plugs In
+
+The aggregator call inserts **between** the existing price computation and the existing broadcast in both trade handlers — 2 lines of code per handler, zero additional I/O, no new NATS subscription, no new service.
+
+**Data already available per trade:**
+
+| Field | CurveTrade source | AmmTrade source |
+|-------|------------------|-----------------|
+| `price_sol` | `compute_price_in_sol(vsr, vtr)` | `compute_amm_price_in_sol(norm_quote, norm_base)` |
+| `price_usd` | `price_sol * read_sol_price()` | Same |
+| `volume_sol` | `sol_amount / 1e9` (raw lamports) | `quote_amount / 1e9` |
+| `timestamp` | `StreamEvent::CurveTrade.timestamp` | `StreamEvent::AmmTrade.timestamp` |
+
+### Module Structure
+
+```
+solana-ws/src/candle_aggregator/
+├── mod.rs          ← CandleAggregator: DashMap<mint, MintCandles>, .ingest(), .query(), .evict()
+├── ring_buffer.rs  ← CandleRing: fixed-size ring per (mint, interval), OHLCV bucket logic
+├── types.rs        ← CandleTick, CompletedCandle, CandleInterval (S1/S5/M1/M5/M15/H1)
+└── flusher.rs      ← Async task: batch flush completed candles to Redis sorted sets
+```
+
+### Core Design
+
+- **CandleRing** — fixed-capacity ring buffer (300 slots) per mint per interval. On each tick:
+  - Same bucket → update high/low/close/volume (no allocation)
+  - New bucket → close previous candle → push to ring → start new
+  - Returns `Option<CompletedCandle>` (only on bucket close)
+
+- **CandleAggregator** — `DashMap<String, MintCandles>` where `MintCandles` holds 6 rings (S1, S5, M1, M5, M15, H1). Called from hot path via `.ingest(mint, tick)`. Non-blocking `mpsc::try_send()` to flusher on completion.
+
+- **Flusher Task** — background task drains completed candles in 64-event batches every 50ms. Redis pipeline: `ZADD` + `ZREMRANGEBYSCORE` (evict old) + `EXPIRE` in single RTT.
+
+- **Query** — `aggregator.query(mint, interval, from, to)` reads directly from ring buffer (sub-microsecond). Falls back to Redis, then SolanaTracker.
+
+### Redis Key Design
+
+```
+Key:    candle:{mint}:{interval}   (sorted set)
+Score:  unix timestamp (bucket start)
+Value:  bincode-encoded CompletedCandle (64 bytes)
+
+TTLs:
+  1s  → 1 hour        5s  → 2 hours
+  1m  → 24 hours      5m  → 3 days
+  15m → 7 days        1h  → 30 days
+```
+
+### Memory Budget
+
+| Tracked Mints | Calculation | Total |
+|---------------|-------------|-------|
+| 500 | 500 × 6 intervals × 300 candles × 64 bytes | ~56 MB |
+| 1,000 | 1000 × 6 × 300 × 64 | ~112 MB |
+| 2,000 | 2000 × 6 × 300 × 64 | ~225 MB |
+
+Acceptable — sol-engine cache already holds ~2000 mints in DashMaps.
+
+### Aggregation Flow
+
+```
+Solana Blockchain
+    ▼
+Yellowstone Geyser gRPC (commitment=Processed, ~5ms)
+    ▼
+sol-engine (64 workers) → parse TradeEvent → NATS publish
+    ▼ JSON over NATS
+solana-ws geyser_consumer.rs → Router Task → Trade Task
+    ▼
+┌─────────────────────┐   ┌──────────────────────┐
+│ handle_curve_trade() │   │ handle_amm_trade()   │
+│ compute_price_in_sol │   │ compute_amm_price    │
+│         ▼            │   │         ▼            │
+│ CandleTick{          │   │ CandleTick{          │
+│   price_sol,         │   │   price_sol,         │
+│   price_usd,         │   │   price_usd,         │
+│   volume_sol,        │   │   volume_sol,        │
+│   timestamp          │   │   timestamp          │
+│ }                    │   │ }                    │
+└────────┬─────────────┘   └────────┬─────────────┘
+         └──────────┬───────────────┘
+                    ▼
+      CandleAggregator.ingest(mint, tick)
+          │ DashMap per mint
+          │
+          │ For each of 6 intervals:
+          │   Same bucket? → Update HLC in-place
+          │   New bucket?  → Close → push to ring → FlushEvent
+          │
+          ▼ FlushEvent (mpsc try_send, non-blocking)
+      Flusher Task
+          │ Batches 64 events / 50ms
+          │ Redis pipeline: ZADD + ZREMRANGEBYSCORE + EXPIRE
+          ▼
+      Redis Sorted Sets
+          │ candle:{mint}:1s  (TTL 1h)
+          │ candle:{mint}:1m  (TTL 24h)
+          │ candle:{mint}:1h  (TTL 30d)
+          ▼
+      HTTP: GET /v2/chart/{mint}
+          │ 1. Ring buffer    (sub-μs)
+          │ 2. Redis          (~1ms)
+          │ 3. SolanaTracker  (200-400ms, cold only)
+          ▼
+      Cloudflare CDN Edge (5s cache + SWR 30s)
+          ▼
+      Frontend → TradingView
+```
+
+---
+
+## 7. Phase 2 — Batched Binary Response Format
+
+### Wire Format: CandleBatch Proto
+
+Columnar packed arrays — 6 parallel arrays instead of N individual objects:
+
+```
+CandleBatch {
+    open[]     — packed double array
+    high[]     — packed double array
+    low[]      — packed double array
+    close[]    — packed double array
+    volume[]   — packed double array
+    time[]     — packed int64 array
+    interval   — string ("1m", "5m", etc.)
+    mint       — string
+    count      — uint32
+}
+```
+
+### Size Comparison (500 candles)
+
+| Format | Size | Parse Time |
+|--------|------|-----------|
+| JSON objects `[{o,h,l,c,v,t}, ...]` | ~60 KB | Baseline |
+| JSON columnar `{o:[],h:[],l:[],c:[],v:[],t:[]}` | ~35 KB | 0.7x |
+| Protobuf packed repeated (CandleBatch) | ~24 KB | 0.2x |
+| Raw Float64Array (6 × 8 × 500) | 24 KB | 0.05x (zero parse) |
+
+### Historical WS Delivery: 1 Message Instead of 500
+
+Replace one-candle-per-message loop (`handle_socket.rs:635-661`) with single `CandleBatch` message containing all historical candles.
+
+### ServerMessage Envelope Update
+
+Add `candle_batch` as field 10 to the `ServerMessage` oneof — protobuf forward compatible (old clients ignore unknown fields).
+
+---
+
+## 8. Phase 3 — CDN Edge Cache + Prefetch
+
+### Cloudflare Cache Rules
+
+```
+Cache-Control: public, s-maxage=5, stale-while-revalidate=30
+```
+
+- CDN serves cached response for 5 seconds (fresh)
+- For 30 seconds after, CDN serves stale while revalidating in background
+- First user after cache miss hits origin; all others get edge response (~5-20ms)
+
+### Speculation Rules (Prefetch on Hover)
+
+Browser-level prefetch when user hovers over a `/terminal/*` link — chart data arrives before navigation completes. Zero runtime cost.
+
+### Fix Prefetch Window
+
+`chartPrefetch.ts` — change from 7 days (10,080 candles) to 1 day (1,440 candles) to match TVChart's initial `getBars()` request window.
+
+---
+
+## 9. Phase 4 — Live Candle Binary Stream
+
+### Current Flow (the hack)
+
+```
+WS binary → dynamicWorker → ServerMessage.transaction
+    → TradesPanel.tsx extracts latestTrade.priceUsd
+    → liveCandleBus.publish(PriceData{usdPrice, solPrice, ...})
+    → dataFeeds.ts subscribeBars()
+    → CLIENT computes OHLCV bucket (140 lines of JavaScript)
+    → throttle 100ms
+    → TradingView onRealtimeCallback(newBar)
+```
+
+**Problems:**
+- Client-side candle aggregation — every browser independently computes OHLCV
+- TradesPanel is the chart's data source — if it unmounts, chart stops updating
+- Volume inconsistency if trades are missed
+- Duplicate computation (backend already has candles)
+
+### Target Flow
+
+```
+Backend CandleAggregator closes bucket
+    → Broadcast CandleBatch(count=1) via WS
+    → WS binary → dynamicWorker → ServerMessage.candle_batch
+    → liveCandleBus.publishCandle(ServerCandle)
+    → dataFeeds.ts subscribeCandle() — direct bar construction (3 lines)
+    → TradingView onRealtimeCallback(newBar)
+```
+
+**No TradesPanel involvement. No client-side aggregation. Server-authoritative candles.**
+
+The existing `PriceData` path stays for the header price ticker. Only the chart data source changes.
+
+---
+
+## 10. User-Inputted Token Addresses (Fallback)
+
+Three-tier lookup:
+
+1. **In CandleAggregator** (all currently tracked mints) → ring buffer, sub-microsecond
+2. **In Redis** (recently evicted mints, survives restarts) → sorted set, ~1ms
+3. **SolanaTracker REST** (cold tokens we've never seen) → 200-400ms, cached 30s in Redis
+
+The SolanaTracker dependency drops from "100% of chart requests" to "rare fallback for cold lookups." For the meme terminal use case (tokens from discovery columns), it's eliminated entirely.
+
+---
+
+## 11. Expected Impact
+
+| Metric | Current | Phase 1 | Phase 1+2 | All Phases |
+|--------|---------|---------|-----------|------------|
+| Chart initial load | 400-800ms | 50-100ms | 30-50ms | 5-20ms |
+| Historical payload (500 bars) | ~60KB JSON | ~60KB JSON | ~24KB proto | ~24KB proto |
+| WS historical delivery | 500 messages | 500 messages | 1 message | 1 message |
+| External dependency | 100% requests | Fallback only | Fallback only | Fallback only |
+| Prefetch waste | 10,080 candles | 1,440 candles | 1,440 candles | 1,440 candles |
+| SolanaTracker API cost | High | Low | Low | Minimal |
+| Client-side OHLCV code | 140 lines | 140 lines | 140 lines | 3 lines |
+
+---
+
+## 12. Edge Cases & Invariants
+
+### Edge Cases
+
+| Case | Handling |
+|------|----------|
+| **Gap in trades** | Ring buffer holds last candle; new tick starts fresh bucket. TradingView handles gaps natively. |
+| **Duplicate NATS messages** | `ingest()` is idempotent for same-bucket (max/min/close are commutative). Volume dedup via trade signature in sol-engine. |
+| **Out-of-order timestamps** | Rare with Geyser (processed = slot order). Stale tick (< current bucket): ignore. Far-future tick: close current, start new. |
+| **Sol price update lag** | `price_usd` from cached SOL/USD rate (~1s update). Acceptable — SOL price is the authoritative metric. |
+| **Token eviction** | `CandleAggregator.evict(mint)` on `StreamEvent::Evicted`. Ring buffers freed, Redis keys TTL naturally. |
+| **Service restart** | Ring buffers lost. Redis survives. On restart, query Redis for recent candles. New trades rebuild from next Geyser event. |
+| **Curve → AMM transition** | Price continuity: last curve close = first AMM open. `CandleTick` is source-agnostic — both handlers produce the same struct. |
+
+### Invariants
+
+1. `candle.open` == first trade price in the bucket
+2. `candle.close` == last trade price in the bucket
+3. `candle.high >= max(open, close)`
+4. `candle.low <= min(open, close)`
+5. `candle.volume_sol >= 0` (additive, never subtracted)
+6. `candle.timestamp == bucket_start(interval, first_trade)`
+7. Ring buffer `len <= capacity` (bounded, no unbounded growth)
+8. No two candles in the same ring share a timestamp
+
+---
+
+## 13. Frontend Changes — Overview
+
+### Files That Change
+
+| File | Phase | What Changes |
+|------|-------|-------------|
+| `app/api/charts/route.ts` | 1 | Repoint `ST_BASE` → own backend `CHART_API_URL` |
+| `utils/chartPrefetch.ts` | 1 | Fix 7d→1d prefetch window |
+| `public/schema/sol_ws/token_stats.proto` | 2 | Add `CandleBatch` message definition |
+| `public/schema/sol_ws/ws_envelope.proto` | 2 | Add `candle_batch` oneof variant (field 10) |
+| `protoc_generated/ws_types_generated/*` | 2 | Regenerate from updated protos |
+| `utils/helpers.ts` | 2 | Add `decodeCandleBatch()` converter |
+| `utils/interactions/dataGetter.ts` | 2 | Add `fetchChartCandlesBinary()` + binary-first with JSON fallback |
+| `app/api/charts/v2/route.ts` | 2 | New binary protobuf passthrough proxy route |
+| `workers/dynamicWorker.ts` | 2 | Add `candleBatch` to `ONEOF_TO_LOOKUP` |
+| `hooks/useSubscription.ts` | 2 | Add `candleBatch` to main-thread fallback decoder |
+| `app/terminal/layout.tsx` | 3 | Add Speculation Rules `<script>` |
+| `utils/constants/liveCandleBus.ts` | 4 | Add `ServerCandle` type + `subscribeCandle()`/`publishCandle()` |
+| `utils/dataFeeds.ts` subscribeBars | 4 | Replace 140-line client OHLCV → 3-line `subscribeCandle()` consumer |
+| Chart WS handler (new hook) | 4 | Route `CandleBatch` → `publishCandle()` |
+
+### Frontend Data Flow — Before vs After
+
+```
+══════════════════════════════════════════════════════
+BEFORE
+══════════════════════════════════════════════════════
+
+HISTORICAL:
+  TVChart mount → React Query → IndexedDB miss
+    → fetchChartCandles() → /api/charts (edge proxy)
+    → SolanaTracker REST (200-400ms)
+    → JSON {oclhv: [{open,high,low,close,volume,time}, ...]}
+    → Parse JSON (~10ms for 500 objects)
+    → convertOhlcvV2ToCandles()
+    → TradingView render
+
+REAL-TIME:
+  WS binary → dynamicWorker → ServerMessage.transaction
+    → TradesPanel extracts priceUsd from raw trades
+    → liveCandleBus.publish(PriceData)
+    → dataFeeds.ts subscribeBars()
+    → CLIENT computes OHLCV bucket (140 lines)
+    → TradingView onRealtimeCallback()
+
+PREFETCH:
+  Token hover → chartPrefetch.ts → 7 DAYS of 1m = 10,080 candles
+
+══════════════════════════════════════════════════════
+AFTER (All Phases)
+══════════════════════════════════════════════════════
+
+HISTORICAL:
+  Token hover (Speculation Rules prefetch)
+    → /api/charts/v2 (CDN edge, 5s cache)
+    → HIT? → 5-20ms binary response
+    → MISS? → own backend /v2/chart/{mint}
+      → CandleAggregator.query() (sub-μs)
+      → CandleBatch protobuf (~24KB)
+    → CandleBatch.fromBinary() (~0.1ms, zero-parse arrays)
+    → TradingView render
+
+  TVChart mount → IndexedDB HIT (prefetched) → instant
+
+REAL-TIME:
+  Backend CandleAggregator bucket closes
+    → CandleBatch(count=1) via WS
+    → dynamicWorker → ServerMessage.candle_batch
+    → liveCandleBus.publishCandle(ServerCandle)
+    → dataFeeds.ts subscribeCandle() (3 lines)
+    → TradingView onRealtimeCallback()
+
+PREFETCH:
+  Token hover → chartPrefetch.ts → 1 DAY of 1m = 1,440 candles
+```
+
+### Migration Strategy — Zero Downtime
+
+Each phase is **backward compatible** and can be deployed, tested, and rolled back independently:
+
+1. **Phase 1** — Backend returns same JSON `{oclhv:[...]}` shape. Frontend only changes proxy target in `route.ts`. Zero decoder changes.
+2. **Phase 2** — Backend adds `Accept: application/x-protobuf` content negotiation. Frontend tries binary first, falls back to JSON. Old clients still work.
+3. **Phase 3** — Pure CDN/config changes. No code deployment needed.
+4. **Phase 4** — Backend sends `CandleBatch` on WS field 10. Old clients ignore unknown oneof fields (protobuf forward compatibility). Old `ohlcv` field 9 stays for transition.
+
+---
+
+## 14. Test Plan
+
+### Backend
+
+**Unit (ring_buffer.rs):**
+- Single tick → active candle, no completion
+- Same-bucket ticks → HLC update, returns None
+- New-bucket tick → closes previous, returns CompletedCandle
+- Ring wraps at capacity (LRU eviction)
+- `last_n()` and `range()` correctness
+- OHLCV invariants hold after N random ticks
+
+**Unit (CandleAggregator):**
+- `ingest()` creates MintCandles on first tick
+- Updates all 6 intervals simultaneously
+- `query()` empty for unknown mint
+- `evict()` removes from DashMap
+- Concurrent `ingest()` from multiple tasks
+
+**Integration:**
+- NATS CurveTrade → ingest → query returns candle
+- NATS AmmTrade → ingest → query returns candle
+- Redis flusher persists completed candles
+- HTTP `/v2/chart/{mint}` returns correct protobuf
+- SolanaTracker fallback for unknown mints
+- Eviction clears aggregator state
+
+### Frontend
+
+- Binary decode round-trip (CandleBatch encode → decode → Candle[])
+- JSON fallback when binary fetch fails
+- Chart renders from own pipeline (DevTools: check TTFB, response size)
+- Price continuity across curve → AMM graduation
+- Cold token loads via SolanaTracker fallback
+- Speculation Rules prefetch fires on hover
+- `subscribeBars` receives ServerCandle and renders correct bar
+
+---
+
+## 15. Effort Summary
+
+| Phase | Backend | Frontend | Total | Latency Win |
+|-------|---------|----------|-------|-------------|
+| **1 — Candle Aggregator** | 3-5 days | 0.5h | 3-5 days | 400-800ms → 50-100ms |
+| **2 — Binary Batch Format** | 1-2 days | 3h | 1.5-2.5 days | 50-100ms → 30-50ms |
+| **3 — CDN + Prefetch Fix** | 0 | 0.5h | 0.5 days | 30-50ms → 5-20ms |
+| **4 — Live Candle Stream** | 1 day | 2h | 1.5 days | Server-authoritative real-time |
+| **Total** | **~6-8 days** | **~6-8 hours** | **~7-10 days** | **40-160x improvement** |
+
+Phase 1 is the structural win — removes external dependency, gives data ownership. Phases 2-4 stack incrementally. Phase 3 is cheapest and can ship independently at any time.
+
+### The Core Insight
+
+`pricing.rs` already computes `price_sol` on every single trade in both `handle_curve_trade()` and `handle_amm_trade()`. These prices are broadcast to the UI as pool_updates, then discarded for charting. We turn around and ask SolanaTracker (which itself gets data from Geyser, slower than us) to give us back the same prices aggregated into candles.
+
+The aggregator eliminates this round-trip with **2 lines of code insertion per trade handler** and a self-contained module with zero impact on the existing hot path.

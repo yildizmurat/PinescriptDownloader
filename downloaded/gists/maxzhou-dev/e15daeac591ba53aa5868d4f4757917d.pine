@@ -1,0 +1,798 @@
+//+------------------------------------------------------------------+
+//| HermesNASGuardedEA.mq5                                          |
+//| Guarded NAS100-only MT5 EA for Max account.                     |
+//| Symbol: .USTECHCash                                             |
+//|                                                                  |
+//| IMPORTANT: EnableLiveTrading defaults to true for Max's requested |
+//| automated NAS100 broker-data-only setup. MT5 Algo Trading must also be enabled, and |
+//| hard guards still cap risk, daily loss, open positions, and trades. |
+//+------------------------------------------------------------------+
+#property strict
+#property version   "1.12"
+#property description "Hermes guarded NAS100 dedicated EA"
+
+#include <Trade/Trade.mqh>
+
+CTrade trade;
+
+input string          SymbolsCSV              = ".USTECHCash";
+input ENUM_TIMEFRAMES SignalTimeframe         = PERIOD_M15;
+input bool            EnableLiveTrading       = true;    // automated trading enabled for dedicated NAS EA
+input bool            ManageStopsWhenLive     = true;    // +1R BE, +1.5R structure trail for live positions
+input double          RiskPerTradePct         = 5.0;     // €100 account -> ~€5 risk
+input double          MaxDailyLossPct         = 10.0;    // stop after ~€10 daily loss
+input int             MaxTradesPerDay         = 2;
+input int             MaxOpenPositions        = 1;
+input double          MinRewardRisk           = 1.8;
+input int             ATRPeriod               = 14;
+input int             EMAFast                 = 20;
+input int             EMAMid                  = 50;
+input int             EMASlow                 = 200;
+input int             LookbackBreakoutBars    = 96;      // 24h on M15
+input double          MaxSpreadAtrFraction    = 0.12;    // skip ugly spreads
+input double          NasdaqBreakoutMinVolRatio = 1.8;  // qualify .USTECHCash breakouts only
+input double          NasdaqBreakoutMinAtrExtension = 0.40; // close must extend beyond 24h level
+input double          BreakevenTriggerR       = 1.0;     // at +1R, protect original risk
+input int             BreakevenBufferPoints   = 5;       // BE plus small buffer, spread still dominates
+input double          StructureTrailTriggerR  = 1.5;     // at +1.5R, trail behind structure
+input int             StructureTrailBars      = 6;       // recent closed bars for structure stop
+input double          StructureTrailAtrBuffer = 0.10;    // keep stop behind swing by ATR fraction
+input int             SlippagePoints          = 30;
+input ulong           MagicNumber             = 29052620;
+input string          KillSwitchGlobalVar     = "HERMES_NAS_KILL_SWITCH";
+input bool            UseFundamentalGateFile  = false;   // broker-data-only default; no CSV gate required
+input string          FundamentalGateFile     = "hermes_fundamental_gate.csv";
+input bool            UseNewsBlackoutFile     = false;   // broker-data-only default; manually pause before major news
+input string          NewsBlackoutFile        = "hermes_us_news_blackout.csv";
+input int             GateRefreshSeconds      = 60;
+
+string   g_symbols[];
+datetime g_last_bar_time[];
+datetime g_day_start = 0;
+double   g_day_start_equity = 0.0;
+int      g_trades_today = 0;
+datetime g_last_gate_load = 0;
+string   g_gate_symbols[];
+string   g_gate_bias[];
+double   g_gate_risk_mult[];
+string   g_gate_notes[];
+
+// Indicator handles per symbol
+int g_atr[];
+int g_ema_fast[];
+int g_ema_mid[];
+int g_ema_slow[];
+
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   trade.SetExpertMagicNumber(MagicNumber);
+   trade.SetDeviationInPoints(SlippagePoints);
+
+   int n = StringSplit(SymbolsCSV, ',', g_symbols);
+   if(StringFind(SymbolsCSV, ",") >= 0)
+   {
+      Print("ERROR: This dedicated EA must run one symbol only. SymbolsCSV=", SymbolsCSV);
+      return INIT_FAILED;
+   }
+
+   if(n <= 0)
+   {
+      Print("No symbols configured.");
+      return INIT_FAILED;
+   }
+
+   ArrayResize(g_last_bar_time, n);
+   ArrayResize(g_atr, n);
+   ArrayResize(g_ema_fast, n);
+   ArrayResize(g_ema_mid, n);
+   ArrayResize(g_ema_slow, n);
+
+   for(int i = 0; i < n; i++)
+   {
+      StringTrimLeft(g_symbols[i]);
+      StringTrimRight(g_symbols[i]);
+      if(!SymbolSelect(g_symbols[i], true))
+         Print("WARNING: Could not select symbol: ", g_symbols[i]);
+
+      g_atr[i]      = iATR(g_symbols[i], SignalTimeframe, ATRPeriod);
+      g_ema_fast[i] = iMA(g_symbols[i], SignalTimeframe, EMAFast, 0, MODE_EMA, PRICE_CLOSE);
+      g_ema_mid[i]  = iMA(g_symbols[i], SignalTimeframe, EMAMid, 0, MODE_EMA, PRICE_CLOSE);
+      g_ema_slow[i] = iMA(g_symbols[i], SignalTimeframe, EMASlow, 0, MODE_EMA, PRICE_CLOSE);
+
+      if(g_atr[i] == INVALID_HANDLE || g_ema_fast[i] == INVALID_HANDLE || g_ema_mid[i] == INVALID_HANDLE || g_ema_slow[i] == INVALID_HANDLE)
+         Print("WARNING: Indicator handle failed for ", g_symbols[i]);
+   }
+
+   ResetDailyIfNeeded();
+   Print("HermesNASGuardedEA initialized. EnableLiveTrading=", EnableLiveTrading,
+         " Symbols=", SymbolsCSV, " Risk=", RiskPerTradePct, "% DailyLoss=", MaxDailyLossPct, "%");
+   return INIT_SUCCEEDED;
+}
+
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   for(int i = 0; i < ArraySize(g_symbols); i++)
+   {
+      if(g_atr[i]      != INVALID_HANDLE) IndicatorRelease(g_atr[i]);
+      if(g_ema_fast[i] != INVALID_HANDLE) IndicatorRelease(g_ema_fast[i]);
+      if(g_ema_mid[i]  != INVALID_HANDLE) IndicatorRelease(g_ema_mid[i]);
+      if(g_ema_slow[i] != INVALID_HANDLE) IndicatorRelease(g_ema_slow[i]);
+   }
+}
+
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   ResetDailyIfNeeded();
+
+   // Protective management is allowed before entry gates: kill switch/daily cap block new risk,
+   // but already-open live trades should still be defended.
+   ManageOpenPositions();
+
+   if(GlobalVariableCheck(KillSwitchGlobalVar) && GlobalVariableGet(KillSwitchGlobalVar) > 0.0)
+   {
+      Comment("HERMES KILL SWITCH ACTIVE - no new trades");
+      return;
+   }
+
+   if(DailyLossLimitHit())
+   {
+      Comment("Daily loss cap hit - no new trades");
+      return;
+   }
+
+   if(CountOpenPositionsByMagic() >= MaxOpenPositions)
+      return;
+
+   if(g_trades_today >= MaxTradesPerDay)
+      return;
+
+   LoadFundamentalGateIfNeeded();
+
+   for(int i = 0; i < ArraySize(g_symbols); i++)
+   {
+      string sym = g_symbols[i];
+      if(!IsNewClosedBar(i, sym))
+         continue;
+
+      EvaluateSymbol(i, sym);
+
+      if(CountOpenPositionsByMagic() >= MaxOpenPositions || g_trades_today >= MaxTradesPerDay)
+         break;
+   }
+}
+
+//+------------------------------------------------------------------+
+bool IsNasdaqSymbol(string sym)
+{
+   return StringFind(sym, "USTECH") >= 0 || StringFind(sym, "NAS") >= 0 || StringFind(sym, "NDX") >= 0;
+}
+
+//+------------------------------------------------------------------+
+double TickVolumeRatio(MqlRates &rates[], int closed_index, int lookback)
+{
+   if(ArraySize(rates) <= closed_index + lookback) return 0.0;
+   double sum = 0.0;
+   int n = 0;
+   for(int i = closed_index + 1; i <= closed_index + lookback; i++)
+   {
+      sum += (double)rates[i].tick_volume;
+      n++;
+   }
+   if(n <= 0 || sum <= 0.0) return 0.0;
+   return (double)rates[closed_index].tick_volume / (sum / n);
+}
+
+//+------------------------------------------------------------------+
+bool NasdaqBreakoutQualified(string sym, MqlRates &rates[], double close1, double prior_high, double prior_low, double atr1, bool is_long)
+{
+   if(!IsNasdaqSymbol(sym))
+      return true;
+   double vol_ratio = TickVolumeRatio(rates, 1, 20);
+   double extension = 0.0;
+   if(is_long)
+      extension = (close1 - prior_high) / atr1;
+   else
+      extension = (prior_low - close1) / atr1;
+   bool ok = vol_ratio >= NasdaqBreakoutMinVolRatio && extension >= NasdaqBreakoutMinAtrExtension;
+   if(!ok)
+      Print(sym, " NASDAQ breakout skipped: volRatio=", DoubleToString(vol_ratio, 2), " extensionATR=", DoubleToString(extension, 2),
+            " minVol=", NasdaqBreakoutMinVolRatio, " minExt=", NasdaqBreakoutMinAtrExtension);
+   return ok;
+}
+
+//+------------------------------------------------------------------+
+datetime ParseCsvUtcTime(string value)
+{
+   StringTrimLeft(value);
+   StringTrimRight(value);
+   StringReplace(value, "T", " ");
+   StringReplace(value, "Z", "");
+   StringReplace(value, "-", ".");
+   int plus = StringFind(value, "+");
+   if(plus >= 0) value = StringSubstr(value, 0, plus);
+   return StringToTime(value);
+}
+
+//+------------------------------------------------------------------+
+bool SymbolTokenMatches(string token_csv, string sym)
+{
+   string tokens = token_csv;
+   StringTrimLeft(tokens);
+   StringTrimRight(tokens);
+   if(tokens == "" || tokens == "*") return true;
+   if(StringFind(tokens, sym) >= 0) return true;
+   if(IsNasdaqSymbol(sym) && (StringFind(tokens, "NAS100") >= 0 || StringFind(tokens, ".USTECHCash") >= 0 || StringFind(tokens, "USTECH") >= 0)) return true;
+   return false;
+}
+
+//+------------------------------------------------------------------+
+bool IsInNewsBlackout(string sym, datetime now)
+{
+   if(!UseNewsBlackoutFile) return false;
+   int h = FileOpen(NewsBlackoutFile, FILE_READ | FILE_CSV | FILE_ANSI, ',');
+   if(h == INVALID_HANDLE)
+      return false;
+
+   bool blocked = false;
+   while(!FileIsEnding(h))
+   {
+      string enabled = FileReadString(h);
+      if(FileIsEnding(h)) break;
+      string start_s = FileReadString(h);
+      string end_s = FileReadString(h);
+      string symbols = FileReadString(h);
+      string event_name = FileReadString(h);
+      string impact = FileReadString(h);
+      string note = FileReadString(h);
+      StringTrimLeft(enabled); StringTrimRight(enabled);
+      if(enabled == "enabled" || enabled == "0" || enabled == "false" || enabled == "FALSE" || enabled == "no")
+         continue;
+      if(!SymbolTokenMatches(symbols, sym))
+         continue;
+      datetime start_t = ParseCsvUtcTime(start_s);
+      datetime end_t = ParseCsvUtcTime(end_s);
+      if(start_t <= 0 || end_t <= 0)
+         continue;
+      if(now >= start_t && now <= end_t)
+      {
+         Print(sym, " US news blackout active: ", event_name, " impact=", impact, " note=", note,
+               " window=", TimeToString(start_t, TIME_DATE|TIME_MINUTES), "-", TimeToString(end_t, TIME_DATE|TIME_MINUTES));
+         blocked = true;
+         break;
+      }
+   }
+   FileClose(h);
+   return blocked;
+}
+
+//+------------------------------------------------------------------+
+void EvaluateSymbol(int idx, string sym)
+{
+   string gate_bias = GateBias(sym);
+   if(gate_bias == "BLOCK")
+   {
+      Print(sym, " blocked by Hermes fundamental gate: ", GateNote(sym));
+      return;
+   }
+   if(IsInNewsBlackout(sym, TimeCurrent()))
+   {
+      Print(sym, " blocked by Hermes US news blackout window");
+      return;
+   }
+
+   MqlRates rates[];
+   ArraySetAsSeries(rates, true);
+   int need = MathMax(EMASlow + 20, LookbackBreakoutBars + 20);
+   int copied = CopyRates(sym, SignalTimeframe, 0, need, rates);
+   if(copied < need / 2)
+   {
+      Print(sym, " insufficient rates copied=", copied);
+      return;
+   }
+
+   // Use closed bar at index 1.
+   double atr[], ema_fast[], ema_mid[], ema_slow[];
+   ArraySetAsSeries(atr, true);
+   ArraySetAsSeries(ema_fast, true);
+   ArraySetAsSeries(ema_mid, true);
+   ArraySetAsSeries(ema_slow, true);
+
+   if(CopyBuffer(g_atr[idx], 0, 0, 5, atr) < 3) return;
+   if(CopyBuffer(g_ema_fast[idx], 0, 0, 5, ema_fast) < 3) return;
+   if(CopyBuffer(g_ema_mid[idx], 0, 0, 5, ema_mid) < 3) return;
+   if(CopyBuffer(g_ema_slow[idx], 0, 0, 5, ema_slow) < 3) return;
+
+   double close1 = rates[1].close;
+   double high1  = rates[1].high;
+   double low1   = rates[1].low;
+   double atr1   = atr[1];
+   if(atr1 <= 0.0) return;
+
+   double vwap1 = DailyVWAP(sym, rates, 1);
+   if(vwap1 <= 0.0) return;
+
+   double ask = SymbolInfoDouble(sym, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(sym, SYMBOL_BID);
+   double point = SymbolInfoDouble(sym, SYMBOL_POINT);
+   double spread = ask - bid;
+   if(point <= 0.0 || spread <= 0.0) return;
+   if(spread > atr1 * MaxSpreadAtrFraction)
+   {
+      Print(sym, " skipped: spread too wide. spread=", spread, " atr=", atr1);
+      return;
+   }
+
+   double prior_high = PriorHigh(rates, 2, LookbackBreakoutBars);
+   double prior_low  = PriorLow(rates, 2, LookbackBreakoutBars);
+
+   // Module A: trend VWAP reclaim/pullback long.
+   bool longs_allowed = (gate_bias != "SHORT_ONLY");
+   bool shorts_allowed = (gate_bias != "LONG_ONLY");
+
+   // Module A: trend VWAP reclaim/pullback long.
+   bool trend_long = close1 > ema_mid[1] && ema_mid[1] > ema_slow[1] && low1 <= vwap1 && close1 >= vwap1;
+   if(trend_long && longs_allowed)
+   {
+      double entry = ask;
+      double stop  = MathMin(low1, vwap1) - 0.20 * atr1;
+      double target = entry + MinRewardRisk * (entry - stop);
+      TrySignal(sym, ORDER_TYPE_BUY, "vwap_trend_pullback", entry, stop, target, atr1, vwap1, prior_high, prior_low);
+      return;
+   }
+
+   // Module B: 24h breakout long.
+   bool breakout_long = close1 > prior_high && prior_high > 0.0 && NasdaqBreakoutQualified(sym, rates, close1, prior_high, prior_low, atr1, true);
+   if(breakout_long && longs_allowed)
+   {
+      double entry = ask;
+      double stop  = prior_high - 0.25 * atr1;
+      double target = entry + 2.0 * (entry - stop);
+      TrySignal(sym, ORDER_TYPE_BUY, "range_breakout_volume", entry, stop, target, atr1, vwap1, prior_high, prior_low);
+      return;
+   }
+
+   // Module C: trend VWAP rejection short.
+   bool trend_short = close1 < ema_mid[1] && ema_mid[1] < ema_slow[1] && high1 >= vwap1 && close1 <= vwap1;
+   if(trend_short && shorts_allowed)
+   {
+      double entry = bid;
+      double stop  = MathMax(high1, vwap1) + 0.20 * atr1;
+      double target = entry - MinRewardRisk * (stop - entry);
+      TrySignal(sym, ORDER_TYPE_SELL, "vwap_trend_rejection", entry, stop, target, atr1, vwap1, prior_high, prior_low);
+      return;
+   }
+
+   // Module D: 24h breakdown short.
+   bool breakdown_short = close1 < prior_low && prior_low > 0.0 && NasdaqBreakoutQualified(sym, rates, close1, prior_high, prior_low, atr1, false);
+   if(breakdown_short && shorts_allowed)
+   {
+      double entry = bid;
+      double stop  = prior_low + 0.25 * atr1;
+      double target = entry - 2.0 * (stop - entry);
+      TrySignal(sym, ORDER_TYPE_SELL, "range_breakdown_volume", entry, stop, target, atr1, vwap1, prior_high, prior_low);
+      return;
+   }
+
+   Print(sym, " no setup on closed bar. close=", close1, " vwap=", vwap1, " priorH=", prior_high, " priorL=", prior_low);
+}
+
+//+------------------------------------------------------------------+
+void TrySignal(string sym, ENUM_ORDER_TYPE order_type, string module, double entry, double stop, double target,
+               double atr, double vwap, double prior_high, double prior_low)
+{
+   if(order_type == ORDER_TYPE_BUY && !(entry > stop && target > entry)) return;
+   if(order_type == ORDER_TYPE_SELL && !(entry < stop && target < entry)) return;
+
+   double rr = 0.0;
+   if(order_type == ORDER_TYPE_BUY)
+      rr = (target - entry) / (entry - stop);
+   else
+      rr = (entry - target) / (stop - entry);
+   if(rr < MinRewardRisk) return;
+
+   double volume = CalcRiskVolume(sym, entry, stop) * GateRiskMultiplier(sym);
+   if(volume <= 0.0)
+   {
+      Print(sym, " signal but invalid volume. module=", module, " entry=", entry, " stop=", stop);
+      return;
+   }
+
+   string side = (order_type == ORDER_TYPE_BUY ? "BUY" : "SELL");
+   string msg = StringFormat("HERMES SIGNAL %s %s %s vol=%.2f entry=%.5f stop=%.5f target=%.5f RR=%.2f risk=%.2f%% atr=%.5f vwap=%.5f priorH=%.5f priorL=%.5f live=%s",
+                             sym, module, side, volume, entry, stop, target, rr, RiskPerTradePct, atr, vwap, prior_high, prior_low,
+                             EnableLiveTrading ? "true" : "false");
+   Print(msg);
+   Alert(msg);
+
+   if(!EnableLiveTrading)
+      return;
+
+   bool ok = false;
+   if(order_type == ORDER_TYPE_BUY)
+      ok = trade.Buy(volume, sym, 0.0, stop, target, "Hermes " + module);
+   else
+      ok = trade.Sell(volume, sym, 0.0, stop, target, "Hermes " + module);
+
+   if(ok)
+   {
+      g_trades_today++;
+      StoreInitialRiskForPosition(sym, entry, stop);
+      Print("ORDER PLACED: ", msg, " ticket=", trade.ResultOrder());
+   }
+   else
+   {
+      Print("ORDER FAILED: ", msg, " retcode=", trade.ResultRetcode(), " desc=", trade.ResultRetcodeDescription());
+   }
+}
+
+//+------------------------------------------------------------------+
+double CalcRiskVolume(string sym, double entry, double stop)
+{
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   double risk_money = equity * RiskPerTradePct / 100.0;
+   double tick_size = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_SIZE);
+   double tick_value = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_VALUE);
+   double vol_min = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
+   double vol_max = SymbolInfoDouble(sym, SYMBOL_VOLUME_MAX);
+   double vol_step = SymbolInfoDouble(sym, SYMBOL_VOLUME_STEP);
+
+   double stop_dist = MathAbs(entry - stop);
+   if(risk_money <= 0.0 || stop_dist <= 0.0 || tick_size <= 0.0 || tick_value <= 0.0 || vol_step <= 0.0)
+      return 0.0;
+
+   double loss_per_lot = (stop_dist / tick_size) * tick_value;
+   if(loss_per_lot <= 0.0) return 0.0;
+
+   double raw = risk_money / loss_per_lot;
+   double stepped = MathFloor(raw / vol_step) * vol_step;
+   if(stepped < vol_min) stepped = vol_min;
+   if(stepped > vol_max) stepped = vol_max;
+
+   int digits = 2;
+   if(vol_step < 0.01) digits = 3;
+   if(vol_step < 0.001) digits = 4;
+   return NormalizeDouble(stepped, digits);
+}
+
+//+------------------------------------------------------------------+
+bool IsNewClosedBar(int idx, string sym)
+{
+   datetime t = iTime(sym, SignalTimeframe, 1);
+   if(t <= 0) return false;
+   if(g_last_bar_time[idx] == t) return false;
+   g_last_bar_time[idx] = t;
+   return true;
+}
+
+//+------------------------------------------------------------------+
+void LoadFundamentalGateIfNeeded()
+{
+   if(!UseFundamentalGateFile) return;
+   datetime now = TimeCurrent();
+   if(g_last_gate_load > 0 && (now - g_last_gate_load) < GateRefreshSeconds) return;
+   g_last_gate_load = now;
+
+   ArrayResize(g_gate_symbols, 0);
+   ArrayResize(g_gate_bias, 0);
+   ArrayResize(g_gate_risk_mult, 0);
+   ArrayResize(g_gate_notes, 0);
+
+   int h = FileOpen(FundamentalGateFile, FILE_READ | FILE_CSV | FILE_ANSI, ',');
+   if(h == INVALID_HANDLE)
+   {
+      // Missing file means neutral gate.
+      return;
+   }
+
+   while(!FileIsEnding(h))
+   {
+      string sym = FileReadString(h);
+      if(FileIsEnding(h)) break;
+      string bias = FileReadString(h);
+      string mult_s = FileReadString(h);
+      string note = FileReadString(h);
+      StringTrimLeft(sym); StringTrimRight(sym);
+      StringTrimLeft(bias); StringTrimRight(bias);
+      if(sym == "" || sym == "symbol") continue;
+      StringToUpper(bias);
+      double mult = StringToDouble(mult_s);
+      if(mult < 0.0) mult = 0.0;
+      if(mult > 1.0) mult = 1.0;
+      int n = ArraySize(g_gate_symbols);
+      ArrayResize(g_gate_symbols, n + 1);
+      ArrayResize(g_gate_bias, n + 1);
+      ArrayResize(g_gate_risk_mult, n + 1);
+      ArrayResize(g_gate_notes, n + 1);
+      g_gate_symbols[n] = sym;
+      g_gate_bias[n] = bias;
+      g_gate_risk_mult[n] = mult;
+      g_gate_notes[n] = note;
+   }
+   FileClose(h);
+   Print("Loaded Hermes fundamental gate rows=", ArraySize(g_gate_symbols), " from ", FundamentalGateFile);
+}
+
+//+------------------------------------------------------------------+
+int GateIndex(string sym)
+{
+   for(int i = 0; i < ArraySize(g_gate_symbols); i++)
+      if(g_gate_symbols[i] == sym || g_gate_symbols[i] == "*")
+         return i;
+   return -1;
+}
+
+//+------------------------------------------------------------------+
+string GateBias(string sym)
+{
+   int i = GateIndex(sym);
+   if(i < 0) return "ALL";
+   if(g_gate_risk_mult[i] <= 0.0) return "BLOCK";
+   if(g_gate_bias[i] == "BLOCK" || g_gate_bias[i] == "LONG_ONLY" || g_gate_bias[i] == "SHORT_ONLY")
+      return g_gate_bias[i];
+   return "ALL";
+}
+
+//+------------------------------------------------------------------+
+double GateRiskMultiplier(string sym)
+{
+   int i = GateIndex(sym);
+   if(i < 0) return 1.0;
+   return g_gate_risk_mult[i];
+}
+
+//+------------------------------------------------------------------+
+string GateNote(string sym)
+{
+   int i = GateIndex(sym);
+   if(i < 0) return "";
+   return g_gate_notes[i];
+}
+
+//+------------------------------------------------------------------+
+double DailyVWAP(string sym, MqlRates &rates[], int closed_index)
+{
+   datetime bar_time = rates[closed_index].time;
+   MqlDateTime dt;
+   TimeToStruct(bar_time, dt);
+   double pv = 0.0;
+   double vv = 0.0;
+   for(int i = closed_index; i < ArraySize(rates); i++)
+   {
+      MqlDateTime rdt;
+      TimeToStruct(rates[i].time, rdt);
+      if(rdt.year != dt.year || rdt.mon != dt.mon || rdt.day != dt.day)
+         break;
+      double typical = (rates[i].high + rates[i].low + rates[i].close) / 3.0;
+      double vol = (double)rates[i].tick_volume;
+      if(vol <= 0.0) vol = 1.0;
+      pv += typical * vol;
+      vv += vol;
+   }
+   if(vv <= 0.0) return 0.0;
+   return pv / vv;
+}
+
+//+------------------------------------------------------------------+
+double PriorHigh(MqlRates &rates[], int start, int count)
+{
+   double h = -DBL_MAX;
+   int max_i = MathMin(ArraySize(rates) - 1, start + count - 1);
+   for(int i = start; i <= max_i; i++)
+      if(rates[i].high > h) h = rates[i].high;
+   return h == -DBL_MAX ? 0.0 : h;
+}
+
+//+------------------------------------------------------------------+
+double PriorLow(MqlRates &rates[], int start, int count)
+{
+   double l = DBL_MAX;
+   int max_i = MathMin(ArraySize(rates) - 1, start + count - 1);
+   for(int i = start; i <= max_i; i++)
+      if(rates[i].low < l) l = rates[i].low;
+   return l == DBL_MAX ? 0.0 : l;
+}
+
+//+------------------------------------------------------------------+
+string InitialRiskGlobalName(ulong ticket)
+{
+   return "HERMES_INIT_R_" + IntegerToString((long)ticket);
+}
+
+//+------------------------------------------------------------------+
+void StoreInitialRiskForPosition(string sym, double entry, double stop)
+{
+   // MT5 may fill at market. Store the original stop distance per position ticket so
+   // later breakeven/trailing logic is based on the planned risk, not the moved stop.
+   if(!PositionSelect(sym)) return;
+   if((ulong)PositionGetInteger(POSITION_MAGIC) != MagicNumber) return;
+   ulong ticket = (ulong)PositionGetInteger(POSITION_TICKET);
+   double initial_risk = MathAbs(entry - stop);
+   if(ticket > 0 && initial_risk > 0.0)
+      GlobalVariableSet(InitialRiskGlobalName(ticket), initial_risk);
+}
+
+//+------------------------------------------------------------------+
+double InitialRiskForPosition(ulong ticket, double entry, double stop, double target)
+{
+   string name = InitialRiskGlobalName(ticket);
+   if(GlobalVariableCheck(name))
+   {
+      double stored = GlobalVariableGet(name);
+      if(stored > 0.0) return stored;
+   }
+
+   // Fallback for positions opened before this version: infer from the current stop.
+   // If the stop was already moved, use target/min RR as a rough conservative proxy.
+   double r_from_stop = MathAbs(entry - stop);
+   double r_from_target = 0.0;
+   if(target > 0.0 && MinRewardRisk > 0.0)
+      r_from_target = MathAbs(target - entry) / MinRewardRisk;
+   double inferred = MathMax(r_from_stop, r_from_target);
+   if(inferred > 0.0)
+      GlobalVariableSet(name, inferred);
+   return inferred;
+}
+
+//+------------------------------------------------------------------+
+int SymbolIndex(string sym)
+{
+   for(int i = 0; i < ArraySize(g_symbols); i++)
+      if(g_symbols[i] == sym)
+         return i;
+   return -1;
+}
+
+//+------------------------------------------------------------------+
+bool StopImproves(ENUM_POSITION_TYPE type, double current_sl, double proposed_sl)
+{
+   if(proposed_sl <= 0.0) return false;
+   if(type == POSITION_TYPE_BUY)
+      return current_sl <= 0.0 || proposed_sl > current_sl;
+   return current_sl <= 0.0 || proposed_sl < current_sl;
+}
+
+//+------------------------------------------------------------------+
+void ManageOpenPositions()
+{
+   if(!EnableLiveTrading || !ManageStopsWhenLive)
+      return;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(!PositionSelectByTicket(ticket)) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != MagicNumber) continue;
+
+      string sym = PositionGetString(POSITION_SYMBOL);
+      ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      double entry = PositionGetDouble(POSITION_PRICE_OPEN);
+      double sl = PositionGetDouble(POSITION_SL);
+      double tp = PositionGetDouble(POSITION_TP);
+      double point = SymbolInfoDouble(sym, SYMBOL_POINT);
+      double bid = SymbolInfoDouble(sym, SYMBOL_BID);
+      double ask = SymbolInfoDouble(sym, SYMBOL_ASK);
+      if(point <= 0.0 || bid <= 0.0 || ask <= 0.0) continue;
+
+      double initial_risk = InitialRiskForPosition(ticket, entry, sl, tp);
+      if(initial_risk <= 0.0) continue;
+
+      double price = (type == POSITION_TYPE_BUY ? bid : ask);
+      double open_r = (type == POSITION_TYPE_BUY ? (price - entry) : (entry - price)) / initial_risk;
+      double proposed_sl = sl;
+      string reason = "";
+
+      if(open_r >= BreakevenTriggerR)
+      {
+         double spread = MathAbs(ask - bid);
+         double be_buffer = spread + BreakevenBufferPoints * point;
+         double be_sl = (type == POSITION_TYPE_BUY ? entry + be_buffer : entry - be_buffer);
+         if(StopImproves(type, proposed_sl, be_sl))
+         {
+            proposed_sl = be_sl;
+            reason = "+1R breakeven";
+         }
+      }
+
+      if(open_r >= StructureTrailTriggerR)
+      {
+         MqlRates rates[];
+         ArraySetAsSeries(rates, true);
+         int copied = CopyRates(sym, SignalTimeframe, 1, MathMax(StructureTrailBars, 2), rates);
+         int sidx = SymbolIndex(sym);
+         double atr_val = 0.0;
+         if(sidx >= 0)
+         {
+            double atr_buf[];
+            ArraySetAsSeries(atr_buf, true);
+            if(CopyBuffer(g_atr[sidx], 0, 1, 2, atr_buf) >= 1)
+               atr_val = atr_buf[0];
+         }
+
+         if(copied >= 2 && atr_val > 0.0)
+         {
+            double struct_sl = 0.0;
+            if(type == POSITION_TYPE_BUY)
+            {
+               double swing_low = DBL_MAX;
+               for(int j = 0; j < copied; j++)
+                  if(rates[j].low < swing_low) swing_low = rates[j].low;
+               struct_sl = swing_low - StructureTrailAtrBuffer * atr_val;
+               if(struct_sl > entry && struct_sl < bid && StopImproves(type, proposed_sl, struct_sl))
+               {
+                  proposed_sl = struct_sl;
+                  reason = "+1.5R structure trail";
+               }
+            }
+            else
+            {
+               double swing_high = -DBL_MAX;
+               for(int j = 0; j < copied; j++)
+                  if(rates[j].high > swing_high) swing_high = rates[j].high;
+               struct_sl = swing_high + StructureTrailAtrBuffer * atr_val;
+               if(struct_sl < entry && struct_sl > ask && StopImproves(type, proposed_sl, struct_sl))
+               {
+                  proposed_sl = struct_sl;
+                  reason = "+1.5R structure trail";
+               }
+            }
+         }
+      }
+
+      if(StopImproves(type, sl, proposed_sl))
+      {
+         bool ok = trade.PositionModify(ticket, proposed_sl, tp);
+         if(ok)
+            Print("PROTECTIVE STOP UPDATED ", sym, " ticket=", ticket, " reason=", reason, " openR=", DoubleToString(open_r, 2), " newSL=", DoubleToString(proposed_sl, (int)SymbolInfoInteger(sym, SYMBOL_DIGITS)));
+         else
+            Print("PROTECTIVE STOP UPDATE FAILED ", sym, " ticket=", ticket, " retcode=", trade.ResultRetcode(), " desc=", trade.ResultRetcodeDescription());
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+void ResetDailyIfNeeded()
+{
+   datetime now = TimeCurrent();
+   MqlDateTime dt;
+   TimeToStruct(now, dt);
+   dt.hour = 0; dt.min = 0; dt.sec = 0;
+   datetime today = StructToTime(dt);
+
+   if(g_day_start != today)
+   {
+      g_day_start = today;
+      g_day_start_equity = AccountInfoDouble(ACCOUNT_EQUITY);
+      g_trades_today = 0;
+      Print("New trading day. Start equity=", g_day_start_equity);
+   }
+}
+
+//+------------------------------------------------------------------+
+bool DailyLossLimitHit()
+{
+   if(g_day_start_equity <= 0.0) return false;
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   double dd_pct = (g_day_start_equity - equity) / g_day_start_equity * 100.0;
+   return dd_pct >= MaxDailyLossPct;
+}
+
+//+------------------------------------------------------------------+
+int CountOpenPositionsByMagic()
+{
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(!PositionSelectByTicket(ticket)) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+         count++;
+   }
+   return count;
+}
+//+------------------------------------------------------------------+
+

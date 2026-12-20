@@ -1,0 +1,1207 @@
+//! Pure-Rust implementation of the KeyMint crypto traits.
+//!
+//! This backend mirrors the algorithm surface of AOSP `kmr-crypto-boring` without
+//! depending on BoringSSL or a host C library.
+
+use aes::cipher::typenum::Unsigned;
+use aes::cipher::{
+    block_padding::NoPadding, block_padding::Pkcs7, Array, BlockCipherEncrypt, BlockModeDecrypt,
+    BlockModeEncrypt, BlockSizeUser, KeyInit as CipherKeyInit, KeyIvInit, StreamCipher,
+};
+use aes_gcm::{aead::AeadInOut, AesGcm, TagSize};
+use kmr_common::{
+    crypto,
+    crypto::{ConstTimeEq, OpaqueOr, Rng},
+    explicit, km_err,
+};
+use kmr_wire::keymint::Digest;
+use subtle::ConstantTimeEq as _;
+use typenum::{U12, U13, U14, U15, U16};
+
+type Hmac<D> = hmac::Hmac<D>;
+use cmac::block_api::CmacCipher;
+use digest::Mac as _;
+use hmac::EagerHash;
+
+pub struct RustRng;
+
+impl Rng for RustRng {
+    fn add_entropy(&mut self, data: &[u8]) {
+        // getrandom does not expose a global reseeding pool. Feeding OS entropy into a
+        // userspace CSPRNG here would add a second RNG design for no strength benefit.
+        let _ = data;
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        getrandom::fill(dest)
+            .map_err(|e| km_err!(UnknownError, "getrandom failed: {e:?}"))
+            .expect("OS CSPRNG must not fail");
+    }
+}
+
+struct KmrRng<'a> {
+    inner: &'a mut dyn Rng,
+}
+
+impl<'a> KmrRng<'a> {
+    fn new(inner: &'a mut dyn Rng) -> Self {
+        Self { inner }
+    }
+}
+
+impl rand_core::TryRng for KmrRng<'_> {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.inner.next_u64() as u32)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.inner.next_u64())
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        self.inner.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for KmrRng<'_> {}
+
+pub struct RustEq;
+
+impl ConstTimeEq for RustEq {
+    fn eq(&self, left: &[u8], right: &[u8]) -> bool {
+        left.ct_eq(right).into()
+    }
+}
+
+fn crypt_error<E: core::fmt::Debug>(context: &'static str, error: E) -> kmr_common::Error {
+    km_err!(UnknownError, "{context}: {error:?}")
+}
+
+fn aes_key_bytes(key: &crypto::aes::Key) -> &[u8] {
+    match key {
+        crypto::aes::Key::Aes128(key) => key,
+        crypto::aes::Key::Aes192(key) => key,
+        crypto::aes::Key::Aes256(key) => key,
+    }
+}
+
+enum BufferedCipher {
+    Aes {
+        key: crypto::aes::Key,
+        mode: crypto::aes::CipherMode,
+        dir: crypto::SymmetricOperation,
+        input: Vec<u8>,
+    },
+    Des {
+        key: crypto::des::Key,
+        mode: crypto::des::Mode,
+        dir: crypto::SymmetricOperation,
+        input: Vec<u8>,
+    },
+}
+
+struct GcmOperation {
+    key: crypto::aes::Key,
+    mode: crypto::aes::GcmMode,
+    dir: crypto::SymmetricOperation,
+    input: Vec<u8>,
+    aad: Vec<u8>,
+}
+
+impl BufferedCipher {
+    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, kmr_common::Error> {
+        match self {
+            Self::Aes { input, .. } | Self::Des { input, .. } => {
+                input.extend_from_slice(data);
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn finish(self: Box<Self>) -> Result<Vec<u8>, kmr_common::Error> {
+        match *self {
+            Self::Aes {
+                key,
+                mode,
+                dir,
+                input,
+            } => finish_aes(&key, mode, dir, input),
+            Self::Des {
+                key,
+                mode,
+                dir,
+                input,
+            } => finish_des(&key, mode, dir, input),
+        }
+    }
+}
+
+fn finish_aes(
+    key: &crypto::aes::Key,
+    mode: crypto::aes::CipherMode,
+    dir: crypto::SymmetricOperation,
+    mut input: Vec<u8>,
+) -> Result<Vec<u8>, kmr_common::Error> {
+    use kmr_common::crypto::aes::CipherMode::*;
+
+    macro_rules! aes_variant {
+        ($key:expr, $block:ty) => {{
+            type Enc = ecb::Encryptor<$block>;
+            type Dec = ecb::Decryptor<$block>;
+            type CbcEnc = cbc::Encryptor<$block>;
+            type CbcDec = cbc::Decryptor<$block>;
+            type CtrMode = ctr::Ctr128BE<$block>;
+            match mode {
+                EcbNoPadding => match dir {
+                    crypto::SymmetricOperation::Encrypt => {
+                        Enc::new(&(*$key).into()).encrypt_padded_vec::<NoPadding>(&input)
+                    }
+                    crypto::SymmetricOperation::Decrypt => Dec::new(&(*$key).into())
+                        .decrypt_padded_vec::<NoPadding>(&input)
+                        .map_err(|e| crypt_error("AES-ECB decrypt failed", e))?,
+                },
+                EcbPkcs7Padding => match dir {
+                    crypto::SymmetricOperation::Encrypt => {
+                        Enc::new(&(*$key).into()).encrypt_padded_vec::<Pkcs7>(&input)
+                    }
+                    crypto::SymmetricOperation::Decrypt => Dec::new(&(*$key).into())
+                        .decrypt_padded_vec::<Pkcs7>(&input)
+                        .map_err(|e| crypt_error("AES-ECB decrypt failed", e))?,
+                },
+                CbcNoPadding { nonce } => match dir {
+                    crypto::SymmetricOperation::Encrypt => {
+                        CbcEnc::new(&(*$key).into(), &nonce.into())
+                            .encrypt_padded_vec::<NoPadding>(&input)
+                    }
+                    crypto::SymmetricOperation::Decrypt => {
+                        CbcDec::new(&(*$key).into(), &nonce.into())
+                            .decrypt_padded_vec::<NoPadding>(&input)
+                            .map_err(|e| crypt_error("AES-CBC decrypt failed", e))?
+                    }
+                },
+                CbcPkcs7Padding { nonce } => match dir {
+                    crypto::SymmetricOperation::Encrypt => {
+                        CbcEnc::new(&(*$key).into(), &nonce.into())
+                            .encrypt_padded_vec::<Pkcs7>(&input)
+                    }
+                    crypto::SymmetricOperation::Decrypt => {
+                        CbcDec::new(&(*$key).into(), &nonce.into())
+                            .decrypt_padded_vec::<Pkcs7>(&input)
+                            .map_err(|e| crypt_error("AES-CBC decrypt failed", e))?
+                    }
+                },
+                Ctr { nonce } => {
+                    let mut cipher = CtrMode::new(&(*$key).into(), &nonce.into());
+                    cipher.apply_keystream(&mut input);
+                    input
+                }
+            }
+        }};
+    }
+
+    Ok(match key {
+        crypto::aes::Key::Aes128(key) => aes_variant!(key, aes::Aes128),
+        crypto::aes::Key::Aes192(key) => aes_variant!(key, aes::Aes192),
+        crypto::aes::Key::Aes256(key) => aes_variant!(key, aes::Aes256),
+    })
+}
+
+fn finish_des(
+    key: &crypto::des::Key,
+    mode: crypto::des::Mode,
+    dir: crypto::SymmetricOperation,
+    input: Vec<u8>,
+) -> Result<Vec<u8>, kmr_common::Error> {
+    type Enc = ecb::Encryptor<des::TdesEde3>;
+    type Dec = ecb::Decryptor<des::TdesEde3>;
+    type CbcEnc = cbc::Encryptor<des::TdesEde3>;
+    type CbcDec = cbc::Decryptor<des::TdesEde3>;
+    use kmr_common::crypto::des::Mode::*;
+    let key = Array::from_slice(&key.0);
+    Ok(match mode {
+        EcbNoPadding => match dir {
+            crypto::SymmetricOperation::Encrypt => {
+                Enc::new(key).encrypt_padded_vec::<NoPadding>(&input)
+            }
+            crypto::SymmetricOperation::Decrypt => Dec::new(key)
+                .decrypt_padded_vec::<NoPadding>(&input)
+                .map_err(|e| crypt_error("3DES-ECB decrypt failed", e))?,
+        },
+        EcbPkcs7Padding => match dir {
+            crypto::SymmetricOperation::Encrypt => {
+                Enc::new(key).encrypt_padded_vec::<Pkcs7>(&input)
+            }
+            crypto::SymmetricOperation::Decrypt => Dec::new(key)
+                .decrypt_padded_vec::<Pkcs7>(&input)
+                .map_err(|e| crypt_error("3DES-ECB decrypt failed", e))?,
+        },
+        CbcNoPadding { nonce } => match dir {
+            crypto::SymmetricOperation::Encrypt => {
+                CbcEnc::new(key, &Array::from_slice(&nonce)).encrypt_padded_vec::<NoPadding>(&input)
+            }
+            crypto::SymmetricOperation::Decrypt => CbcDec::new(key, &Array::from_slice(&nonce))
+                .decrypt_padded_vec::<NoPadding>(&input)
+                .map_err(|e| crypt_error("3DES-CBC decrypt failed", e))?,
+        },
+        CbcPkcs7Padding { nonce } => match dir {
+            crypto::SymmetricOperation::Encrypt => {
+                CbcEnc::new(key, &Array::from_slice(&nonce)).encrypt_padded_vec::<Pkcs7>(&input)
+            }
+            crypto::SymmetricOperation::Decrypt => CbcDec::new(key, &Array::from_slice(&nonce))
+                .decrypt_padded_vec::<Pkcs7>(&input)
+                .map_err(|e| crypt_error("3DES-CBC decrypt failed", e))?,
+        },
+    })
+}
+
+pub struct RustAes;
+
+impl crypto::Aes for RustAes {
+    fn begin(
+        &self,
+        key: OpaqueOr<crypto::aes::Key>,
+        mode: crypto::aes::CipherMode,
+        dir: crypto::SymmetricOperation,
+    ) -> Result<Box<dyn crypto::EmittingOperation>, kmr_common::Error> {
+        Ok(Box::new(BufferedCipher::Aes {
+            key: explicit!(key)?,
+            mode,
+            dir,
+            input: Vec::new(),
+        }))
+    }
+
+    fn begin_aead(
+        &self,
+        key: OpaqueOr<crypto::aes::Key>,
+        mode: crypto::aes::GcmMode,
+        dir: crypto::SymmetricOperation,
+    ) -> Result<Box<dyn crypto::AadOperation>, kmr_common::Error> {
+        Ok(Box::new(GcmOperation {
+            key: explicit!(key)?,
+            mode,
+            dir,
+            input: Vec::new(),
+            aad: Vec::new(),
+        }))
+    }
+}
+
+pub struct RustDes;
+
+impl crypto::Des for RustDes {
+    fn begin(
+        &self,
+        key: OpaqueOr<crypto::des::Key>,
+        mode: crypto::des::Mode,
+        dir: crypto::SymmetricOperation,
+    ) -> Result<Box<dyn crypto::EmittingOperation>, kmr_common::Error> {
+        Ok(Box::new(BufferedCipher::Des {
+            key: explicit!(key)?,
+            mode,
+            dir,
+            input: Vec::new(),
+        }))
+    }
+}
+
+impl crypto::EmittingOperation for BufferedCipher {
+    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, kmr_common::Error> {
+        BufferedCipher::update(self, data)
+    }
+
+    fn finish(self: Box<Self>) -> Result<Vec<u8>, kmr_common::Error> {
+        BufferedCipher::finish(self)
+    }
+}
+
+impl crypto::EmittingOperation for GcmOperation {
+    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, kmr_common::Error> {
+        self.input.extend_from_slice(data);
+        Ok(Vec::new())
+    }
+
+    fn finish(self: Box<Self>) -> Result<Vec<u8>, kmr_common::Error> {
+        finish_gcm(self.key, self.mode, self.dir, self.input, self.aad)
+    }
+}
+
+impl crypto::AadOperation for GcmOperation {
+    fn update_aad(&mut self, aad: &[u8]) -> Result<(), kmr_common::Error> {
+        self.aad.extend_from_slice(aad);
+        Ok(())
+    }
+}
+
+fn finish_gcm(
+    key: crypto::aes::Key,
+    mode: crypto::aes::GcmMode,
+    dir: crypto::SymmetricOperation,
+    mut input: Vec<u8>,
+    aad: Vec<u8>,
+) -> Result<Vec<u8>, kmr_common::Error> {
+    fn encrypt<
+        B: BlockSizeUser<BlockSize = typenum::U16> + BlockCipherEncrypt + CipherKeyInit,
+        N: TagSize + Unsigned,
+    >(
+        key: &[u8],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        input: &mut Vec<u8>,
+    ) -> Result<Vec<u8>, kmr_common::Error> {
+        type Aead<B, N> = AesGcm<B, U12, N>;
+        let cipher = <Aead<B, N> as CipherKeyInit>::new(&Array::from_slice(key));
+        let tag = cipher
+            .encrypt_inout_detached(Array::from_slice(nonce), aad, input.as_mut_slice().into())
+            .map_err(|e| crypt_error("AES-GCM encrypt failed", e))?;
+        input.extend_from_slice(tag.as_slice());
+        Ok(core::mem::take(input))
+    }
+
+    fn decrypt<
+        B: BlockSizeUser<BlockSize = typenum::U16> + BlockCipherEncrypt + CipherKeyInit,
+        N: TagSize + Unsigned,
+    >(
+        key: &[u8],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        mut input: Vec<u8>,
+    ) -> Result<Vec<u8>, kmr_common::Error> {
+        type Aead<B, N> = AesGcm<B, U12, N>;
+        if input.len() < N::to_usize() {
+            return Err(km_err!(InvalidTag, "AES-GCM input shorter than tag"));
+        }
+        let split = input.len() - N::to_usize();
+        let tag = input.split_off(split);
+        let cipher = <Aead<B, N> as CipherKeyInit>::new(&Array::from_slice(key));
+        cipher
+            .decrypt_inout_detached(
+                Array::from_slice(nonce),
+                aad,
+                input.as_mut_slice().into(),
+                Array::from_slice(&tag),
+            )
+            .map_err(|_| km_err!(VerificationFailed, "AES-GCM authentication failed"))?;
+        Ok(input)
+    }
+
+    let (nonce, tag_len) = match mode {
+        crypto::aes::GcmMode::GcmTag12 { nonce } => (nonce, 12),
+        crypto::aes::GcmMode::GcmTag13 { nonce } => (nonce, 13),
+        crypto::aes::GcmMode::GcmTag14 { nonce } => (nonce, 14),
+        crypto::aes::GcmMode::GcmTag15 { nonce } => (nonce, 15),
+        crypto::aes::GcmMode::GcmTag16 { nonce } => (nonce, 16),
+    };
+    let key = aes_key_bytes(&key);
+    macro_rules! dispatch_tag {
+        ($block:ty) => {
+            match tag_len {
+                12 => match dir {
+                    crypto::SymmetricOperation::Encrypt => {
+                        encrypt::<$block, U12>(key, &nonce, &aad, &mut input)
+                    }
+                    crypto::SymmetricOperation::Decrypt => {
+                        decrypt::<$block, U12>(key, &nonce, &aad, input)
+                    }
+                },
+                13 => match dir {
+                    crypto::SymmetricOperation::Encrypt => {
+                        encrypt::<$block, U13>(key, &nonce, &aad, &mut input)
+                    }
+                    crypto::SymmetricOperation::Decrypt => {
+                        decrypt::<$block, U13>(key, &nonce, &aad, input)
+                    }
+                },
+                14 => match dir {
+                    crypto::SymmetricOperation::Encrypt => {
+                        encrypt::<$block, U14>(key, &nonce, &aad, &mut input)
+                    }
+                    crypto::SymmetricOperation::Decrypt => {
+                        decrypt::<$block, U14>(key, &nonce, &aad, input)
+                    }
+                },
+                15 => match dir {
+                    crypto::SymmetricOperation::Encrypt => {
+                        encrypt::<$block, U15>(key, &nonce, &aad, &mut input)
+                    }
+                    crypto::SymmetricOperation::Decrypt => {
+                        decrypt::<$block, U15>(key, &nonce, &aad, input)
+                    }
+                },
+                _ => match dir {
+                    crypto::SymmetricOperation::Encrypt => {
+                        encrypt::<$block, U16>(key, &nonce, &aad, &mut input)
+                    }
+                    crypto::SymmetricOperation::Decrypt => {
+                        decrypt::<$block, U16>(key, &nonce, &aad, input)
+                    }
+                },
+            }
+        };
+    }
+
+    match key.len() {
+        16 => dispatch_tag!(aes::Aes128),
+        24 => dispatch_tag!(aes::Aes192),
+        32 => dispatch_tag!(aes::Aes256),
+        _ => Err(km_err!(UnsupportedKeySize, "invalid AES key size")),
+    }
+}
+
+enum HmacState {
+    Md5(Hmac<md5::Md5>),
+    Sha1(Hmac<sha1::Sha1>),
+    Sha224(Hmac<sha2::Sha224>),
+    Sha256(Hmac<sha2::Sha256>),
+    Sha384(Hmac<sha2::Sha384>),
+    Sha512(Hmac<sha2::Sha512>),
+}
+
+impl HmacState {
+    fn new(key: &[u8], digest: Digest) -> Result<Self, kmr_common::Error> {
+        fn init<D: EagerHash>(key: &[u8]) -> Result<Hmac<D>, kmr_common::Error> {
+            Hmac::<D>::new_from_slice(key).map_err(|e| crypt_error("failed to initialize HMAC", e))
+        }
+        Ok(match digest {
+            Digest::Md5 => Self::Md5(init(key)?),
+            Digest::Sha1 => Self::Sha1(init(key)?),
+            Digest::Sha224 => Self::Sha224(init(key)?),
+            Digest::Sha256 => Self::Sha256(init(key)?),
+            Digest::Sha384 => Self::Sha384(init(key)?),
+            Digest::Sha512 => Self::Sha512(init(key)?),
+            other => return Err(km_err!(UnsupportedDigest, "unsupported digest {other:?}")),
+        })
+    }
+}
+
+pub struct RustHmac;
+
+impl crypto::Hmac for RustHmac {
+    fn begin(
+        &self,
+        key: OpaqueOr<crypto::hmac::Key>,
+        digest: Digest,
+    ) -> Result<Box<dyn crypto::AccumulatingOperation>, kmr_common::Error> {
+        let key = explicit!(key)?;
+        Ok(Box::new(HmacOperation {
+            state: HmacState::new(&key.0, digest)?,
+        }))
+    }
+}
+
+struct HmacOperation {
+    state: HmacState,
+}
+
+impl crypto::AccumulatingOperation for HmacOperation {
+    fn update(&mut self, data: &[u8]) -> Result<(), kmr_common::Error> {
+        macro_rules! update {
+            ($state:expr) => {{
+                $state.update(data);
+                Ok(())
+            }};
+        }
+        match &mut self.state {
+            HmacState::Md5(state) => update!(state),
+            HmacState::Sha1(state) => update!(state),
+            HmacState::Sha224(state) => update!(state),
+            HmacState::Sha256(state) => update!(state),
+            HmacState::Sha384(state) => update!(state),
+            HmacState::Sha512(state) => update!(state),
+        }
+    }
+
+    fn finish(self: Box<Self>) -> Result<Vec<u8>, kmr_common::Error> {
+        fn finalize<D: EagerHash>(mac: Hmac<D>) -> Vec<u8> {
+            mac.finalize().into_bytes().to_vec()
+        }
+        Ok(match self.state {
+            HmacState::Md5(state) => finalize(state),
+            HmacState::Sha1(state) => finalize(state),
+            HmacState::Sha224(state) => finalize(state),
+            HmacState::Sha256(state) => finalize(state),
+            HmacState::Sha384(state) => finalize(state),
+            HmacState::Sha512(state) => finalize(state),
+        })
+    }
+}
+
+enum CmacState {
+    Aes128(cmac::Cmac<aes::Aes128>),
+    Aes192(cmac::Cmac<aes::Aes192>),
+    Aes256(cmac::Cmac<aes::Aes256>),
+}
+
+pub struct RustAesCmac;
+
+impl crypto::AesCmac for RustAesCmac {
+    fn begin(
+        &self,
+        key: OpaqueOr<crypto::aes::Key>,
+    ) -> Result<Box<dyn crypto::AccumulatingOperation>, kmr_common::Error> {
+        let key = explicit!(key)?;
+        let state = match &key {
+            crypto::aes::Key::Aes128(key) => cmac::Cmac::<aes::Aes128>::new_from_slice(key)
+                .map(CmacState::Aes128)
+                .map_err(|e| crypt_error("failed to initialize AES-CMAC", e))?,
+            crypto::aes::Key::Aes192(key) => cmac::Cmac::<aes::Aes192>::new_from_slice(key)
+                .map(CmacState::Aes192)
+                .map_err(|e| crypt_error("failed to initialize AES-CMAC", e))?,
+            crypto::aes::Key::Aes256(key) => cmac::Cmac::<aes::Aes256>::new_from_slice(key)
+                .map(CmacState::Aes256)
+                .map_err(|e| crypt_error("failed to initialize AES-CMAC", e))?,
+        };
+        Ok(Box::new(CmacOperation { state }))
+    }
+}
+
+struct CmacOperation {
+    state: CmacState,
+}
+
+impl crypto::AccumulatingOperation for CmacOperation {
+    fn update(&mut self, data: &[u8]) -> Result<(), kmr_common::Error> {
+        macro_rules! update {
+            ($state:expr) => {{
+                $state.update(data);
+                Ok(())
+            }};
+        }
+        match &mut self.state {
+            CmacState::Aes128(state) => update!(state),
+            CmacState::Aes192(state) => update!(state),
+            CmacState::Aes256(state) => update!(state),
+        }
+    }
+
+    fn finish(self: Box<Self>) -> Result<Vec<u8>, kmr_common::Error> {
+        fn finalize<C: CmacCipher>(mac: cmac::Cmac<C>) -> Vec<u8> {
+            mac.finalize().into_bytes().to_vec()
+        }
+        Ok(match self.state {
+            CmacState::Aes128(state) => finalize(state),
+            CmacState::Aes192(state) => finalize(state),
+            CmacState::Aes256(state) => finalize(state),
+        })
+    }
+}
+
+pub struct RustSha256;
+
+impl crypto::Sha256 for RustSha256 {
+    fn hash(&self, data: &[u8]) -> Result<[u8; 32], kmr_common::Error> {
+        use digest::Digest as _;
+        Ok(sha2::Sha256::digest(data).into())
+    }
+}
+
+pub struct RustRsa;
+
+impl crypto::Rsa for RustRsa {
+    fn generate_key(
+        &self,
+        rng: &mut dyn Rng,
+        key_size: kmr_wire::KeySizeInBits,
+        pub_exponent: kmr_wire::RsaExponent,
+        _params: &[kmr_wire::keymint::KeyParam],
+    ) -> Result<kmr_common::crypto::KeyMaterial, kmr_common::Error> {
+        let mut adapter = KmrRng::new(rng);
+        let exponent = pub_exponent.0.to_be_bytes();
+        let exponent = rsa::BoxedUint::from_be_slice(&exponent, 64)
+            .map_err(|e| crypt_error("invalid RSA exponent", e))?;
+        let key = rsa::RsaPrivateKey::new_with_exp(&mut adapter, key_size.0 as usize, exponent)
+            .map_err(|e| crypt_error("failed to generate RSA key", e))?;
+        let der = rsa::pkcs1::EncodeRsaPrivateKey::to_pkcs1_der(&key)
+            .map_err(|e| crypt_error("failed to encode RSA key", e))?;
+        Ok(kmr_common::crypto::KeyMaterial::Rsa(
+            kmr_common::crypto::rsa::Key(der.as_bytes().to_vec()).into(),
+        ))
+    }
+
+    fn begin_decrypt(
+        &self,
+        key: OpaqueOr<kmr_common::crypto::rsa::Key>,
+        mode: kmr_common::crypto::rsa::DecryptionMode,
+    ) -> Result<Box<dyn crypto::AccumulatingOperation>, kmr_common::Error> {
+        Ok(Box::new(RsaOperation {
+            key: explicit!(key)?,
+            mode: RsaOperationMode::Decrypt(mode),
+            input: Vec::new(),
+        }))
+    }
+
+    fn begin_sign(
+        &self,
+        key: OpaqueOr<kmr_common::crypto::rsa::Key>,
+        mode: kmr_common::crypto::rsa::SignMode,
+    ) -> Result<Box<dyn crypto::AccumulatingOperation>, kmr_common::Error> {
+        Ok(Box::new(RsaOperation {
+            key: explicit!(key)?,
+            mode: RsaOperationMode::Sign(mode),
+            input: Vec::new(),
+        }))
+    }
+}
+
+enum RsaOperationMode {
+    Decrypt(kmr_common::crypto::rsa::DecryptionMode),
+    Sign(kmr_common::crypto::rsa::SignMode),
+}
+
+struct RsaOperation {
+    key: kmr_common::crypto::rsa::Key,
+    mode: RsaOperationMode,
+    input: Vec<u8>,
+}
+
+impl crypto::AccumulatingOperation for RsaOperation {
+    fn update(&mut self, data: &[u8]) -> Result<(), kmr_common::Error> {
+        self.input.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<Vec<u8>, kmr_common::Error> {
+        let key = rsa::pkcs1::DecodeRsaPrivateKey::from_pkcs1_der(&self.key.0)
+            .map_err(|e| crypt_error("failed to parse RSA key", e))?;
+        match self.mode {
+            RsaOperationMode::Decrypt(mode) => rsa_decrypt(&key, mode, self.input),
+            RsaOperationMode::Sign(mode) => rsa_sign(&key, mode, self.input),
+        }
+    }
+}
+
+fn hash_with<D: digest::Digest>(data: &[u8]) -> Vec<u8> {
+    use digest::Digest as _;
+    D::digest(data).to_vec()
+}
+
+fn hash_bytes(digest: Digest, data: &[u8]) -> Vec<u8> {
+    match digest {
+        Digest::Md5 => hash_with::<md5::Md5>(data),
+        Digest::Sha1 => hash_with::<sha1::Sha1>(data),
+        Digest::Sha224 => hash_with::<sha2::Sha224>(data),
+        Digest::Sha256 => hash_with::<sha2::Sha256>(data),
+        Digest::Sha384 => hash_with::<sha2::Sha384>(data),
+        Digest::Sha512 => hash_with::<sha2::Sha512>(data),
+        other => unreachable!("unsupported digest {other:?}"),
+    }
+}
+
+fn raw_rsa_private_operation(
+    key: &rsa::RsaPrivateKey,
+    input: Vec<u8>,
+) -> Result<Vec<u8>, kmr_common::Error> {
+    use rsa::traits::PublicKeyParts as _;
+    let size = key.size();
+    if input.len() != size {
+        return Err(km_err!(
+            InvalidInputLength,
+            "raw RSA input must be {} bytes, got {}",
+            size,
+            input.len()
+        ));
+    }
+    let bits = key.n().bits_precision();
+    let input = rsa::BoxedUint::from_be_slice(&input, bits)
+        .map_err(|e| crypt_error("invalid raw RSA input", e))?;
+    let output = rsa::hazmat::rsa_decrypt_and_check::<&mut KmrRng>(key, None, &input)
+        .map_err(|e| crypt_error("raw RSA operation failed", e))?;
+    let bytes = output.to_be_bytes();
+    Ok(bytes.to_vec())
+}
+
+fn rsa_decrypt(
+    key: &rsa::RsaPrivateKey,
+    mode: kmr_common::crypto::rsa::DecryptionMode,
+    input: Vec<u8>,
+) -> Result<Vec<u8>, kmr_common::Error> {
+    use kmr_common::crypto::rsa::DecryptionMode::*;
+    macro_rules! oaep {
+        ($msg_digest:ty, $mgf_digest:expr) => {
+            match $mgf_digest {
+                Digest::Md5 => key.decrypt(
+                    rsa::Oaep::<$msg_digest, md5::Md5>::new_with_mgf_hash(),
+                    &input,
+                ),
+                Digest::Sha1 => key.decrypt(
+                    rsa::Oaep::<$msg_digest, sha1::Sha1>::new_with_mgf_hash(),
+                    &input,
+                ),
+                Digest::Sha224 => key.decrypt(
+                    rsa::Oaep::<$msg_digest, sha2::Sha224>::new_with_mgf_hash(),
+                    &input,
+                ),
+                Digest::Sha256 => key.decrypt(
+                    rsa::Oaep::<$msg_digest, sha2::Sha256>::new_with_mgf_hash(),
+                    &input,
+                ),
+                Digest::Sha384 => key.decrypt(
+                    rsa::Oaep::<$msg_digest, sha2::Sha384>::new_with_mgf_hash(),
+                    &input,
+                ),
+                Digest::Sha512 => key.decrypt(
+                    rsa::Oaep::<$msg_digest, sha2::Sha512>::new_with_mgf_hash(),
+                    &input,
+                ),
+                other => unreachable!("unsupported digest {other:?}"),
+            }
+        };
+    }
+    let result = match mode {
+        NoPadding => return raw_rsa_private_operation(key, input),
+        Pkcs1_1_5Padding => key.decrypt(rsa::Pkcs1v15Encrypt, &input),
+        OaepPadding {
+            msg_digest,
+            mgf_digest,
+        } => match msg_digest {
+            Digest::Md5 => oaep!(md5::Md5, mgf_digest),
+            Digest::Sha1 => oaep!(sha1::Sha1, mgf_digest),
+            Digest::Sha224 => oaep!(sha2::Sha224, mgf_digest),
+            Digest::Sha256 => oaep!(sha2::Sha256, mgf_digest),
+            Digest::Sha384 => oaep!(sha2::Sha384, mgf_digest),
+            Digest::Sha512 => oaep!(sha2::Sha512, mgf_digest),
+            other => unreachable!("unsupported digest {other:?}"),
+        },
+    };
+    result.map_err(|e| crypt_error("RSA decrypt failed", e))
+}
+
+fn sign_pkcs1<D>(key: &rsa::RsaPrivateKey, data: &[u8]) -> Result<Vec<u8>, kmr_common::Error>
+where
+    D: digest::Digest + digest::const_oid::AssociatedOid,
+{
+    use rsa::traits::SignatureScheme as _;
+    rsa::Pkcs1v15Sign::new::<D>()
+        .sign::<KmrRng>(None, key, &hash_with::<D>(data))
+        .map_err(|e| crypt_error("RSA PKCS#1 sign failed", e))
+}
+
+fn sign_pss<D>(key: &rsa::RsaPrivateKey, data: &[u8]) -> Result<Vec<u8>, kmr_common::Error>
+where
+    D: digest::Digest + digest::FixedOutputReset,
+{
+    use rsa::traits::SignatureScheme as _;
+    let mut os_rng = RustRng;
+    let mut rng = KmrRng::new(&mut os_rng);
+    rsa::Pss::<D>::new()
+        .sign(Some(&mut rng), key, &hash_with::<D>(data))
+        .map_err(|e| crypt_error("RSA-PSS sign failed", e))
+}
+
+fn rsa_sign(
+    key: &rsa::RsaPrivateKey,
+    mode: kmr_common::crypto::rsa::SignMode,
+    input: Vec<u8>,
+) -> Result<Vec<u8>, kmr_common::Error> {
+    use kmr_common::crypto::rsa::SignMode::*;
+    let digest = match mode {
+        NoPadding => return raw_rsa_private_operation(key, input),
+        PssPadding(digest) | Pkcs1_1_5Padding(digest) => digest,
+    };
+    match (mode, digest) {
+        (PssPadding(_), Digest::Md5) => sign_pss::<md5::Md5>(key, &input),
+        (PssPadding(_), Digest::Sha1) => sign_pss::<sha1::Sha1>(key, &input),
+        (PssPadding(_), Digest::Sha224) => sign_pss::<sha2::Sha224>(key, &input),
+        (PssPadding(_), Digest::Sha256) => sign_pss::<sha2::Sha256>(key, &input),
+        (PssPadding(_), Digest::Sha384) => sign_pss::<sha2::Sha384>(key, &input),
+        (PssPadding(_), Digest::Sha512) => sign_pss::<sha2::Sha512>(key, &input),
+        (Pkcs1_1_5Padding(_), Digest::Md5) => sign_pkcs1::<md5::Md5>(key, &input),
+        (Pkcs1_1_5Padding(_), Digest::Sha1) => sign_pkcs1::<sha1::Sha1>(key, &input),
+        (Pkcs1_1_5Padding(_), Digest::Sha224) => sign_pkcs1::<sha2::Sha224>(key, &input),
+        (Pkcs1_1_5Padding(_), Digest::Sha256) => sign_pkcs1::<sha2::Sha256>(key, &input),
+        (Pkcs1_1_5Padding(_), Digest::Sha384) => sign_pkcs1::<sha2::Sha384>(key, &input),
+        (Pkcs1_1_5Padding(_), Digest::Sha512) => sign_pkcs1::<sha2::Sha512>(key, &input),
+        (_, Digest::None) => {
+            return Err(km_err!(UnsupportedDigest, "RSA signing requires a digest"))
+        }
+        (NoPadding, _) => unreachable!("raw RSA handled above"),
+    }
+}
+
+macro_rules! nist_backend {
+    ($name:ident, $curve:ident, $signing:ty, $signature:ty) => {
+        paste::paste! {
+            fn [<generate_$name>](rng: &mut dyn Rng) -> Result<Vec<u8>, kmr_common::Error> {
+                use elliptic_curve::Generate as _;
+                let mut adapter = KmrRng::new(rng);
+                let key = $curve::SecretKey::generate_from_rng(&mut adapter);
+                key.to_sec1_der()
+                    .map(|der| der.to_vec())
+                    .map_err(|e| crypt_error("failed to encode EC key", e))
+            }
+
+            fn [<nist_public_$name>](key: &[u8]) -> Result<Vec<u8>, kmr_common::Error> {
+                use elliptic_curve::sec1::ToSec1Point as _;
+                let key = $curve::SecretKey::from_sec1_der(key)
+                    .map_err(|e| crypt_error("failed to parse EC key", e))?;
+                let point = key.public_key().to_sec1_point(false);
+                Ok(point.as_bytes().to_vec())
+            }
+
+            fn [<nist_sign_$name>](
+                key: &[u8],
+                digest: Digest,
+                message: &[u8],
+            ) -> Result<Vec<u8>, kmr_common::Error> {
+                use ecdsa::signature::hazmat::PrehashSigner as _;
+                use ecdsa::SignatureEncoding as _;
+                use elliptic_curve::scalar::IsHigh as _;
+                let secret = $curve::SecretKey::from_sec1_der(key)
+                    .map_err(|e| crypt_error("failed to parse EC key", e))?;
+                let signer = <$signing>::from(secret);
+                let prehash = if matches!(digest, Digest::None) {
+                    message.to_vec()
+                } else {
+                    hash_bytes(digest, message)
+                };
+                let signature: $signature = signer
+                    .sign_prehash(&prehash)
+                    .map_err(|e| crypt_error("ECDSA sign failed", e))?;
+                // Android TEEs do not normalize ECDSA S. Google's attestation
+                // path emits the high-S form, while RustCrypto normalizes low-S.
+                let (r, s) = signature.split_scalars();
+                let s = if s.is_high().into() { s } else { -s };
+                let signature = <$signature>::from_scalars(r, s)
+                    .map_err(|e| crypt_error("failed to encode high-S ECDSA", e))?;
+                Ok(signature.to_der().to_vec())
+            }
+
+            fn [<nist_agree_$name>](
+                key: &[u8],
+                peer_spki: &[u8],
+            ) -> Result<Vec<u8>, kmr_common::Error> {
+                use elliptic_curve::pkcs8::DecodePublicKey as _;
+                let secret = $curve::SecretKey::from_sec1_der(key)
+                    .map_err(|e| crypt_error("failed to parse EC key", e))?;
+                let peer = $curve::PublicKey::from_public_key_der(peer_spki)
+                    .map_err(|e| crypt_error("failed to parse peer EC public key", e))?;
+                let shared = elliptic_curve::ecdh::diffie_hellman(
+                    secret.to_nonzero_scalar(),
+                    peer.as_affine(),
+                );
+                Ok(shared.raw_secret_bytes().to_vec())
+            }
+        }
+    };
+}
+
+nist_backend!(p224, p224, p224::ecdsa::SigningKey, p224::ecdsa::Signature);
+nist_backend!(p256, p256, p256::ecdsa::SigningKey, p256::ecdsa::Signature);
+nist_backend!(p384, p384, p384::ecdsa::SigningKey, p384::ecdsa::Signature);
+nist_backend!(p521, p521, p521::ecdsa::SigningKey, p521::ecdsa::Signature);
+
+pub struct RustEc;
+
+impl crypto::Ec for RustEc {
+    fn generate_nist_key(
+        &self,
+        rng: &mut dyn Rng,
+        curve: kmr_common::crypto::ec::NistCurve,
+        _params: &[kmr_wire::keymint::KeyParam],
+    ) -> Result<kmr_common::crypto::KeyMaterial, kmr_common::Error> {
+        use kmr_common::crypto::ec::NistCurve::*;
+        let (curve_type, key) = match curve {
+            P224 => (
+                kmr_wire::keymint::EcCurve::P224,
+                kmr_common::crypto::ec::Key::P224(kmr_common::crypto::ec::NistKey(generate_p224(
+                    rng,
+                )?)),
+            ),
+            P256 => (
+                kmr_wire::keymint::EcCurve::P256,
+                kmr_common::crypto::ec::Key::P256(kmr_common::crypto::ec::NistKey(generate_p256(
+                    rng,
+                )?)),
+            ),
+            P384 => (
+                kmr_wire::keymint::EcCurve::P384,
+                kmr_common::crypto::ec::Key::P384(kmr_common::crypto::ec::NistKey(generate_p384(
+                    rng,
+                )?)),
+            ),
+            P521 => (
+                kmr_wire::keymint::EcCurve::P521,
+                kmr_common::crypto::ec::Key::P521(kmr_common::crypto::ec::NistKey(generate_p521(
+                    rng,
+                )?)),
+            ),
+        };
+        Ok(kmr_common::crypto::KeyMaterial::Ec(
+            curve_type,
+            kmr_common::crypto::CurveType::Nist,
+            key.into(),
+        ))
+    }
+
+    fn generate_ed25519_key(
+        &self,
+        rng: &mut dyn Rng,
+        _params: &[kmr_wire::keymint::KeyParam],
+    ) -> Result<kmr_common::crypto::KeyMaterial, kmr_common::Error> {
+        let mut seed = [0u8; 32];
+        rng.fill_bytes(&mut seed);
+        Ok(kmr_common::crypto::KeyMaterial::Ec(
+            kmr_wire::keymint::EcCurve::Curve25519,
+            kmr_common::crypto::CurveType::EdDsa,
+            kmr_common::crypto::ec::Key::Ed25519(kmr_common::crypto::ec::Ed25519Key(seed)).into(),
+        ))
+    }
+
+    fn generate_x25519_key(
+        &self,
+        rng: &mut dyn Rng,
+        _params: &[kmr_wire::keymint::KeyParam],
+    ) -> Result<kmr_common::crypto::KeyMaterial, kmr_common::Error> {
+        let mut seed = [0u8; 32];
+        rng.fill_bytes(&mut seed);
+        Ok(kmr_common::crypto::KeyMaterial::Ec(
+            kmr_wire::keymint::EcCurve::Curve25519,
+            kmr_common::crypto::CurveType::Xdh,
+            kmr_common::crypto::ec::Key::X25519(kmr_common::crypto::ec::X25519Key(seed)).into(),
+        ))
+    }
+
+    fn nist_public_key(
+        &self,
+        key: &kmr_common::crypto::ec::NistKey,
+        curve: kmr_common::crypto::ec::NistCurve,
+    ) -> Result<Vec<u8>, kmr_common::Error> {
+        use kmr_common::crypto::ec::NistCurve::*;
+        Ok(match curve {
+            P224 => nist_public_p224(&key.0)?,
+            P256 => nist_public_p256(&key.0)?,
+            P384 => nist_public_p384(&key.0)?,
+            P521 => nist_public_p521(&key.0)?,
+        })
+    }
+
+    fn ed25519_public_key(
+        &self,
+        key: &kmr_common::crypto::ec::Ed25519Key,
+    ) -> Result<Vec<u8>, kmr_common::Error> {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&key.0);
+        Ok(signing.verifying_key().to_bytes().to_vec())
+    }
+
+    fn x25519_public_key(
+        &self,
+        key: &kmr_common::crypto::ec::X25519Key,
+    ) -> Result<Vec<u8>, kmr_common::Error> {
+        let secret = x25519_dalek::StaticSecret::from(key.0);
+        Ok(x25519_dalek::PublicKey::from(&secret).to_bytes().to_vec())
+    }
+
+    fn begin_agree(
+        &self,
+        key: OpaqueOr<kmr_common::crypto::ec::Key>,
+    ) -> Result<Box<dyn crypto::AccumulatingOperation>, kmr_common::Error> {
+        Ok(Box::new(EcAgreeOperation {
+            key: explicit!(key)?,
+            peer: Vec::new(),
+        }))
+    }
+
+    fn begin_sign(
+        &self,
+        key: OpaqueOr<kmr_common::crypto::ec::Key>,
+        digest: Digest,
+    ) -> Result<Box<dyn crypto::AccumulatingOperation>, kmr_common::Error> {
+        Ok(Box::new(EcSignOperation {
+            key: explicit!(key)?,
+            digest,
+            message: Vec::new(),
+        }))
+    }
+}
+
+struct EcAgreeOperation {
+    key: kmr_common::crypto::ec::Key,
+    peer: Vec<u8>,
+}
+
+impl crypto::AccumulatingOperation for EcAgreeOperation {
+    fn update(&mut self, data: &[u8]) -> Result<(), kmr_common::Error> {
+        self.peer.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<Vec<u8>, kmr_common::Error> {
+        match &self.key {
+            kmr_common::crypto::ec::Key::P224(key) => nist_agree_p224(&key.0, &self.peer),
+            kmr_common::crypto::ec::Key::P256(key) => nist_agree_p256(&key.0, &self.peer),
+            kmr_common::crypto::ec::Key::P384(key) => nist_agree_p384(&key.0, &self.peer),
+            kmr_common::crypto::ec::Key::P521(key) => nist_agree_p521(&key.0, &self.peer),
+            kmr_common::crypto::ec::Key::X25519(key) => {
+                let info = spki::SubjectPublicKeyInfoRef::try_from(&self.peer[..])
+                    .map_err(|e| crypt_error("failed to parse X25519 public key", e))?;
+                let public_bytes: [u8; 32] = info
+                    .subject_public_key
+                    .as_bytes()
+                    .ok_or_else(|| km_err!(InvalidInputLength, "empty X25519 public key"))?
+                    .try_into()
+                    .map_err(|_| {
+                        km_err!(InvalidInputLength, "X25519 public key must be 32 bytes")
+                    })?;
+                let public = x25519_dalek::PublicKey::from(public_bytes);
+                let shared = x25519_dalek::StaticSecret::from(key.0).diffie_hellman(&public);
+                Ok(shared.as_bytes().to_vec())
+            }
+            kmr_common::crypto::ec::Key::Ed25519(_) => Err(km_err!(
+                IncompatibleAlgorithm,
+                "Ed25519 key not valid for agreement"
+            )),
+        }
+    }
+}
+
+struct EcSignOperation {
+    key: kmr_common::crypto::ec::Key,
+    digest: Digest,
+    message: Vec<u8>,
+}
+
+impl crypto::AccumulatingOperation for EcSignOperation {
+    fn max_input_size(&self) -> Option<usize> {
+        if matches!(self.key, kmr_common::crypto::ec::Key::Ed25519(_)) {
+            Some(kmr_common::crypto::ec::MAX_ED25519_MSG_SIZE)
+        } else {
+            None
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) -> Result<(), kmr_common::Error> {
+        self.message.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<Vec<u8>, kmr_common::Error> {
+        match &self.key {
+            kmr_common::crypto::ec::Key::P224(key) => {
+                nist_sign_p224(&key.0, self.digest, &self.message)
+            }
+            kmr_common::crypto::ec::Key::P256(key) => {
+                nist_sign_p256(&key.0, self.digest, &self.message)
+            }
+            kmr_common::crypto::ec::Key::P384(key) => {
+                nist_sign_p384(&key.0, self.digest, &self.message)
+            }
+            kmr_common::crypto::ec::Key::P521(key) => {
+                nist_sign_p521(&key.0, self.digest, &self.message)
+            }
+            kmr_common::crypto::ec::Key::Ed25519(key) => {
+                if self.message.len() > kmr_common::crypto::ec::MAX_ED25519_MSG_SIZE {
+                    return Err(km_err!(InvalidInputLength, "Ed25519 message too long"));
+                }
+                let signer = ed25519_dalek::SigningKey::from_bytes(&key.0);
+                use ecdsa::SignatureEncoding as _;
+                use ed25519_dalek::Signer as _;
+                Ok(signer.sign(&self.message).to_vec())
+            }
+            kmr_common::crypto::ec::Key::X25519(_) => Err(km_err!(
+                IncompatibleAlgorithm,
+                "X25519 key not valid for signing"
+            )),
+        }
+    }
+}
+
+pub struct RustMlDsa;
+
+impl crypto::MlDsa for RustMlDsa {
+    fn subject_public_key(
+        &self,
+        key: &OpaqueOr<kmr_common::crypto::mldsa::Key>,
+    ) -> Result<Vec<u8>, kmr_common::Error> {
+        use ml_dsa::{KeyExport as _, Keypair as _, SigningKey};
+
+        let key = explicit!(key)?;
+        Ok(match key {
+            kmr_common::crypto::mldsa::Key::MlDsa65(seed) => {
+                SigningKey::<ml_dsa::MlDsa65>::from_seed(&ml_dsa::Seed::from(*seed))
+                    .verifying_key()
+                    .to_bytes()
+                    .to_vec()
+            }
+            kmr_common::crypto::mldsa::Key::MlDsa87(seed) => {
+                SigningKey::<ml_dsa::MlDsa87>::from_seed(&ml_dsa::Seed::from(*seed))
+                    .verifying_key()
+                    .to_bytes()
+                    .to_vec()
+            }
+        })
+    }
+
+    fn begin_sign(
+        &self,
+        key: OpaqueOr<kmr_common::crypto::mldsa::Key>,
+    ) -> Result<Box<dyn crypto::AccumulatingOperation>, kmr_common::Error> {
+        Ok(Box::new(MlDsaOperation {
+            key: explicit!(key)?,
+            message: Vec::new(),
+        }))
+    }
+}
+
+pub struct RustClock;
+
+impl crypto::MonotonicClock for RustClock {
+    fn now(&self) -> kmr_common::crypto::MillisecondsSinceEpoch {
+        kmr_common::crypto::MillisecondsSinceEpoch(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock before Unix epoch")
+                .as_millis()
+                .try_into()
+                .expect("system clock out of represented range"),
+        )
+    }
+}
+
+pub fn implementation() -> crypto::Implementation {
+    crypto::Implementation {
+        rng: Box::new(RustRng),
+        clock: Some(Box::new(RustClock)),
+        compare: Box::new(RustEq),
+        aes: Box::new(RustAes),
+        des: Box::new(RustDes),
+        hmac: Box::new(RustHmac),
+        rsa: Box::new(RustRsa),
+        ec: Box::new(RustEc),
+        ckdf: Box::new(RustAesCmac),
+        hkdf: Box::new(RustHmac),
+        sha256: Box::new(RustSha256),
+        mldsa: Box::new(RustMlDsa),
+    }
+}
+
+struct MlDsaOperation {
+    key: kmr_common::crypto::mldsa::Key,
+    message: Vec<u8>,
+}
+
+impl crypto::AccumulatingOperation for MlDsaOperation {
+    fn update(&mut self, data: &[u8]) -> Result<(), kmr_common::Error> {
+        self.message.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<Vec<u8>, kmr_common::Error> {
+        use ml_dsa::{SignatureEncoding as _, Signer as _, SigningKey};
+        let signature = match &self.key {
+            kmr_common::crypto::mldsa::Key::MlDsa65(seed) => {
+                SigningKey::<ml_dsa::MlDsa65>::from_seed(&ml_dsa::Seed::from(*seed))
+                    .sign(&self.message)
+                    .to_vec()
+            }
+            kmr_common::crypto::mldsa::Key::MlDsa87(seed) => {
+                SigningKey::<ml_dsa::MlDsa87>::from_seed(&ml_dsa::Seed::from(*seed))
+                    .sign(&self.message)
+                    .to_vec()
+            }
+        };
+        Ok(signature)
+    }
+}

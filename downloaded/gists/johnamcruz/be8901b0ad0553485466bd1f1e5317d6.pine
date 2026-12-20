@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""
+rl_trailing_exit.py — a minimal RL-managed trailing-exit skeleton.
+
+Companion to topstepx_bot.py. Entries can come from anything (here, the EMA
+cross). The interesting part is the EXIT: every bar a position is open, an RL
+policy chooses what to do with the stop —
+
+        bars + trade state  →  observation  →  model  →  HOLD / TRAIL / EXIT
+
+That's a natural fit for RL: "when do I let a winner run vs. lock it in?" is a
+sequential decision the agent can learn, where a fixed rule struggles.
+
+        flat      → entry strategy decides whether to enter (fixed initial stop)
+        in trade  → RL policy trails the stop, or exits early, each bar
+
+⚠️  TEACHING SKELETON, NOT A WORKING SYSTEM.
+    • Ships with a transparent HEURISTIC exit policy so the trailing is
+      visible end-to-end. It is NOT RL — it's a stand-in you replace with
+      your trained ONNX policy (see _OnnxExitPolicy).
+    • Features and the trail amount here are generic illustrations. What you
+      observe, how you reward trailing vs. exiting, and how tight you trail
+      are your edge — this file encodes no account/risk/prop-firm logic.
+    • The stop is managed client-side and closed with a market order. A real
+      bot should also rest a server-side safety stop in case it disconnects.
+
+Setup:
+    pip install onnxruntime numpy pandas      # plus topstepx_bot.py alongside
+    python rl_trailing_exit.py
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+
+# Reuse the bot, broker, and a ready-made entry strategy from the companion.
+from topstepx_bot import (EmaCrossStrategy, ORDER_TYPE_MARKET, SIDE,
+                          Signal, TopstepXBot, TopstepXClient)
+
+try:
+    import onnxruntime as ort
+except ImportError:
+    ort = None
+
+
+# ───────────────────── generic indicators / features ─────────────────────
+
+def _atr(bars: pd.DataFrame, n: int = 14) -> float:
+    h, l, c = bars["high"], bars["low"], bars["close"]
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
+    return float(tr.rolling(n).mean().iloc[-1])
+
+
+def exit_observation(bars: pd.DataFrame, trade: "Trade") -> np.ndarray:
+    """Build the vector the exit policy sees. Note the POSITION-CONTEXT
+    features (how far in profit, how much room to the stop, bars held) —
+    those are what let an agent learn *when* to trail vs. bank it. Generic
+    on purpose; design your own."""
+    price = float(bars["close"].iloc[-1])
+    atr = _atr(bars) or 1e-9
+    sign = 1.0 if trade.direction == "LONG" else -1.0
+    r = trade.initial_risk or 1e-9
+    ret = np.log(bars["close"] / bars["close"].shift())
+
+    feats = [
+        sign * (price - trade.entry) / r,     # unrealized PnL in R
+        sign * (price - trade.stop) / r,      # room left to the stop, in R
+        min(trade.bars_held / 20.0, 1.0),     # how long we've held
+        float(ret.tail(10).std()),            # recent volatility
+        (price - trade.entry) / atr,          # move since entry, in ATRs
+        (bars["high"].iloc[-1] - bars["low"].iloc[-1]) / atr,  # bar range / ATR
+    ]
+    return np.asarray(feats, dtype=np.float32).reshape(1, -1)
+
+
+# ───────────────────────── exit policies ─────────────────────────
+# The policy's only job: given the observation, pick an action.
+
+HOLD, TRAIL, EXIT = 0, 1, 2
+
+
+class _HeuristicExitPolicy:
+    """DEMO STAND-IN — not RL. Trails to break-even past +1R, keeps trailing
+    past +2R, otherwise holds. Here only so the example visibly trails; swap
+    it for a trained policy."""
+
+    def act(self, obs: np.ndarray) -> int:
+        unrealized_r = float(obs[0, 0])
+        return TRAIL if unrealized_r >= 1.0 else HOLD
+
+
+class _OnnxExitPolicy:
+    """Your trained policy: obs (1, n) -> action logits (1, 3)."""
+
+    def __init__(self, model_path: str):
+        if ort is None:
+            raise RuntimeError("pip install onnxruntime to load a model")
+        self.sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+        self.input_name = self.sess.get_inputs()[0].name
+
+    def act(self, obs: np.ndarray) -> int:
+        logits = self.sess.run(None, {self.input_name: obs})[0]
+        return int(np.argmax(logits, axis=-1)[0])
+
+
+# ───────────────────────── trade state + broker ─────────────────────────
+
+class Trade:
+    """What the bot remembers about an open position so it can trail."""
+
+    def __init__(self, direction: str, entry: float, stop: float):
+        self.direction = direction
+        self.entry = entry
+        self.stop = stop
+        self.initial_risk = abs(entry - stop)
+        self.bars_held = 0
+
+
+class RLClient(TopstepXClient):
+    """Adds the two calls trailing needs: a plain market order and a flatten."""
+
+    def place_market(self, account_id: int, contract_id: str, side: int, size: int) -> dict:
+        return self._post("/Order/place", {
+            "accountId": account_id, "contractId": contract_id,
+            "type": ORDER_TYPE_MARKET, "side": side, "size": size,
+        })
+
+    def close_position(self, account_id: int, contract_id: str,
+                       direction: str, size: int) -> dict:
+        # Flatten by sending the opposing market order.
+        exit_side = SIDE["SELL"] if direction == "LONG" else SIDE["BUY"]
+        return self.place_market(account_id, contract_id, exit_side, size)
+
+
+# ───────────────────────── the bot ─────────────────────────
+
+class TrailingExitBot(TopstepXBot):
+    """Entry strategy gets us in; the RL policy manages the way out."""
+
+    def __init__(self, client: RLClient, entry: EmaCrossStrategy, exit_policy,
+                 *, symbol: str, timeframe_min: int = 3, size: int = 1,
+                 trail_atr_mult: float = 1.5):
+        super().__init__(client, entry, symbol=symbol,
+                         timeframe_min=timeframe_min, size=size)
+        self.exit_policy = exit_policy
+        self.trail_atr_mult = trail_atr_mult
+        self.trade: Optional[Trade] = None
+
+    def _on_bar_close(self) -> None:
+        bars = self.client.get_bars(self.contract_id, self.timeframe_min)
+        if bars.empty:
+            return
+        if self.trade is None:
+            self._maybe_enter(bars)
+        else:
+            self._manage_exit(bars)
+
+    # -- flat: let the entry strategy decide -------------------------------
+    def _maybe_enter(self, bars: pd.DataFrame) -> None:
+        sig = self.strategy.on_bar(bars)
+        if not sig:
+            return
+        side = SIDE["BUY"] if sig.direction == "LONG" else SIDE["SELL"]
+        self.client.place_market(self.account_id, self.contract_id, side, self.size)
+        self.trade = Trade(sig.direction, float(bars["close"].iloc[-1]), sig.stop)
+        print(f"🎯 ENTER {sig.direction} @ {self.trade.entry:.2f} | stop {self.trade.stop:.2f}")
+
+    # -- in trade: RL policy trails the stop or exits ----------------------
+    def _manage_exit(self, bars: pd.DataFrame) -> None:
+        t = self.trade
+        t.bars_held += 1
+        price = float(bars["close"].iloc[-1])
+
+        # Did this bar take out our trailed stop? Treat it as exited.
+        hit = (bars["low"].iloc[-1] <= t.stop if t.direction == "LONG"
+               else bars["high"].iloc[-1] >= t.stop)
+
+        action = self.exit_policy.act(exit_observation(bars, t))
+
+        if hit or action == EXIT:
+            self.client.close_position(self.account_id, self.contract_id,
+                                       t.direction, self.size)
+            why = "stop hit" if hit else "policy EXIT"
+            print(f"🚪 EXIT {t.direction} @ ~{price:.2f} ({why})")
+            self.trade = None
+            return
+
+        if action == TRAIL:
+            atr = _atr(bars) or 0.0
+            if t.direction == "LONG":
+                new_stop = max(t.stop, price - self.trail_atr_mult * atr)  # ratchet up only
+            else:
+                new_stop = min(t.stop, price + self.trail_atr_mult * atr)  # ratchet down only
+            if new_stop != t.stop:
+                t.stop = new_stop
+                print(f"   ⬆ trail stop → {t.stop:.2f}  (price {price:.2f})")
+                # Production: also Order/modify the resting broker stop here.
+
+
+# ───────────────────────────── entrypoint ─────────────────────────────
+
+if __name__ == "__main__":
+    username = os.environ.get("TOPSTEPX_USERNAME")
+    api_key = os.environ.get("TOPSTEPX_API_KEY")
+    if not username or not api_key:
+        raise SystemExit("set TOPSTEPX_USERNAME and TOPSTEPX_API_KEY env vars")
+
+    client = RLClient(username, api_key)
+    entry = EmaCrossStrategy(fast=9, slow=20)             # any entry you like
+    exit_policy = _HeuristicExitPolicy()                  # ← swap _OnnxExitPolicy("policy.onnx")
+    bot = TrailingExitBot(client, entry, exit_policy,
+                          symbol="NQ", timeframe_min=3, size=1)
+    bot.run()
+
+
+# ─────────────────────── how the training side fits ───────────────────────
+#
+# To get a real exit policy you train one offline:
+#
+#   1. Environment replays bars. Each step, while a position is open, exposes
+#      the EXIT observation (unrealized R, room to stop, bars held, ...) and
+#      accepts an action: HOLD / TRAIL / EXIT.
+#   2. Reward is where YOUR strategy lives — e.g. pay realized PnL at exit,
+#      reward letting winners run, penalize giving back open profit. Tuning
+#      this is the hard, valuable part and the part worth keeping private.
+#   3. Train with any RL lib (Stable-Baselines3 PPO/DQN) over many episodes.
+#   4. Export the policy network to ONNX, then load it with _OnnxExitPolicy.
+#
+# Swap the heuristic for that trained policy and the plumbing above is
+# unchanged — only the decision-maker gets smarter.

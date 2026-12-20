@@ -1,0 +1,204 @@
+import time
+from typing import List, Tuple
+import math
+from decimal import Decimal
+
+import numpy as np
+import pandas as pd
+from pydantic import Field, validator
+
+from hummingbot.client.config.config_data_types import ClientFieldData
+from hummingbot.core.data_type.common import PriceType, OrderType, TradeType
+from hummingbot.data_feed.candles_feed.candles_factory import CandlesConfig
+from hummingbot.smart_components.controllers.market_making_controller_base import MarketMakingControllerConfigBase, \
+    MarketMakingControllerBase
+from hummingbot.smart_components.executors.position_executor.data_types import PositionExecutorConfig, TripleBarrierConfig, TrailingStop
+from hummingbot.smart_components.models.executor_actions import CreateExecutorAction, ExecutorAction, StopExecutorAction
+
+import json
+import os
+import pandas_ta as ta  # noqa: F401
+
+class NamaMakerControllerConfig(MarketMakingControllerConfigBase):
+    controller_name = "nama_maker"
+    candles_config: List[CandlesConfig] = []
+    signal_path: str = Field(
+        default="live_inference.json",
+        client_data=ClientFieldData(
+            prompt_on_new=True,
+            prompt= lambda mi: "Enter the path to the signal file: ",
+        )
+    )
+
+    candles_connector: str = Field(
+        default=None,
+        client_data=ClientFieldData(
+            prompt_on_new=True,
+            prompt=lambda mi: "Enter the connector for the candles data, leave empty to use the same exchange as the connector: ", )
+    )
+
+    candles_trading_pair: str = Field(
+        default=None,
+        client_data=ClientFieldData(
+            prompt_on_new=True,
+            prompt=lambda mi: "Enter the trading pair for the candles data, leave empty to use the same trading pair as the connector: ", )
+    )
+
+    interval: str = Field(
+        default="1m",
+        client_data=ClientFieldData(
+            prompt=lambda mi: "Enter the candle interval (e.g., 1m, 5m, 1h, 1d): ",
+            prompt_on_new=False))
+
+    natr_length: int = Field(
+        default=120,
+        client_data=ClientFieldData(
+            prompt=lambda mi: "Enter the NATR length: ",
+            prompt_on_new=True))
+
+    @validator("candles_connector", pre=True, always=True)
+    def set_candles_connector(cls, v, values):
+        if v is None or v == "":
+            return values.get("connector_name")
+        return v
+
+    @validator("candles_trading_pair", pre=True, always=True)
+    def set_candles_trading_pair(cls, v, values):
+        if v is None or v == "":
+            return values.get("trading_pair")
+        return v
+
+
+    @property
+    def triple_barrier_config(self) -> TripleBarrierConfig:
+        return TripleBarrierConfig(
+            stop_loss=self.stop_loss,
+            take_profit=self.take_profit,
+            time_limit=self.time_limit,
+            trailing_stop=self.trailing_stop,
+            open_order_type=OrderType.LIMIT,  # Defaulting to LIMIT as is a Maker Controller
+            take_profit_order_type=self.take_profit_order_type,
+            stop_loss_order_type=OrderType.MARKET,  # Defaulting to MARKET as per requirement
+            time_limit_order_type=OrderType.MARKET  # Defaulting to MARKET as per requirement
+        )
+
+
+
+class NamaMakerController(MarketMakingControllerBase):
+    """
+    This is a dynamic version of the PMM controller.It uses the MACD to shift the mid-price and the NATR
+    to make the spreads dynamic. It also uses the Triple Barrier Strategy to manage the risk.
+    """
+    def __init__(self, config: NamaMakerControllerConfig, *args, **kwargs):
+        self.config = config
+        super().__init__(config, *args, **kwargs)
+        self.max_records = config.natr_length + 10
+        self.time_limit = 10 * 60
+
+
+    def get_price_and_amount(self, level_id: str) -> Tuple[Decimal, Decimal]:
+        """
+        Get the spread and amount in quote for a given level id.
+        """
+        level = self.get_level_from_level_id(level_id)
+        trade_type = self.get_trade_type_from_level_id(level_id)
+        spreads, amounts_quote = self.config.get_spreads_and_amounts_in_quote(trade_type)
+        reference_price = self.processed_data["reference_price"]
+        spread = Decimal(spreads[int(level)]) * self.processed_data["spread_multiplier"]
+        side_multiplier = Decimal("-1") if trade_type == TradeType.BUY else Decimal("1")
+        order_price = reference_price  + side_multiplier * spread
+        return order_price, Decimal(amounts_quote[int(level)]) / order_price
+
+
+    async def update_processed_data(self):
+        mid_price = self.market_data_provider.get_price_by_type(self.config.connector_name, self.config.trading_pair, PriceType.MidPrice)
+        with open(f"signals/{self.config.signal_path}", 'r') as f:
+            # read the file
+            data = json.load(f)
+
+        candles = self.market_data_provider.get_candles_df(connector_name=self.config.candles_connector,
+                                                           trading_pair=self.config.candles_trading_pair,
+                                                           interval=self.config.interval,
+                                                           max_records=self.max_records)
+        candles['range'] = (candles["high"]-candles["low"])/candles["close"]
+        try:
+            range_choice = [candles['range'].quantile(0.2),candles['range'].quantile(0.6),candles['range'].quantile(0.8)]
+            spread_multiplier = mid_price * Decimal( range_choice [data["range_inference"]['signal_atr']])
+            print('managed')
+        except:
+            spread_multiplier = Decimal(0.002) * mid_price
+            print('failed')
+
+        signal_vol = data["range_inference"]['signal_totrange']
+        vol_p40 = data["range_inference"]['range_p40']
+        vol_p80 = data["range_inference"]['range_p80']
+        if signal_vol == 0:
+            barrier_range = vol_p40*0.75
+        elif signal_vol == 1:
+            barrier_range = (vol_p40+vol_p80)/2
+        elif signal_vol == 2:
+            barrier_range = vol_p80*1.5
+
+        candles.ta.rsi(length=20, append=True)
+        candles["signal"] = 0
+        candles.loc[candles[f"RSI_20"] < 40, "signal"] = 1
+        candles.loc[candles[f"RSI_20"] > 60, "signal"] = -1
+        rsi_control = candles.iloc[-1]["signal"] if not candles.empty else 0
+
+        signal_std = data["direction_inference"]['signal_std']-1
+        signal_imba = data["direction_inference"]['signal_imba']-1
+        signal_ineq = data["direction_inference"]['signal_ineq']-1
+        signal_recent = data["direction_inference"]['signal_recent']-1
+
+        sig3 = min(max(int(sum([signal_std, signal_ineq, signal_recent])/2),-1),1)
+
+        base_signal = 0
+        if sig3==-1 and rsi_control != 1 and signal_imba != -1:
+            base_signal = -1
+        if sig3==1 and rsi_control != -1 and signal_imba != 1:
+            base_signal = 1
+
+        signal_direction = Decimal(base_signal)
+
+        if signal_direction != Decimal(0) or signal_imba != 0  or rsi_control != 0:
+            spread_multiplier = 2 * spread_multiplier
+
+        max_price_shift = spread_multiplier / 2
+
+        reference_price = mid_price + Decimal(max_price_shift * signal_direction)
+
+        self.processed_data = {"reference_price": reference_price, "spread_multiplier": spread_multiplier,'signal_direction':signal_direction}
+
+        self.take_profit =  Decimal(barrier_range)
+
+
+    def get_executor_config(self, level_id: str, price: Decimal, amount: Decimal, directional_bump = 0.005):
+        trade_type = self.get_trade_type_from_level_id(level_id)
+
+        if self.processed_data["signal_direction"] == Decimal(-1) and trade_type == TradeType.BUY :
+            price   = price * (1-Decimal(directional_bump))
+
+        if self.processed_data["signal_direction"] == Decimal(1) and trade_type != TradeType.BUY :
+            price   = price * (1+Decimal(directional_bump))
+
+
+        tb_reconfig = TripleBarrierConfig(stop_loss=self.config.stop_loss,
+                                          take_profit=self.take_profit,
+                                          time_limit=self.config.time_limit,
+                                          trailing_stop=self.config.trailing_stop,
+                                          open_order_type=OrderType.LIMIT,
+                                          take_profit_order_type=OrderType.LIMIT,
+                                          stop_loss_order_type=OrderType.MARKET,
+                                          time_limit_order_type=OrderType.MARKET)
+
+        return PositionExecutorConfig(
+            timestamp=time.time(),
+            level_id=level_id,
+            connector_name=self.config.connector_name,
+            trading_pair=self.config.trading_pair,
+            entry_price=price,
+            amount=amount,
+            triple_barrier_config=tb_reconfig,
+            leverage=self.config.leverage,
+            side=trade_type,
+        )

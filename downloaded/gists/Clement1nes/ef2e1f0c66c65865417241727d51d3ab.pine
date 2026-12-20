@@ -1,0 +1,524 @@
+import os
+import panel as pn
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns  # For correlation heatmap
+import traceback
+
+from datetime import datetime, timedelta, timezone
+from binance.client import Client
+
+###################################
+# Patched XGBClassifier for sklearn 1.7+ (remove if using <1.7)
+###################################
+from xgboost import XGBClassifier
+from sklearn.base import ClassifierMixin
+
+class PatchedXGBClassifier(XGBClassifier, ClassifierMixin):
+    """
+    Minimal patch for XGBoost with scikit-learn 1.7+.
+    Defines __sklearn_tags__ so it won't raise an error.
+    If your sklearn is <1.7, you can just use XGBClassifier directly.
+    """
+    def __sklearn_tags__(self):
+        return {
+            "estimator_type": "classifier",
+            "X_types": ["2darray"],
+            "requires_positive_X": False,
+            "requires_positive_y": False
+        }
+
+###################################
+# Sklearn Tools
+###################################
+from sklearn.model_selection import ParameterGrid
+from sklearn.metrics import accuracy_score, confusion_matrix, classification_report, roc_auc_score
+from sklearn.preprocessing import LabelEncoder
+
+pn.extension()
+
+###################################
+# 1) FETCH DATA
+###################################
+def fetch_data_from_binance(symbol, interval, days, api_key, api_secret):
+    client = Client(api_key, api_secret)
+    end_time = datetime.now(timezone.utc)
+    start_time = end_time - timedelta(days=days)
+
+    klines = client.get_historical_klines(
+        symbol=symbol,
+        interval=interval,
+        start_str=str(start_time),
+        end_str=str(end_time)
+    )
+    if not klines:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(klines, columns=[
+        'open_time','Open','High','Low','Close','Volume','close_time',
+        'quote_asset_volume','number_of_trades','taker_buy_base',
+        'taker_buy_quote','ignore'
+    ])
+    df['Open']   = df['Open'].astype(float)
+    df['High']   = df['High'].astype(float)
+    df['Low']    = df['Low'].astype(float)
+    df['Close']  = df['Close'].astype(float)
+    df['Volume'] = df['Volume'].astype(float)
+
+    df['Datetime'] = pd.to_datetime(df['open_time'], unit='ms')
+    df.set_index('Datetime', inplace=True)
+
+    df.drop(columns=[
+        'open_time','close_time','quote_asset_volume','number_of_trades',
+        'taker_buy_base','taker_buy_quote','ignore'
+    ], inplace=True)
+
+    return df
+
+###################################
+# 2) INDICATORS
+###################################
+import pandas_ta as ta
+
+# Updated options with requested indicators
+INDICATOR_OPTIONS = [
+    'SMA', 'EMA', 'MACD', 'RSI', 'BBANDS',
+    'STOCHRSI', 'OBV',        # Momentum / Volume
+    'VWAP', 'CMF', 'MFI',     # Advanced volume analysis
+    'VOL_SMA',                # Volume SMA
+    'ATR', 'KELT',            # Volatility
+    'CCI', 'WILLR',           # Momentum oscillators
+    'ICHIMOKU', 'VORTEX'      # Trend following
+]
+
+def add_indicators(df, indicators):
+    """
+    Add the requested indicators from pandas_ta (or custom logic).
+    """
+    if 'SMA' in indicators:
+        df.ta.sma(length=50, append=True)
+    if 'EMA' in indicators:
+        df.ta.ema(length=50, append=True)
+    if 'MACD' in indicators:
+        df.ta.macd(fast=12, slow=26, append=True)
+    if 'RSI' in indicators:
+        df.ta.rsi(length=14, append=True)
+    if 'BBANDS' in indicators:
+        df.ta.bbands(length=20, append=True)
+    if 'STOCHRSI' in indicators:
+        df.ta.stochrsi(append=True)
+    if 'OBV' in indicators:
+        df.ta.obv(append=True)
+    if 'VWAP' in indicators:
+        df.ta.vwap(append=True)
+    if 'CMF' in indicators:
+        df.ta.cmf(append=True)
+    if 'MFI' in indicators:
+        df.ta.mfi(append=True)
+    if 'VOL_SMA' in indicators:
+        # We'll just add a 20-bar rolling mean of the 'Volume' column
+        df['VOL_SMA_20'] = df['Volume'].rolling(20).mean()
+
+    if 'ATR' in indicators:
+        df.ta.atr(length=14, append=True)
+    if 'KELT' in indicators:
+        df.ta.kc(append=True)  # Keltner Channels (default params)
+
+    if 'CCI' in indicators:
+        df.ta.cci(length=20, append=True)
+    if 'WILLR' in indicators:
+        df.ta.willr(length=14, append=True)
+
+    if 'ICHIMOKU' in indicators:
+        # Ichimoku Cloud (default lengths: 9, 26, 52)
+        df.ta.ichimoku(append=True)
+    if 'VORTEX' in indicators:
+        df.ta.vortex(append=True)  # default length=14
+
+    return df
+
+###################################
+# 3) NATURAL SIGNALS
+###################################
+def create_natural_signals(df, window_size=2):
+    """
+    Compare Close[i] vs Close[i - window_size].
+    If >0 => 'long', if <0 => 'short', else => 'neutral'.
+    """
+    df = df.copy()
+    df['Signal'] = None
+    for i in range(window_size, len(df)):
+        diff = df['Close'].iloc[i] - df['Close'].iloc[i - window_size]
+        if diff > 0:
+            df.at[df.index[i], 'Signal'] = 'long'
+        elif diff < 0:
+            df.at[df.index[i], 'Signal'] = 'short'
+        else:
+            df.at[df.index[i], 'Signal'] = 'neutral'
+    return df
+
+###################################
+# 4) WALK-FORWARD OPTIMIZATION
+###################################
+def walk_forward_optimization(df, param_grid, n_splits=3, min_train_size=100):
+    """
+    Splits df in time-based segments, tries param_grid on each,
+    picks best by accuracy, returns list of results.
+    """
+    from sklearn.model_selection import ParameterGrid
+    results = []
+    n_rows = len(df)
+    if n_rows < min_train_size:
+        return []
+
+    split_size = (n_rows - min_train_size) // n_splits
+    if split_size < 1:
+        split_size = 1
+
+    current_train_end = min_train_size
+
+    for split_idx in range(n_splits):
+        train_df = df.iloc[:current_train_end].copy()
+        if split_idx == n_splits - 1:
+            val_end = n_rows
+        else:
+            val_end = current_train_end + split_size
+
+        val_df = df.iloc[current_train_end:val_end].copy()
+
+        # Remove 'neutral' => binary classification
+        train_df = train_df[train_df['Signal'] != 'neutral']
+        val_df   = val_df[val_df['Signal']   != 'neutral']
+        if len(train_df) < 10 or len(val_df) < 10:
+            break
+
+        X_train = train_df.drop('Signal', axis=1)
+        y_train = train_df['Signal']
+        X_val   = val_df.drop('Signal', axis=1)
+        y_val   = val_df['Signal']
+
+        le = LabelEncoder()
+        y_train_enc = le.fit_transform(y_train)  # 'long'->1, 'short'->0
+        y_val_enc   = le.transform(y_val)
+
+        best_params = None
+        best_score  = -np.inf
+        best_model  = None
+
+        for params in ParameterGrid(param_grid):
+            model = PatchedXGBClassifier(**params)
+            model.fit(X_train, y_train_enc)
+            y_pred = model.predict(X_val)
+            score = accuracy_score(y_val_enc, y_pred)
+            if score > best_score:
+                best_score  = score
+                best_params = params
+                best_model  = model
+
+        # Evaluate final best model on val
+        y_pred = best_model.predict(X_val)
+        y_prob = best_model.predict_proba(X_val)[:,1]
+        val_acc = accuracy_score(y_val_enc, y_pred)
+        val_auc = roc_auc_score(y_val_enc, y_prob)
+
+        results.append({
+            'split_index': split_idx,
+            'train_range': (0, current_train_end),
+            'val_range':   (current_train_end, val_end),
+            'best_params': best_params,
+            'accuracy':    val_acc,
+            'auc':         val_auc
+        })
+
+        current_train_end = val_end
+        if current_train_end >= n_rows:
+            break
+
+    return results
+
+###################################
+# 5) SIMPLE BACKTEST
+###################################
+def backtest_strategy(df, top_indicators):
+    """
+    Demo strategy referencing top_indicators means for 'long' vs. 'short' signals,
+    then sim trades with a basic TP/SL approach.
+    """
+    df_long  = df[df['Signal'] == 'long']
+    df_short = df[df['Signal'] == 'short']
+
+    long_means  = df_long[top_indicators].mean()  if not df_long.empty  else df[top_indicators].mean()
+    short_means = df_short[top_indicators].mean() if not df_short.empty else df[top_indicators].mean()
+
+    def strategy_signal(row):
+        cond_long  = all(row[ind] > long_means[ind]  for ind in top_indicators)
+        cond_short = all(row[ind] < short_means[ind] for ind in top_indicators)
+        if cond_long:
+            return 'long'
+        elif cond_short:
+            return 'short'
+        else:
+            return 'neutral'
+
+    df['Strategy_Signal'] = df.apply(strategy_signal, axis=1)
+
+    max_trades_per_day = 5
+    hours_passed = 0
+    trade_count_today = 0
+
+    initial_balance = 1000
+    balance = initial_balance
+    position = None
+    entry_price = 0
+
+    long_tp_pct = 1.02
+    long_sl_pct = 0.98
+    short_tp_pct = 0.98
+    short_sl_pct = 1.02
+
+    leverage = 1
+    equity_curve = []
+    equity_dates = []
+
+    for i in range(1, len(df)):
+        hours_passed += 1
+        if hours_passed >= 24:
+            trade_count_today = 0
+            hours_passed = 0
+
+        if position:
+            if position == 'long':
+                if (df['Close'].iloc[i] >= entry_price * long_tp_pct or
+                    df['Close'].iloc[i] <= entry_price * long_sl_pct):
+                    pct_change = (df['Close'].iloc[i] - entry_price) / entry_price
+                    balance *= (1 + pct_change * leverage)
+                    position = None
+                    equity_dates.append(df.index[i])
+                    equity_curve.append(balance)
+            else:  # short
+                if (df['Close'].iloc[i] <= entry_price * short_tp_pct or
+                    df['Close'].iloc[i] >= entry_price * short_sl_pct):
+                    pct_change = (entry_price - df['Close'].iloc[i]) / entry_price
+                    balance *= (1 + pct_change * leverage)
+                    position = None
+                    equity_dates.append(df.index[i])
+                    equity_curve.append(balance)
+        else:
+            if trade_count_today < max_trades_per_day:
+                sig = df['Strategy_Signal'].iloc[i]
+                if sig == 'long':
+                    position = 'long'
+                    entry_price = df['Close'].iloc[i]
+                    trade_count_today += 1
+                    equity_dates.append(df.index[i])
+                    equity_curve.append(balance)
+                elif sig == 'short':
+                    position = 'short'
+                    entry_price = df['Close'].iloc[i]
+                    trade_count_today += 1
+                    equity_dates.append(df.index[i])
+                    equity_curve.append(balance)
+
+    if position:
+        final_price = df['Close'].iloc[-1]
+        if position == 'long':
+            pct_change = (final_price - entry_price) / entry_price
+            balance *= (1 + pct_change * leverage)
+        else:  # short
+            pct_change = (entry_price - final_price) / entry_price
+            balance *= (1 + pct_change * leverage)
+        equity_dates.append(df.index[-1])
+        equity_curve.append(balance)
+
+    total_return = (balance - initial_balance) / initial_balance * 100
+    return balance, total_return, equity_curve, equity_dates
+
+###################################
+# 6) PANEL DASHBOARD
+###################################
+def create_dashboard():
+    DEFAULT_API_KEY = os.getenv("BINANCE_API_KEY", "MY_BINANCE_API_KEY")
+    DEFAULT_API_SECRET = os.getenv("BINANCE_API_SECRET", "MY_BINANCE_API_SECRET")
+
+    api_key_widget = pn.widgets.TextInput(name="Binance API Key", value=DEFAULT_API_KEY)
+    api_secret_widget = pn.widgets.PasswordInput(name="Binance API Secret", value=DEFAULT_API_SECRET)
+    symbol_widget = pn.widgets.TextInput(name="Symbol", value="BTCUSDT")
+    timeframe_widget = pn.widgets.Select(name="Timeframe", options=["1m","5m","15m","30m","1h","2h","4h","1d"], value="5m")
+    days_widget = pn.widgets.IntSlider(name="Days to Fetch", start=1, end=300, value=30)
+
+    # Indicators, including all you requested
+    indicator_widget = pn.widgets.CheckBoxGroup(
+        name="Indicators to Include",
+        value=["SMA","EMA"],  # default selection
+        options=INDICATOR_OPTIONS
+    )
+
+    splits_widget = pn.widgets.IntSlider(name="Number of Splits (WFO)", start=1, end=10, value=3)
+    train_size_widget = pn.widgets.IntSlider(name="Min Training Size", start=50, end=1000, value=200)
+
+    # Hard-coded param grid for demonstration
+    param_grid = {
+        "n_estimators": [50, 100],
+        "max_depth": [3, 5],
+        "learning_rate": [0.05, 0.1]
+    }
+
+    run_button = pn.widgets.Button(name="Run with Natural Signals + WFO", button_type="primary")
+    pipeline_output = pn.Column()
+
+    def run_pipeline(event):
+        pipeline_output.clear()
+        try:
+            df = fetch_data_from_binance(
+                symbol_widget.value,
+                timeframe_widget.value,
+                days_widget.value,
+                api_key_widget.value,
+                api_secret_widget.value
+            )
+        except Exception as e:
+            pipeline_output.append(pn.pane.Markdown(f"**Error**: {e}", style={'color': 'red'}))
+            return
+
+        if df.empty:
+            pipeline_output.append(pn.pane.Markdown("No data fetched. Check symbol/timeframe/days.", style={'color': 'red'}))
+            return
+
+        # 1) Add chosen indicators
+        add_indicators(df, indicator_widget.value)
+        # 2) Natural signals
+        df = create_natural_signals(df, window_size=2)
+        df.dropna(inplace=True)
+
+        # Optional correlation
+        numeric_cols = df.select_dtypes(include=np.number).columns
+        corr = df[numeric_cols].corr()
+
+        # 3) Walk-forward
+        wfo_results = walk_forward_optimization(
+            df,
+            param_grid,
+            n_splits=splits_widget.value,
+            min_train_size=train_size_widget.value
+        )
+
+        if not wfo_results:
+            pipeline_output.append(pn.pane.Markdown("No WFO results (not enough data or splits)."))
+            return
+
+        # Summarize
+        wfo_summary = "## Walk-Forward Results\n"
+        for res in wfo_results:
+            wfo_summary += (f"Split {res['split_index']}: "
+                            f"Train={res['train_range']}, "
+                            f"Val={res['val_range']}, "
+                            f"BestParams={res['best_params']}, "
+                            f"Acc={res['accuracy']:.4f}, "
+                            f"AUC={res['auc']:.4f}\n\n")
+
+        # === CHART 1: WFO Accuracy & AUC per split ===
+        splits = [r['split_index'] for r in wfo_results]
+        accs   = [r['accuracy']    for r in wfo_results]
+        aucs   = [r['auc']         for r in wfo_results]
+
+        fig_wfo, ax_wfo = plt.subplots(figsize=(6,4))
+        ax_wfo.plot(splits, accs, marker='o', label='Accuracy')
+        ax_wfo.plot(splits, aucs, marker='x', label='AUC')
+        ax_wfo.set_title("WFO Accuracy & AUC per Split")
+        ax_wfo.set_xlabel("Split Index")
+        ax_wfo.set_ylabel("Score")
+        ax_wfo.grid(True)
+        ax_wfo.legend()
+        fig_wfo.tight_layout()
+
+        # Use the final best params for a full training (minus neutral)
+        final_params = wfo_results[-1]['best_params']
+        df2 = df[df['Signal'] != 'neutral'].copy()
+        if df2.empty:
+            pipeline_output.append(pn.pane.Markdown("All signals were neutral, can't train final model."))
+            return
+
+        X_all = df2.drop('Signal', axis=1)
+        y_all = df2['Signal']
+        le = LabelEncoder()
+        y_all_enc = le.fit_transform(y_all)
+
+        final_model = PatchedXGBClassifier(**final_params)
+        final_model.fit(X_all, y_all_enc)
+
+        importances = final_model.feature_importances_
+        sorted_idx  = np.argsort(importances)[::-1]
+        feat_names  = X_all.columns
+        top_5       = feat_names[sorted_idx][:5]
+
+        # === CHART 2: Backtest Equity Curve
+        final_balance, total_return, equity_curve, equity_dates = backtest_strategy(df, top_5)
+        fig_equity, ax_equity = plt.subplots(figsize=(6,4))
+        ax_equity.plot(equity_dates, equity_curve, color='magenta')
+        ax_equity.set_title("Backtest Equity Curve")
+        ax_equity.set_xlabel("Datetime")
+        ax_equity.set_ylabel("Balance")
+        ax_equity.grid(True)
+        fig_equity.tight_layout()
+
+        # === CHART 3: Feature Importances (Indicator Weighting)
+        fig_feat, ax_feat = plt.subplots(figsize=(6,4))
+        ax_feat.barh(feat_names[sorted_idx], importances[sorted_idx])
+        ax_feat.set_title("Feature Importances (Indicator Weighting)")
+        ax_feat.invert_yaxis()
+        fig_feat.tight_layout()
+
+        # === CHART 4: Correlation Heatmap
+        fig_corr, ax_corr = plt.subplots(figsize=(6,4))
+        sns.heatmap(corr, ax=ax_corr, cmap='viridis', annot=False)
+        ax_corr.set_title("Correlation Heatmap")
+        fig_corr.tight_layout()
+
+        # Summarize final
+        final_md = f"""
+**Walk-Forward Summary**  
+{wfo_summary}
+
+**Final Best Params**: {final_params}  
+
+**Final Balance**: ${final_balance:.2f}  
+**Total Return**: {total_return:.2f}%
+"""
+
+        pipeline_output.append(
+            pn.Column(
+                pn.pane.Markdown(final_md),
+                # 4 plots:
+                pn.pane.Matplotlib(fig_wfo),     # WFO Accuracy & AUC
+                pn.pane.Matplotlib(fig_equity),  # Equity Curve
+                pn.pane.Matplotlib(fig_feat),    # Feature Importances
+                pn.pane.Matplotlib(fig_corr),    # Correlation Heatmap
+                sizing_mode='stretch_width'
+            )
+        )
+
+    run_button.on_click(run_pipeline)
+
+    widget_box = pn.WidgetBox(
+        "# Binance Credentials",
+        api_key_widget,
+        api_secret_widget,
+        "# Data Settings",
+        symbol_widget,
+        timeframe_widget,
+        days_widget,
+        "# Indicators (Choose as many as you like)",
+        indicator_widget,
+        "# Walk-Forward Settings",
+        splits_widget,
+        train_size_widget,
+        run_button
+    )
+
+    dashboard = pn.Row(widget_box, pipeline_output)
+    return dashboard
+
+if __name__ == "__main__":
+    dash = create_dashboard()
+    pn.serve(dash, show=True)

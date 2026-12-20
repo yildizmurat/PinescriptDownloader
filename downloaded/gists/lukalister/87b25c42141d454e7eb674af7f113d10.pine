@@ -1,0 +1,910 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const (
+	statusSuccess = "success"
+	statusFailed  = "failed"
+	statusSkipped = "skipped"
+	statusCached  = "cached"
+
+	summaryFilename  = "summary.jsonl"
+	stateFilename    = "state.json"
+	stateTmpFilename = "state.json.tmp"
+)
+
+type runConfig struct {
+	jobsPath string
+	outDir   string
+	parallel int
+	resume   bool
+}
+
+type job struct {
+	ID      string   `json:"id"`
+	Cmd     string   `json:"cmd"`
+	Needs   []string `json:"needs,omitempty"`
+	Retries int      `json:"retries,omitempty"`
+}
+
+type result struct {
+	ID       string `json:"id"`
+	Status   string `json:"status"`
+	ExitCode int    `json:"exit_code"`
+	Attempts int    `json:"attempts"`
+}
+
+type stateEntry struct {
+	ID       string `json:"id"`
+	Cmd      string `json:"cmd"`
+	Status   string `json:"status"`
+	ExitCode int    `json:"exit_code"`
+	Attempts int    `json:"attempts"`
+}
+
+type validationError struct {
+	message string
+}
+
+func (e validationError) Error() string {
+	return "VALIDATION_ERROR: " + e.message
+}
+
+func main() {
+	if err := run(os.Args[1:], os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string, stdout *os.File) error {
+	cfg, err := parseArgs(args)
+	if err != nil {
+		return err
+	}
+
+	jobs, err := loadJobs(cfg.jobsPath)
+	if err != nil {
+		return err
+	}
+
+	if err := os.MkdirAll(cfg.outDir, 0755); err != nil {
+		return fmt.Errorf("create output directory: %w", err)
+	}
+
+	state := map[string]stateEntry{}
+	if cfg.resume {
+		state, err = loadState(cfg.outDir)
+		if err != nil {
+			return err
+		}
+	}
+
+	results, err := executeJobs(jobs, cfg.outDir, cfg.parallel, state)
+	if err != nil {
+		return err
+	}
+
+	summaryPath := filepath.Join(cfg.outDir, summaryFilename)
+	summaryFile, err := os.Create(summaryPath)
+	if err != nil {
+		return fmt.Errorf("create summary file: %w", err)
+	}
+	defer summaryFile.Close()
+
+	summaryWriter := bufio.NewWriter(summaryFile)
+
+	for _, res := range results {
+		if err := writeSummaryLine(summaryWriter, stdout, res); err != nil {
+			return err
+		}
+	}
+	if err := summaryWriter.Flush(); err != nil {
+		return fmt.Errorf("flush summary: %w", err)
+	}
+
+	if err := writeState(cfg.outDir, buildState(state, jobs, results)); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func parseArgs(args []string) (runConfig, error) {
+	cfg := runConfig{parallel: 1}
+
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		return cfg, usageError()
+	}
+	if args[0] != "run" {
+		return cfg, fmt.Errorf("unknown command %q\n%s", args[0], usage())
+	}
+
+	for i := 1; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--out":
+			i++
+			if i >= len(args) {
+				return cfg, fmt.Errorf("missing value for --out\n%s", usage())
+			}
+			cfg.outDir = args[i]
+		case strings.HasPrefix(arg, "--out="):
+			cfg.outDir = strings.TrimPrefix(arg, "--out=")
+			if cfg.outDir == "" {
+				return cfg, fmt.Errorf("missing value for --out\n%s", usage())
+			}
+		case arg == "--parallel":
+			i++
+			if i >= len(args) {
+				return cfg, fmt.Errorf("missing value for --parallel\n%s", usage())
+			}
+			parallel, err := parseParallel(args[i])
+			if err != nil {
+				return cfg, err
+			}
+			cfg.parallel = parallel
+		case strings.HasPrefix(arg, "--parallel="):
+			parallel, err := parseParallel(strings.TrimPrefix(arg, "--parallel="))
+			if err != nil {
+				return cfg, err
+			}
+			cfg.parallel = parallel
+		case arg == "--resume":
+			cfg.resume = true
+		case strings.HasPrefix(arg, "-"):
+			return cfg, fmt.Errorf("unknown flag %q\n%s", arg, usage())
+		default:
+			if cfg.jobsPath != "" {
+				return cfg, fmt.Errorf("unexpected argument %q\n%s", arg, usage())
+			}
+			cfg.jobsPath = arg
+		}
+	}
+
+	if cfg.jobsPath == "" {
+		return cfg, fmt.Errorf("missing jobs file\n%s", usage())
+	}
+	if cfg.outDir == "" {
+		return cfg, fmt.Errorf("missing --out\n%s", usage())
+	}
+
+	return cfg, nil
+}
+
+func parseParallel(value string) (int, error) {
+	parallel, err := strconv.Atoi(value)
+	if err != nil || parallel < 1 {
+		return 0, fmt.Errorf("invalid --parallel %q: must be a positive integer", value)
+	}
+	return parallel, nil
+}
+
+func usageError() error {
+	return errors.New(usage())
+}
+
+func usage() string {
+	return "usage: minirun run jobs.json --out ./out [--parallel N] [--resume]"
+}
+
+func loadJobs(path string) ([]job, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read jobs file: %w", err)
+	}
+
+	var rawJobs []map[string]json.RawMessage
+	if err := json.Unmarshal(data, &rawJobs); err != nil {
+		return nil, validationError{message: "invalid JSON"}
+	}
+
+	jobs := make([]job, 0, len(rawJobs))
+	seen := make(map[string]struct{}, len(rawJobs))
+	for _, raw := range rawJobs {
+		idRaw, ok := raw["id"]
+		if !ok {
+			return nil, validationError{message: "empty id"}
+		}
+		if isJSONNull(idRaw) {
+			return nil, validationError{message: "empty id"}
+		}
+		id, err := decodeString(idRaw)
+		if err != nil {
+			return nil, validationError{message: "invalid JSON"}
+		}
+		if strings.TrimSpace(id) == "" {
+			return nil, validationError{message: "empty id"}
+		}
+		if jobIDEscapesPath(id) {
+			return nil, validationError{message: "path escape through job id: " + id}
+		}
+		if _, ok := seen[id]; ok {
+			return nil, validationError{message: "duplicate job id: " + id}
+		}
+		seen[id] = struct{}{}
+
+		cmdRaw, ok := raw["cmd"]
+		if !ok {
+			return nil, validationError{message: "missing cmd: " + id}
+		}
+		if isJSONNull(cmdRaw) {
+			return nil, validationError{message: "missing cmd: " + id}
+		}
+		cmd, err := decodeString(cmdRaw)
+		if err != nil {
+			return nil, validationError{message: "invalid JSON"}
+		}
+		if strings.TrimSpace(cmd) == "" {
+			return nil, validationError{message: "missing cmd: " + id}
+		}
+
+		needs, err := decodeNeeds(raw["needs"])
+		if err != nil {
+			return nil, validationError{message: "invalid JSON"}
+		}
+
+		retries, err := decodeRetries(raw["retries"])
+		if err != nil {
+			return nil, err
+		}
+
+		jobs = append(jobs, job{ID: id, Cmd: cmd, Needs: needs, Retries: retries})
+	}
+
+	if err := validateOutputPaths(jobs); err != nil {
+		return nil, err
+	}
+
+	return orderJobs(jobs)
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return strings.TrimSpace(string(raw)) == "null"
+}
+
+func decodeString(raw json.RawMessage) (string, error) {
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", err
+	}
+	return value, nil
+}
+
+func decodeNeeds(raw json.RawMessage) ([]string, error) {
+	if len(raw) == 0 || isJSONNull(raw) {
+		return nil, nil
+	}
+
+	var needs []string
+	if err := json.Unmarshal(raw, &needs); err != nil {
+		return nil, err
+	}
+	return needs, nil
+}
+
+func decodeRetries(raw json.RawMessage) (int, error) {
+	if len(raw) == 0 || isJSONNull(raw) {
+		return 0, nil
+	}
+
+	var retries int
+	if err := json.Unmarshal(raw, &retries); err != nil {
+		return 0, validationError{message: "invalid JSON"}
+	}
+	if retries < 0 {
+		return 0, validationError{message: "retries must be non-negative"}
+	}
+
+	return retries, nil
+}
+
+func jobIDEscapesPath(id string) bool {
+	if filepath.IsAbs(id) {
+		return true
+	}
+
+	parts := strings.FieldsFunc(id, func(r rune) bool {
+		return r == '/' || r == '\\'
+	})
+	for _, part := range parts {
+		if part == ".." {
+			return true
+		}
+	}
+
+	clean := filepath.Clean(id)
+	return clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator))
+}
+
+func validateOutputPaths(jobs []job) error {
+	paths := newPathReservations()
+	paths.addRunnerFile(summaryFilename)
+	paths.addRunnerFile(stateFilename)
+	paths.addRunnerFile(stateTmpFilename)
+
+	for _, j := range jobs {
+		dir := filepath.Clean(j.ID)
+		if !paths.reserveJobDir(dir) {
+			return validationError{message: "output path conflict: " + j.ID}
+		}
+
+		for attempt := 1; attempt <= 1+j.Retries; attempt++ {
+			for _, ext := range []string{".stdout", ".stderr"} {
+				file := filepath.Join(dir, fmt.Sprintf("attempt-%d%s", attempt, ext))
+				if !paths.reserveFile(file) {
+					return validationError{message: "output path conflict: " + j.ID}
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+type pathReservations struct {
+	files   map[string]struct{}
+	dirs    map[string]struct{}
+	jobDirs map[string]struct{}
+}
+
+func newPathReservations() pathReservations {
+	return pathReservations{
+		files:   map[string]struct{}{},
+		dirs:    map[string]struct{}{},
+		jobDirs: map[string]struct{}{},
+	}
+}
+
+func (r pathReservations) addRunnerFile(path string) {
+	r.files[filepath.Clean(path)] = struct{}{}
+}
+
+func (r pathReservations) reserveJobDir(path string) bool {
+	path = filepath.Clean(path)
+	if _, ok := r.jobDirs[path]; ok {
+		return false
+	}
+	if _, ok := r.files[path]; ok {
+		return false
+	}
+	if r.hasFileAncestor(path) {
+		return false
+	}
+
+	r.jobDirs[path] = struct{}{}
+	r.addDirAndAncestors(path)
+	return true
+}
+
+func (r pathReservations) reserveFile(path string) bool {
+	path = filepath.Clean(path)
+	if _, ok := r.files[path]; ok {
+		return false
+	}
+	if _, ok := r.dirs[path]; ok {
+		return false
+	}
+	if r.hasFileAncestor(path) {
+		return false
+	}
+
+	r.files[path] = struct{}{}
+	return true
+}
+
+func (r pathReservations) addDirAndAncestors(path string) {
+	for path != "." && path != string(os.PathSeparator) {
+		r.dirs[path] = struct{}{}
+		parent := filepath.Dir(path)
+		if parent == "." || parent == path {
+			return
+		}
+		path = parent
+	}
+}
+
+func (r pathReservations) hasFileAncestor(path string) bool {
+	for {
+		parent := filepath.Dir(path)
+		if parent == "." || parent == path {
+			return false
+		}
+		if _, ok := r.files[parent]; ok {
+			return true
+		}
+		path = parent
+	}
+}
+
+func orderJobs(jobs []job) ([]job, error) {
+	byID := make(map[string]job, len(jobs))
+	inputIndex := make(map[string]int, len(jobs))
+	for i, j := range jobs {
+		byID[j.ID] = j
+		inputIndex[j.ID] = i
+	}
+
+	needsByID := make(map[string][]string, len(jobs))
+	for _, j := range jobs {
+		needs := append([]string(nil), j.Needs...)
+		for _, dep := range needs {
+			if _, ok := byID[dep]; !ok {
+				return nil, validationError{message: "unknown dependency: " + j.ID + " needs " + dep}
+			}
+		}
+		sort.SliceStable(needs, func(i, k int) bool {
+			return inputIndex[needs[i]] < inputIndex[needs[k]]
+		})
+		needsByID[j.ID] = needs
+	}
+
+	const (
+		visiting = 1
+		visited  = 2
+	)
+
+	state := make(map[string]int, len(jobs))
+	stack := make([]string, 0, len(jobs))
+	ordered := make([]job, 0, len(jobs))
+
+	var visit func(string) error
+	visit = func(id string) error {
+		switch state[id] {
+		case visiting:
+			return validationError{message: "dependency cycle: " + cyclePath(stack, id)}
+		case visited:
+			return nil
+		}
+
+		state[id] = visiting
+		stack = append(stack, id)
+		for _, dep := range needsByID[id] {
+			if err := visit(dep); err != nil {
+				return err
+			}
+		}
+		stack = stack[:len(stack)-1]
+		state[id] = visited
+		ordered = append(ordered, byID[id])
+
+		return nil
+	}
+
+	for _, j := range jobs {
+		if err := visit(j.ID); err != nil {
+			return nil, err
+		}
+	}
+
+	return ordered, nil
+}
+
+func cyclePath(stack []string, repeated string) string {
+	start := 0
+	for i, id := range stack {
+		if id == repeated {
+			start = i
+			break
+		}
+	}
+
+	path := append([]string(nil), stack[start:]...)
+	path = append(path, repeated)
+	return strings.Join(path, " -> ")
+}
+
+func loadState(outDir string) (map[string]stateEntry, error) {
+	path := filepath.Join(outDir, stateFilename)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]stateEntry{}, nil
+		}
+		return nil, fmt.Errorf("read state file: %w", err)
+	}
+
+	state := map[string]stateEntry{}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return state, nil
+	}
+	if err := json.Unmarshal(data, &state); err != nil {
+		return nil, fmt.Errorf("parse state file: %w", err)
+	}
+	if state == nil {
+		state = map[string]stateEntry{}
+	}
+
+	return state, nil
+}
+
+func buildState(previous map[string]stateEntry, jobs []job, results []result) map[string]stateEntry {
+	next := make(map[string]stateEntry, len(previous)+len(jobs))
+	for id, entry := range previous {
+		next[id] = entry
+	}
+
+	for i, res := range results {
+		status := res.Status
+		if status == statusCached {
+			if entry, ok := previous[res.ID]; ok {
+				entry.ID = res.ID
+				entry.Cmd = jobs[i].Cmd
+				entry.Status = statusSuccess
+				next[res.ID] = entry
+				continue
+			}
+			status = statusSuccess
+		}
+
+		next[res.ID] = stateEntry{
+			ID:       res.ID,
+			Cmd:      jobs[i].Cmd,
+			Status:   status,
+			ExitCode: res.ExitCode,
+			Attempts: res.Attempts,
+		}
+	}
+
+	return next
+}
+
+func writeState(outDir string, state map[string]stateEntry) error {
+	path := filepath.Join(outDir, stateFilename)
+	tmpPath := path + ".tmp"
+
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode state file: %w", err)
+	}
+	data = append(data, '\n')
+
+	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+		return fmt.Errorf("write state file: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("replace state file: %w", err)
+	}
+
+	return nil
+}
+
+func cachedResult(j job, state map[string]stateEntry) (result, bool) {
+	entry, ok := state[j.ID]
+	if !ok || entry.ID != j.ID || entry.Status != statusSuccess || entry.ExitCode != 0 || entry.Cmd != j.Cmd {
+		return result{}, false
+	}
+
+	return result{
+		ID:       j.ID,
+		Status:   statusCached,
+		ExitCode: entry.ExitCode,
+		Attempts: 0,
+	}, true
+}
+
+func resultAllowsDependents(status string) bool {
+	return status == statusSuccess || status == statusCached
+}
+
+type jobOutcome struct {
+	index  int
+	result result
+	err    error
+}
+
+type scheduler struct {
+	jobs     []job
+	outDir   string
+	parallel int
+	state    map[string]stateEntry
+
+	results       []result
+	dependents    [][]int
+	remainingDeps []int
+	depFailed     []bool
+	done          []bool
+	ready         []int
+	outcomes      chan jobOutcome
+	completed     int
+	running       int
+}
+
+func executeJobs(jobs []job, outDir string, parallel int, state map[string]stateEntry) ([]result, error) {
+	return newScheduler(jobs, outDir, parallel, state).run()
+}
+
+func newScheduler(jobs []job, outDir string, parallel int, state map[string]stateEntry) *scheduler {
+	indexByID := make(map[string]int, len(jobs))
+	for i, j := range jobs {
+		indexByID[j.ID] = i
+	}
+
+	dependents := make([][]int, len(jobs))
+	remainingDeps := make([]int, len(jobs))
+	for i, j := range jobs {
+		remainingDeps[i] = len(j.Needs)
+		for _, depID := range j.Needs {
+			depIndex := indexByID[depID]
+			dependents[depIndex] = append(dependents[depIndex], i)
+		}
+	}
+	for i := range dependents {
+		sort.Ints(dependents[i])
+	}
+
+	ready := make([]int, 0, len(jobs))
+	for i := range jobs {
+		if remainingDeps[i] == 0 {
+			ready = append(ready, i)
+		}
+	}
+
+	return &scheduler{
+		jobs:          jobs,
+		outDir:        outDir,
+		parallel:      parallel,
+		state:         state,
+		results:       make([]result, len(jobs)),
+		dependents:    dependents,
+		remainingDeps: remainingDeps,
+		depFailed:     make([]bool, len(jobs)),
+		done:          make([]bool, len(jobs)),
+		ready:         ready,
+		outcomes:      make(chan jobOutcome),
+	}
+}
+
+func (s *scheduler) run() ([]result, error) {
+	for s.completed < len(s.jobs) {
+		if err := s.startReadyJobs(); err != nil {
+			return nil, err
+		}
+
+		if s.completed == len(s.jobs) {
+			break
+		}
+		if s.running == 0 {
+			return nil, errors.New("internal scheduler deadlock")
+		}
+
+		if err := s.receiveOutcome(); err != nil {
+			s.drainRunning()
+			return nil, err
+		}
+	}
+
+	return s.results, nil
+}
+
+func (s *scheduler) startReadyJobs() error {
+	for s.running < s.parallel && len(s.ready) > 0 {
+		index := s.ready[0]
+		s.ready = s.ready[1:]
+		if res, ok := cachedResult(s.jobs[index], s.state); ok {
+			if err := s.finish(index, res); err != nil {
+				return err
+			}
+			continue
+		}
+		s.launch(index)
+	}
+
+	return nil
+}
+
+func (s *scheduler) launch(index int) {
+	s.running++
+	go func() {
+		res, err := runJob(s.jobs[index], s.outDir)
+		s.outcomes <- jobOutcome{index: index, result: res, err: err}
+	}()
+}
+
+func (s *scheduler) receiveOutcome() error {
+	outcome := <-s.outcomes
+	s.running--
+	if outcome.err != nil {
+		return outcome.err
+	}
+	return s.finish(outcome.index, outcome.result)
+}
+
+func (s *scheduler) finish(index int, res result) error {
+	if s.done[index] {
+		return nil
+	}
+
+	s.done[index] = true
+	s.results[index] = res
+	s.completed++
+
+	for _, child := range s.dependents[index] {
+		s.remainingDeps[child]--
+		if !resultAllowsDependents(res.Status) {
+			s.depFailed[child] = true
+		}
+		if s.remainingDeps[child] != 0 {
+			continue
+		}
+
+		if s.depFailed[child] {
+			skipped, err := skipJob(s.jobs[child], s.outDir)
+			if err != nil {
+				return err
+			}
+			if err := s.finish(child, skipped); err != nil {
+				return err
+			}
+			continue
+		}
+
+		s.ready = append(s.ready, child)
+		sort.Ints(s.ready)
+	}
+
+	return nil
+}
+
+func (s *scheduler) drainRunning() {
+	for s.running > 0 {
+		<-s.outcomes
+		s.running--
+	}
+}
+
+func writeSummaryLine(summaryWriter *bufio.Writer, stdout *os.File, res result) error {
+	line, err := json.Marshal(res)
+	if err != nil {
+		return fmt.Errorf("encode summary for job %q: %w", res.ID, err)
+	}
+
+	if _, err := summaryWriter.Write(line); err != nil {
+		return fmt.Errorf("write summary: %w", err)
+	}
+	if err := summaryWriter.WriteByte('\n'); err != nil {
+		return fmt.Errorf("write summary newline: %w", err)
+	}
+	if _, err := fmt.Fprintln(stdout, string(line)); err != nil {
+		return fmt.Errorf("write stdout summary: %w", err)
+	}
+
+	return nil
+}
+
+func runJob(j job, outDir string) (result, error) {
+	maxAttempts := 1 + j.Retries
+	exitCode := -1
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		stdoutFile, stderrFile, err := createAttemptOutputFiles(j, outDir, attempt)
+		if err != nil {
+			return result{}, err
+		}
+
+		cmd := shellCommand(j.Cmd)
+		cmd.Stdout = stdoutFile
+		cmd.Stderr = stderrFile
+
+		runErr := cmd.Run()
+		stdoutCloseErr := stdoutFile.Close()
+		stderrCloseErr := stderrFile.Close()
+		if stdoutCloseErr != nil {
+			return result{}, fmt.Errorf("close stdout file for job %q attempt %d: %w", j.ID, attempt, stdoutCloseErr)
+		}
+		if stderrCloseErr != nil {
+			return result{}, fmt.Errorf("close stderr file for job %q attempt %d: %w", j.ID, attempt, stderrCloseErr)
+		}
+
+		if runErr == nil {
+			return result{
+				ID:       j.ID,
+				Status:   statusSuccess,
+				ExitCode: 0,
+				Attempts: attempt,
+			}, nil
+		}
+
+		exitCode = exitCodeFromError(runErr)
+	}
+
+	return result{
+		ID:       j.ID,
+		Status:   statusFailed,
+		ExitCode: exitCode,
+		Attempts: maxAttempts,
+	}, nil
+}
+
+func skipJob(j job, outDir string) (result, error) {
+	return result{
+		ID:       j.ID,
+		Status:   statusSkipped,
+		ExitCode: -1,
+		Attempts: 0,
+	}, nil
+}
+
+func createAttemptOutputFiles(j job, outDir string, attempt int) (*os.File, *os.File, error) {
+	stdoutPath, err := jobOutputPath(outDir, j.ID, fmt.Sprintf("attempt-%d.stdout", attempt))
+	if err != nil {
+		return nil, nil, err
+	}
+	stderrPath, err := jobOutputPath(outDir, j.ID, fmt.Sprintf("attempt-%d.stderr", attempt))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := os.MkdirAll(filepath.Dir(stdoutPath), 0755); err != nil {
+		return nil, nil, fmt.Errorf("create stdout directory for job %q: %w", j.ID, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(stderrPath), 0755); err != nil {
+		return nil, nil, fmt.Errorf("create stderr directory for job %q: %w", j.ID, err)
+	}
+
+	stdoutFile, err := os.Create(stdoutPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create stdout file for job %q: %w", j.ID, err)
+	}
+
+	stderrFile, err := os.Create(stderrPath)
+	if err != nil {
+		stdoutFile.Close()
+		return nil, nil, fmt.Errorf("create stderr file for job %q: %w", j.ID, err)
+	}
+
+	return stdoutFile, stderrFile, nil
+}
+
+func jobOutputPath(outDir, id, filename string) (string, error) {
+	if filepath.IsAbs(id) {
+		return "", fmt.Errorf("job %q id must be relative", id)
+	}
+
+	path := filepath.Join(outDir, id, filename)
+	absOut, err := filepath.Abs(outDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve output directory: %w", err)
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve output path for job %q: %w", id, err)
+	}
+
+	rel, err := filepath.Rel(absOut, absPath)
+	if err != nil {
+		return "", fmt.Errorf("validate output path for job %q: %w", id, err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("job %q output path escapes output directory", id)
+	}
+
+	return path, nil
+}
+
+func shellCommand(command string) *exec.Cmd {
+	if runtime.GOOS == "windows" {
+		return exec.Command("cmd", "/C", command)
+	}
+	return exec.Command("sh", "-c", command)
+}
+
+func exitCodeFromError(err error) int {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return -1
+}

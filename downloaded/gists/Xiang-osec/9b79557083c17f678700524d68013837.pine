@@ -1,0 +1,960 @@
+#!/usr/bin/env python3
+"""Summarize Codex token usage from local rollout JSONL files."""
+
+from __future__ import annotations
+
+import argparse
+import calendar
+import glob
+import html as html_lib
+import json
+import os
+import re
+import subprocess
+import sys
+import unicodedata
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+from typing import Iterable
+from urllib.error import URLError
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+DEFAULT_SESSIONS_GLOB = "~/.codex/sessions/**/rollout-*.jsonl"
+DEFAULT_SESSION_NAME_WIDTH = 38
+SESSION_INDEX_PATH = "~/.codex/session_index.jsonl"
+HTTP_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+    ),
+    "Accept": "text/html,*/*",
+}
+
+
+@dataclass
+class Rate:
+    input: float
+    cached_input: float
+    output: float
+
+
+DEFAULT_RATES: dict[str, Rate] = {
+    "gpt-5.5": Rate(input=5.00, cached_input=0.50, output=30.00),
+    "gpt-5.4": Rate(input=2.50, cached_input=0.25, output=15.00),
+    "gpt-5.3-codex": Rate(input=1.75, cached_input=0.175, output=14.00),
+    "gpt-5.2": Rate(input=1.75, cached_input=0.175, output=14.00),
+    "gpt-5.2-codex": Rate(input=1.75, cached_input=0.175, output=14.00),
+    "gpt-5.1-codex-max": Rate(input=1.25, cached_input=0.125, output=10.00),
+    "gpt-5.1-codex": Rate(input=1.25, cached_input=0.125, output=10.00),
+    "gpt-5.1-codex-mini": Rate(input=0.25, cached_input=0.025, output=2.00),
+    "gpt-5-codex": Rate(input=1.25, cached_input=0.125, output=10.00),
+}
+
+
+@dataclass
+class Tokens:
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+
+    def __add__(self, other: "Tokens") -> "Tokens":
+        return Tokens(
+            self.input_tokens + other.input_tokens,
+            self.cached_input_tokens + other.cached_input_tokens,
+            self.output_tokens + other.output_tokens,
+        )
+
+    def __sub__(self, other: "Tokens") -> "Tokens":
+        return Tokens(
+            self.input_tokens - other.input_tokens,
+            self.cached_input_tokens - other.cached_input_tokens,
+            self.output_tokens - other.output_tokens,
+        )
+
+    def is_zero(self) -> bool:
+        return (
+            self.input_tokens == 0
+            and self.cached_input_tokens == 0
+            and self.output_tokens == 0
+        )
+
+    def is_monotonic_from(self, other: "Tokens") -> bool:
+        return (
+            self.input_tokens >= other.input_tokens
+            and self.cached_input_tokens >= other.cached_input_tokens
+            and self.output_tokens >= other.output_tokens
+        )
+
+
+@dataclass
+class Aggregate:
+    tokens: Tokens = field(default_factory=Tokens)
+    cost: float = 0.0
+    unknown_models: Counter[str] = field(default_factory=Counter)
+
+    def add(
+        self,
+        tokens: Tokens,
+        model: str | None,
+        rate_resolver: "RateResolver",
+    ) -> None:
+        if tokens.is_zero():
+            return
+
+        self.tokens = self.tokens + tokens
+        rate = rate_resolver.find(model)
+        if rate is None:
+            self.unknown_models[model or "<unknown>"] += 1
+            return
+
+        uncached_input = max(tokens.input_tokens - tokens.cached_input_tokens, 0)
+        self.cost += (
+            uncached_input * rate.input
+            + tokens.cached_input_tokens * rate.cached_input
+            + tokens.output_tokens * rate.output
+        ) / 1_000_000
+
+    def merge(self, other: "Aggregate") -> None:
+        self.tokens = self.tokens + other.tokens
+        self.cost += other.cost
+        self.unknown_models.update(other.unknown_models)
+
+
+@dataclass
+class SessionUsage:
+    session_id: str
+    name: str
+    cwd: str
+    originator: str
+    aggregate: Aggregate = field(default_factory=Aggregate)
+    by_day: dict[str, Aggregate] = field(default_factory=lambda: defaultdict(Aggregate))
+
+
+def parse_args() -> argparse.Namespace:
+    local_timezone = detect_local_timezone()
+    parser = argparse.ArgumentParser(
+        description="Summarize Codex usage from ~/.codex/sessions rollout JSONL files."
+    )
+    parser.add_argument(
+        "--day",
+        metavar="YYYY-MM-DD",
+        help="only read rollout files under ~/.codex/sessions/YYYY/MM/DD/",
+    )
+    parser.add_argument(
+        "--month",
+        metavar="YYYY-MM",
+        help=(
+            "only read rollout files under ~/.codex/sessions/YYYY/MM/ "
+            "and count usage events in that local month"
+        ),
+    )
+    parser.add_argument(
+        "--start",
+        metavar="YYYY-MM-DD",
+        help="only count usage events on or after this local date",
+    )
+    parser.add_argument(
+        "--end",
+        metavar="YYYY-MM-DD",
+        help="only count usage events on or before this local date",
+    )
+    parser.add_argument(
+        "--session-id",
+        help="only include the rollout whose session_meta.payload.id matches this id",
+    )
+    parser.add_argument(
+        "--project",
+        help="only include sessions whose cwd path or basename contains this text",
+    )
+    parser.add_argument(
+        "--originator",
+        default="all",
+        help=(
+            "session originator to include: desktop, cli, all, or an exact "
+            "session_meta.payload.originator value (default: all)"
+        ),
+    )
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=None,
+        help="limit BY SESSION rows to the top N sessions by cost",
+    )
+    parser.add_argument(
+        "--tz",
+        default=local_timezone,
+        help=f"timezone for day bucketing (default: local system timezone, detected {local_timezone})",
+    )
+    return parser.parse_args()
+
+
+def detect_local_timezone() -> str:
+    tz_env = os.environ.get("TZ")
+    if tz_env:
+        return tz_env
+
+    if sys.platform == "darwin":
+        try:
+            detected = subprocess.check_output(
+                ["systemsetup", "-gettimezone"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            ).strip()
+            prefix = "Time Zone: "
+            if detected.startswith(prefix):
+                return detected[len(prefix) :].strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    localtime = Path("/etc/localtime")
+    try:
+        target = localtime.resolve()
+        marker = "zoneinfo/"
+        target_text = str(target)
+        if marker in target_text:
+            return target_text.split(marker, 1)[1]
+    except OSError:
+        pass
+
+    local_tz = datetime.now().astimezone().tzinfo
+    tz_key = getattr(local_tz, "key", None)
+    if tz_key:
+        return str(tz_key)
+
+    if local_tz is not None:
+        local_name = local_tz.tzname(None)
+        if local_name:
+            return local_name
+
+    return "Asia/Shanghai"
+
+
+def parse_day(day: str | None) -> tuple[str, str, str] | None:
+    if day is None:
+        return None
+    try:
+        parsed = datetime.strptime(day, "%Y-%m-%d")
+    except ValueError:
+        raise SystemExit(f"invalid --day {day!r}; expected YYYY-MM-DD")
+    return parsed.strftime("%Y"), parsed.strftime("%m"), parsed.strftime("%d")
+
+
+def parse_month(month: str | None) -> tuple[int, int] | None:
+    if month is None:
+        return None
+    if not re.fullmatch(r"\d{4}-\d{2}", month):
+        raise SystemExit(f"invalid --month {month!r}; expected YYYY-MM")
+    try:
+        parsed = datetime.strptime(month, "%Y-%m")
+    except ValueError:
+        raise SystemExit(f"invalid --month {month!r}; expected YYYY-MM")
+    return parsed.year, parsed.month
+
+
+def parse_date_arg(value: str | None, name: str) -> date | None:
+    if value is None:
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError:
+        raise SystemExit(f"invalid {name} {value!r}; expected YYYY-MM-DD")
+
+
+def validate_date_filters(args: argparse.Namespace) -> tuple[date | None, date | None]:
+    if args.day and args.month:
+        raise SystemExit("--day cannot be combined with --month")
+    if args.day and (args.start or args.end):
+        raise SystemExit("--day cannot be combined with --start or --end")
+    if args.month and (args.start or args.end):
+        raise SystemExit("--month cannot be combined with --start or --end")
+
+    month = parse_month(args.month)
+    if month:
+        year, month_number = month
+        last_day = calendar.monthrange(year, month_number)[1]
+        return date(year, month_number, 1), date(year, month_number, last_day)
+
+    start = parse_date_arg(args.start, "--start")
+    end = parse_date_arg(args.end, "--end")
+    if start and end and start > end:
+        raise SystemExit("--start must be earlier than or equal to --end")
+    return start, end
+
+
+def load_rates() -> dict[str, Rate]:
+    return dict(DEFAULT_RATES)
+
+
+class RateFetchError(Exception):
+    pass
+
+
+class RateResolver:
+    def __init__(
+        self,
+        rates: dict[str, Rate],
+    ) -> None:
+        self.rates = rates
+        self.missing_models: set[str] = set()
+
+    def find(self, model: str | None) -> Rate | None:
+        rate = lookup_rate(model, self.rates)
+        if rate is not None:
+            return rate
+
+        model_key = normalize_model_name(model) if model else ""
+        if not model_key:
+            return None
+        if model_key in self.missing_models:
+            return None
+
+        rate = self.fetch_unknown_model(model_key)
+        if rate is not None:
+            return rate
+
+        self.missing_models.add(model_key)
+        return None
+
+    def fetch_unknown_model(self, model: str) -> Rate | None:
+        try:
+            rate = fetch_model_page_rate(model)
+        except RateFetchError as exc:
+            print(
+                f"warning: failed to fetch live rate for unknown model {model}: {exc}",
+                file=sys.stderr,
+            )
+            return None
+        else:
+            self.rates[model] = rate
+            return rate
+
+
+def fetch_url_text(url: str) -> str:
+    request = Request(url, headers=HTTP_HEADERS)
+    try:
+        with urlopen(request, timeout=20) as response:
+            raw = response.read()
+    except URLError as exc:
+        raise RateFetchError(f"{url}: {exc}") from exc
+    except OSError as exc:
+        raise RateFetchError(f"{url}: {exc}") from exc
+    return raw.decode("utf-8", "replace")
+
+
+def normalize_model_name(value: object) -> str:
+    model = str(value).strip().lower()
+    model = re.sub(r"\s*\([^)]*\)\s*$", "", model)
+    return model
+
+
+def fetch_model_page_rate(model: str) -> Rate:
+    url = f"https://developers.openai.com/api/docs/models/{model}"
+    html = fetch_url_text(url)
+    if "Page not found" in html[:3000]:
+        raise RateFetchError("model page not found")
+
+    text = html_lib.unescape(re.sub(r"<[^>]+>", "\n", html))
+    text = re.sub(r"\s+", " ", text)
+    index = text.find("Text tokens")
+    if index == -1:
+        raise RateFetchError("Text tokens section not found")
+
+    snippet = text[index : index + 1200]
+    match = re.search(
+        r"Input\s*\$([0-9.]+).*?"
+        r"Cached input\s*\$([0-9.]+).*?"
+        r"Output\s*\$([0-9.]+)",
+        snippet,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        raise RateFetchError("token prices not found on model page")
+
+    return Rate(
+        input=float(match.group(1)),
+        cached_input=float(match.group(2)),
+        output=float(match.group(3)),
+    )
+
+
+def resolve_originator_filter(raw: str) -> str | None:
+    normalized = raw.strip().lower()
+    aliases = {
+        "desktop": "Codex Desktop",
+        "codex desktop": "Codex Desktop",
+        "cli": "codex_exec",
+        "codex cli": "codex_exec",
+        "codex_exec": "codex_exec",
+    }
+    if normalized == "all":
+        return None
+    return aliases.get(normalized, raw)
+
+
+def load_session_index() -> dict[str, str]:
+    path = os.path.expanduser(SESSION_INDEX_PATH)
+    names: dict[str, str] = {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                session_id = item.get("id")
+                thread_name = item.get("thread_name")
+                if session_id and thread_name:
+                    names[session_id] = thread_name
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print(f"warning: failed to read session index {path}: {exc}", file=sys.stderr)
+    return names
+
+
+def build_paths(args: argparse.Namespace) -> list[str]:
+    day_parts = parse_day(args.day)
+    if day_parts:
+        year, month, day = day_parts
+        pattern = f"~/.codex/sessions/{year}/{month}/{day}/rollout-*.jsonl"
+    elif args.month:
+        year_number, month_number = parse_month(args.month) or (0, 0)
+        pattern = f"~/.codex/sessions/{year_number:04d}/{month_number:02d}/*/rollout-*.jsonl"
+    else:
+        pattern = DEFAULT_SESSIONS_GLOB
+
+    paths = sorted(glob.glob(os.path.expanduser(pattern), recursive=True))
+
+    if args.session_id:
+        direct = [path for path in paths if args.session_id in os.path.basename(path)]
+        paths = direct if direct else find_paths_by_session_id(paths, args.session_id)
+
+    return paths
+
+
+def find_paths_by_session_id(paths: Iterable[str], session_id: str) -> list[str]:
+    matches: list[str] = []
+    for path in paths:
+        if read_session_id(path) == session_id:
+            matches.append(path)
+    return matches
+
+
+def read_session_id(path: str) -> str | None:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if item.get("type") == "session_meta":
+                    payload = item.get("payload") or {}
+                    return payload.get("id")
+    except OSError:
+        return None
+    return None
+
+
+def parse_rollout(
+    path: str,
+    *,
+    tz: ZoneInfo,
+    rate_resolver: RateResolver,
+    session_index: dict[str, str],
+    originator_filter: str | None,
+    session_id_filter: str | None,
+    project_filter: str | None,
+    start_day: date | None,
+    end_day: date | None,
+) -> SessionUsage | None:
+    meta: dict[str, object] | None = None
+    current_model: str | None = None
+    prev_total: Tokens | None = None
+    thread_name: str | None = None
+    first_user_message: str | None = None
+    usage: SessionUsage | None = None
+
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line_number, line in enumerate(fh, start=1):
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    print(
+                        f"warning: {path}:{line_number}: invalid JSON skipped: {exc}",
+                        file=sys.stderr,
+                    )
+                    continue
+
+                item_type = item.get("type")
+                payload = item.get("payload") or {}
+
+                if item_type == "session_meta":
+                    meta = payload
+                    session_id = str(meta.get("id") or "")
+                    cwd = str(meta.get("cwd") or "")
+                    originator = stringify_originator(meta.get("originator"))
+
+                    if originator_filter and originator != originator_filter:
+                        return None
+                    if session_id_filter and session_id != session_id_filter:
+                        return None
+                    if project_filter and not project_matches(cwd, project_filter):
+                        return None
+
+                    name = session_index.get(session_id) or session_id
+                    usage = SessionUsage(
+                        session_id=session_id,
+                        name=name,
+                        cwd=cwd,
+                        originator=originator,
+                    )
+                    continue
+
+                if usage is None:
+                    continue
+
+                if item_type == "turn_context":
+                    model = payload.get("model")
+                    if model:
+                        current_model = str(model)
+                    continue
+
+                if item_type != "event_msg":
+                    continue
+
+                payload_type = payload.get("type")
+                if payload_type == "thread_name_updated":
+                    candidate = payload.get("thread_name")
+                    if candidate:
+                        thread_name = str(candidate)
+                    continue
+
+                if payload_type == "user_message" and first_user_message is None:
+                    first_user_message = clean_prefix(payload.get("message"))
+                    continue
+
+                if payload_type != "token_count":
+                    continue
+
+                info = payload.get("info") or {}
+                total = tokens_from_usage(info.get("total_token_usage"))
+                last = tokens_from_usage(info.get("last_token_usage"))
+                delta = compute_delta(total, last, prev_total)
+                if total is not None:
+                    prev_total = total
+                if delta is None or delta.is_zero():
+                    continue
+
+                local_day = timestamp_to_day(item.get("timestamp"), tz)
+                if not day_in_range(local_day, start_day, end_day):
+                    continue
+                usage.aggregate.add(delta, current_model, rate_resolver)
+                usage.by_day[local_day].add(delta, current_model, rate_resolver)
+    except OSError as exc:
+        print(f"warning: failed to read {path}: {exc}", file=sys.stderr)
+        return None
+
+    if usage is None or meta is None:
+        return None
+
+    if usage.name == usage.session_id:
+        usage.name = thread_name or first_user_message or usage.session_id
+    return usage
+
+
+def stringify_originator(value: object) -> str:
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return "<unknown>"
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def project_matches(cwd: str, query: str) -> bool:
+    query_lower = query.lower()
+    cwd_lower = cwd.lower()
+    basename_lower = Path(cwd).name.lower()
+    return query_lower in cwd_lower or query_lower in basename_lower
+
+
+def clean_prefix(value: object, limit: int = 80) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = " ".join(value.split())
+    if not text:
+        return None
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
+def tokens_from_usage(raw: object) -> Tokens | None:
+    if not isinstance(raw, dict):
+        return None
+    if not any(
+        key in raw
+        for key in ("input_tokens", "cached_input_tokens", "output_tokens")
+    ):
+        return None
+    return Tokens(
+        input_tokens=as_int(raw.get("input_tokens")),
+        cached_input_tokens=as_int(raw.get("cached_input_tokens")),
+        output_tokens=as_int(raw.get("output_tokens")),
+    )
+
+
+def as_int(value: object) -> int:
+    if value is None:
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def compute_delta(
+    total: Tokens | None, last: Tokens | None, prev_total: Tokens | None
+) -> Tokens | None:
+    if total is None:
+        return last
+    if prev_total is None:
+        return total
+    if total.is_monotonic_from(prev_total):
+        return total - prev_total
+    return last or total
+
+
+def timestamp_to_day(raw_timestamp: object, tz: ZoneInfo) -> str:
+    if not isinstance(raw_timestamp, str):
+        return "unknown"
+    try:
+        timestamp = raw_timestamp
+        if timestamp.endswith("Z"):
+            timestamp = timestamp[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(timestamp)
+    except ValueError:
+        return "unknown"
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=ZoneInfo("UTC"))
+    return parsed.astimezone(tz).date().isoformat()
+
+
+def day_in_range(day: str, start_day: date | None, end_day: date | None) -> bool:
+    if start_day is None and end_day is None:
+        return True
+    try:
+        parsed = datetime.strptime(day, "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    if start_day and parsed < start_day:
+        return False
+    if end_day and parsed > end_day:
+        return False
+    return True
+
+
+def lookup_rate(model: str | None, rates: dict[str, Rate]) -> Rate | None:
+    if not model:
+        return None
+    model_key = normalize_model_name(model)
+    if model_key in rates:
+        return rates[model_key]
+    for known_model in sorted(rates, key=len, reverse=True):
+        if model_key.startswith(known_model + "-"):
+            return rates[known_model]
+    return None
+
+
+def format_millions(tokens: int) -> str:
+    return f"{tokens / 1_000_000:,.3f}"
+
+
+def format_cost(aggregate: Aggregate) -> str:
+    if aggregate.unknown_models:
+        return "n/a"
+    return f"${aggregate.cost:,.4f}"
+
+
+def print_table(headers: list[str], rows: list[list[str]]) -> None:
+    widths = [
+        max(len(str(row[index])) for row in [headers] + rows)
+        for index in range(len(headers))
+    ]
+    fmt = "  ".join(f"{{:<{width}}}" for width in widths)
+    print(fmt.format(*headers))
+    print(fmt.format(*["-" * width for width in widths]))
+    for row in rows:
+        print(fmt.format(*row))
+
+
+def aggregate_rows_by_day(by_day: dict[str, Aggregate]) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for day, aggregate in sorted(by_day.items()):
+        rows.append(
+            [
+                day,
+                format_millions(aggregate.tokens.input_tokens),
+                format_millions(aggregate.tokens.cached_input_tokens),
+                format_millions(aggregate.tokens.output_tokens),
+                format_cost(aggregate),
+            ]
+        )
+    return rows
+
+
+def display_width(text: str) -> int:
+    width = 0
+    for char in text:
+        if unicodedata.combining(char):
+            continue
+        width += 2 if unicodedata.east_asian_width(char) in ("F", "W") else 1
+    return width
+
+
+def truncate_display(text: str, max_width: int) -> str:
+    if max_width <= 0:
+        return ""
+    if display_width(text) <= max_width:
+        return text
+    if max_width <= 3:
+        return "." * max_width
+
+    budget = max_width - 3
+    used = 0
+    chars = []
+    for char in text:
+        char_width = 0 if unicodedata.combining(char) else (
+            2 if unicodedata.east_asian_width(char) in ("F", "W") else 1
+        )
+        if used + char_width > budget:
+            break
+        chars.append(char)
+        used += char_width
+    return "".join(chars) + "..."
+
+
+def pad_display(text: str, width: int) -> str:
+    return text + (" " * max(width - display_width(text), 0))
+
+
+def print_display_table(headers: list[str], rows: list[list[str]]) -> None:
+    widths = [
+        max(display_width(str(row[index])) for row in [headers] + rows)
+        for index in range(len(headers))
+    ]
+
+    def render(row: list[str]) -> str:
+        return "  ".join(
+            pad_display(str(value), widths[index])
+            for index, value in enumerate(row)
+        )
+
+    print(render(headers))
+    print("  ".join("-" * width for width in widths))
+    for row in rows:
+        print(render(row))
+
+
+def aggregate_rows_by_session(
+    by_session: dict[str, SessionUsage], top: int | None
+) -> list[list[str]]:
+    sessions = list(by_session.values())
+    known = [session for session in sessions if not session.aggregate.unknown_models]
+    unknown = [session for session in sessions if session.aggregate.unknown_models]
+    known.sort(key=lambda session: session.aggregate.cost, reverse=True)
+    unknown.sort(key=lambda session: session.aggregate.tokens.input_tokens, reverse=True)
+    ordered = known + unknown
+    if top is not None:
+        ordered = ordered[: max(top, 0)]
+
+    rows: list[list[str]] = []
+    for session in ordered:
+        rows.append(
+            [
+                truncate_display(session.name, DEFAULT_SESSION_NAME_WIDTH),
+                session.session_id,
+                session.originator,
+                format_millions(session.aggregate.tokens.input_tokens),
+                format_millions(session.aggregate.tokens.cached_input_tokens),
+                format_millions(session.aggregate.tokens.output_tokens),
+                format_cost(session.aggregate),
+            ]
+        )
+    return rows
+
+
+def print_warnings(total: Aggregate) -> None:
+    if not total.unknown_models:
+        return
+    details = ", ".join(
+        f"{model} ({count})" for model, count in sorted(total.unknown_models.items())
+    )
+    print(
+        f"warning: missing model rates; cost_USD is n/a for affected rows: {details}",
+        file=sys.stderr,
+    )
+
+
+def main() -> int:
+    args = parse_args()
+
+    try:
+        tz = ZoneInfo(args.tz)
+    except ZoneInfoNotFoundError as exc:
+        raise SystemExit(f"unknown timezone {args.tz!r}") from exc
+
+    rates = load_rates()
+    rate_resolver = RateResolver(rates)
+    originator_filter = resolve_originator_filter(args.originator)
+    start_day, end_day = validate_date_filters(args)
+    session_index = load_session_index()
+    paths = build_paths(args)
+
+    total = Aggregate()
+    by_day: dict[str, Aggregate] = defaultdict(Aggregate)
+    by_session: dict[str, SessionUsage] = {}
+    scanned_files = 0
+    zero_usage_files = 0
+
+    for path in paths:
+        scanned_files += 1
+        session_usage = parse_rollout(
+            path,
+            tz=tz,
+            rate_resolver=rate_resolver,
+            session_index=session_index,
+            originator_filter=originator_filter,
+            session_id_filter=args.session_id,
+            project_filter=args.project,
+            start_day=start_day,
+            end_day=end_day,
+        )
+        if session_usage is None:
+            continue
+        if session_usage.aggregate.tokens.is_zero():
+            zero_usage_files += 1
+            continue
+
+        existing = by_session.get(session_usage.session_id)
+        if existing is None:
+            by_session[session_usage.session_id] = session_usage
+        else:
+            existing.aggregate.merge(session_usage.aggregate)
+            for day, aggregate in session_usage.by_day.items():
+                existing.by_day[day].merge(aggregate)
+
+        total.merge(session_usage.aggregate)
+        for day, aggregate in session_usage.by_day.items():
+            by_day[day].merge(aggregate)
+
+    print_warnings(total)
+    print_report(
+        args,
+        originator_filter,
+        scanned_files,
+        zero_usage_files,
+        by_session,
+        total,
+        by_day,
+    )
+    return 0
+
+
+def print_report(
+    args: argparse.Namespace,
+    originator_filter: str | None,
+    scanned_files: int,
+    zero_usage_files: int,
+    by_session: dict[str, SessionUsage],
+    total: Aggregate,
+    by_day: dict[str, Aggregate],
+) -> None:
+    filters = []
+    if args.day:
+        filters.append(f"day={args.day}")
+    if args.month:
+        filters.append(f"month={args.month}")
+    if args.start:
+        filters.append(f"start={args.start}")
+    if args.end:
+        filters.append(f"end={args.end}")
+    if args.session_id:
+        filters.append(f"session_id={args.session_id}")
+    if args.project:
+        filters.append(f"project={args.project}")
+    if originator_filter is None:
+        filters.append("originator=all")
+    else:
+        filters.append(f"originator={originator_filter}")
+    filter_text = ", ".join(filters) if filters else "none"
+
+    title = "CODEX DESKTOP USAGE" if originator_filter == "Codex Desktop" else "CODEX USAGE"
+    print(title)
+    print_kv_lines(
+        [
+            ("rollout_files_scanned", str(scanned_files)),
+            ("sessions_included", str(len(by_session))),
+            ("zero_usage_files", str(zero_usage_files)),
+            ("timezone", args.tz),
+            ("filters", filter_text),
+            ("pricing", "estimated API-equivalent USD"),
+        ]
+    )
+    print()
+
+    print("TOTAL")
+    print_table(
+        ["input_M", "cached_M", "output_M", "cost_USD"],
+        [
+            [
+                format_millions(total.tokens.input_tokens),
+                format_millions(total.tokens.cached_input_tokens),
+                format_millions(total.tokens.output_tokens),
+                format_cost(total),
+            ]
+        ],
+    )
+    print()
+
+    print("BY DAY")
+    day_rows = aggregate_rows_by_day(by_day)
+    if day_rows:
+        print_table(["date", "input_M", "cached_M", "output_M", "cost_USD"], day_rows)
+    else:
+        print("(no usage)")
+    print()
+
+    print("BY SESSION")
+    session_rows = aggregate_rows_by_session(by_session, args.top)
+    if session_rows:
+        print_display_table(
+            [
+                "session",
+                "session_id",
+                "originator",
+                "input_M",
+                "cached_M",
+                "output_M",
+                "cost_USD",
+            ],
+            session_rows,
+        )
+    else:
+        print("(no usage)")
+
+
+def print_kv_lines(rows: list[tuple[str, str]]) -> None:
+    width = max(len(key) for key, _ in rows)
+    for key, value in rows:
+        print(f"{key + ':':<{width + 1}} {value}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

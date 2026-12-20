@@ -1,0 +1,869 @@
+//+------------------------------------------------------------------+
+//|                                              Ghaits_Bridge.mq5     |
+//|  Passive execution-receiver EA for the Ghaits MT5 bridge.         |
+//|                                                                    |
+//|  Written by Ghaits, 2026                                       |
+//|                                                                    |
+//|  This EA contains NO trading logic, strategy, signals, risk        |
+//|  decisions, order selection or market analysis. It is a dumb       |
+//|  socket client: it connects to the local Ghaits bridge server,     |
+//|  declares the symbol(s) it serves, and then ONLY does what the     |
+//|  server tells it — place/modify/close/cancel orders and return     |
+//|  account / symbol / position / candle data on request.             |
+//|                                                                    |
+//|  Run one instance per chart window (one symbol per window). All     |
+//|  intelligence lives on the Ghaits server/agent side.               |
+//+------------------------------------------------------------------+
+#property strict
+#property version   "1.41"  // Batch FA: canonical->broker symbol resolve
+#property copyright "Written by Hanif Riza, 2026"
+
+input string  Host        = "127.0.0.1";   // Ghaits bridge host
+input int     Port        = 8788;          // Ghaits bridge port
+input string  Token       = "";            // Bridge Password
+input string  PairToken   = "";            // EA Pairing Code
+input string  ClientId    = "";            // unique per window (defaults to chart symbol)
+input string  ExtraSymbols= "";            // optional CSV of extra symbols this window serves
+input long    Magic         = 770001;      // order magic number
+input int     PollMs        = 50;          // socket poll interval (ms)
+input int     AccountPushMs   = 1000;       // push account snapshot every N ms (0 = on request only)
+input int     TickThrottleMs  = 0;          // min ms between streamed ticks (0 = every tick)
+input int     PositionsPushMs = 300000;     // push open positions every N ms (0 = on request only)
+input int     DealsPushMs      = 600000;     // push closed-deal history every N ms (0 = disabled)
+input int     DealsLookbackDays = 45;        // rolling window of history to push each time
+input int     MaxDealsPerPush   = 500;       // cap deals per push frame
+
+input int DefaultCandleBars           = 1000;  // default bars when count missing
+input int MaxCandleBarsPerRequest     = 5000;  // max bars per get_candles RPC (not total history)
+input int MaxExtraSymbols             = 10;    // cap ExtraSymbols CSV entries (v1.2.0 M4: 7 pair + buffer; >7/window belum diuji beban — pecah 2 window kalau lag)
+input int MaxCandleRequestsPerMinute  = 20;    // EA-side candle RPC rate limit
+
+const double MaxProfitUSD      = 100;   // block new orders when account profit >= this value
+const bool   EnableProfitGuard = true;  // set to false to disable the profit guard
+
+input bool  InpUseSpreadFilter = false;  // fallback until bridge pushes policy
+input int   InpMaxSpreadPoints = 50;     // symbol points (not pips)
+input int   InpEntrySpreadTolerancePoints = 0;
+
+bool     g_use_spread_filter = false;
+int      g_max_spread_points = 50;
+int      g_entry_spread_tolerance_points = 0;
+bool     g_spread_policy_configured = false;
+
+int      g_sock = INVALID_HANDLE;
+bool     g_authed = false;
+string   g_inbuf = "";
+datetime g_last_rx = 0;
+uint     g_last_acct_push = 0;          // GetTickCount() of last account push
+uint     g_last_tick_push = 0;          // GetTickCount() of last streamed tick
+uint     g_last_pos_push  = 0;          // GetTickCount() of last positions push
+uint     g_last_deals_push = 0;         // GetTickCount() of last deal-history push
+string   g_declared_symbols[];
+datetime g_candle_req_times[];
+
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   EventSetMillisecondTimer(PollMs);
+   Connect();
+   return(INIT_SUCCEEDED);
+}
+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+   if(g_sock != INVALID_HANDLE) { SocketClose(g_sock); g_sock = INVALID_HANDLE; }
+}
+
+//+------------------------------------------------------------------+
+//| Connection                                                       |
+//+------------------------------------------------------------------+
+void Connect()
+{
+   if(g_sock != INVALID_HANDLE) { SocketClose(g_sock); g_sock = INVALID_HANDLE; }
+   g_authed = false;
+   g_inbuf  = "";
+   g_sock = SocketCreate();
+   if(g_sock == INVALID_HANDLE) { Print("Ghaits: SocketCreate failed ", GetLastError()); return; }
+   if(!SocketConnect(g_sock, Host, Port, 1000))
+   {
+      Print("Ghaits: connect failed to ", Host, ":", Port, " err ", GetLastError());
+      SocketClose(g_sock); g_sock = INVALID_HANDLE;
+      return;
+   }
+   SendAuth();
+}
+
+string ClientKey()  { return (StringLen(ClientId) > 0 ? ClientId : _Symbol); }
+
+void SendAuth()
+{
+   ArrayResize(g_declared_symbols, 0);
+   string syms = "\"" + _Symbol + "\"";
+   int declared = 1;
+   ArrayResize(g_declared_symbols, 1);
+   g_declared_symbols[0] = _Symbol;
+   if(StringLen(ExtraSymbols) > 0)
+   {
+      string parts[]; int n = StringSplit(ExtraSymbols, ',', parts);
+      int extras_added = 0;
+      bool capped = false;
+      for(int i=0;i<n;i++)
+      {
+         string s=Trim(parts[i]);
+         if(StringLen(s)==0) continue;
+         if(extras_added >= MaxExtraSymbols) { capped = true; break; }
+         syms += ",\""+s+"\"";
+         ArrayResize(g_declared_symbols, declared + 1);
+         g_declared_symbols[declared] = s;
+         declared++;
+         extras_added++;
+      }
+      if(capped) Print("Ghaits: ExtraSymbols capped at ", MaxExtraSymbols);
+   }
+   // Identity is declared ONCE, at auth: account login, broker company, server
+   // and the chart symbol(s) — the bridge verifies these against the pairing
+   // and the backend heartbeat gate. Never re-sent on later frames.
+   string acct = IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN));
+   string mode = (AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_DEMO) ? "demo" : "real";
+   string f = "{\"v\":1,\"type\":\"auth\",\"id\":\"\",\"token\":\""+Token+"\","
+              "\"client_id\":\""+ClientKey()+"\",\"symbols\":["+syms+"],"
+              "\"account\":\""+acct+"\",\"server\":\""+AccountInfoString(ACCOUNT_SERVER)+"\","
+              "\"broker\":\""+AccountInfoString(ACCOUNT_COMPANY)+"\","
+              "\"pair_token\":\""+PairToken+"\","
+              "\"timeframe\":\""+ChartTimeframeString()+"\","
+              "\"mode\":\""+mode+"\"}";
+   SendLine(f);
+}
+
+//+------------------------------------------------------------------+
+//| Timer: pump the socket                                           |
+//+------------------------------------------------------------------+
+void OnTimer()
+{
+   if(g_sock == INVALID_HANDLE) { Connect(); return; }
+   if(!SocketIsConnected(g_sock)) { Connect(); return; }
+   ReadAvailable();
+   PushAccountIfDue();
+   PushPositionsIfDue();
+   PushDealsIfDue();
+}
+
+// Stream the account snapshot (balance/equity/margin/profit) unsolicited on a
+// timer so the server's cached account stays fresh for the dashboard's live
+// balance, without the server having to poll. Still passive: no trading logic.
+void PushAccountIfDue()
+{
+   if(!g_authed || AccountPushMs <= 0) return;
+   uint now = GetTickCount();
+   if(g_last_acct_push != 0 && (now - g_last_acct_push) < (uint)AccountPushMs) return;
+   g_last_acct_push = now;
+   SendLine("{\"v\":1,\"type\":\"account\",\"id\":\"\",\"account\":"+AccountJson()+"}");
+}
+
+// Push open positions snapshot on a fixed interval so the bridge cache stays
+// current. The dashboard reads this on demand — it does NOT auto-poll positions
+// at high frequency, matching the "check when needed only" semantics.
+void PushPositionsIfDue()
+{
+   if(!g_authed || PositionsPushMs <= 0) return;
+   uint now = GetTickCount();
+   if(g_last_pos_push != 0 && (now - g_last_pos_push) < (uint)PositionsPushMs) return;
+   g_last_pos_push = now;
+   SendLine("{\"v\":1,\"type\":\"positions\",\"id\":\"\",\"positions\":"+PositionsJson()+"}");
+}
+
+// Push closed-deal history over a rolling window so the Ghaits engine can build
+// authoritative live realized-PnL (Phase C). The engine dedups by (account,
+// ticket), so re-sending the same window is safe. Passive: read-only history.
+void PushDealsIfDue()
+{
+   if(!g_authed || DealsPushMs <= 0) return;
+   uint now = GetTickCount();
+   if(g_last_deals_push != 0 && (now - g_last_deals_push) < (uint)DealsPushMs) return;
+   g_last_deals_push = now;
+   string deals = DealsJson();
+   if(StringLen(deals) <= 2) return;  // "[]" — nothing to send
+   SendLine("{\"v\":1,\"type\":\"deals\",\"id\":\"\",\"deals\":"+deals+"}");
+}
+
+void OnTick()
+{
+   // Passive: stream the chart symbol's tick (server decides what to do with it).
+   if(!g_authed) return;
+   if(TickThrottleMs > 0)
+   {
+      uint now = GetTickCount();
+      if(g_last_tick_push != 0 && (now - g_last_tick_push) < (uint)TickThrottleMs) return;
+      g_last_tick_push = now;
+   }
+   MqlTick t;
+   if(SymbolInfoTick(_Symbol, t))
+      SendLine("{\"v\":1,\"type\":\"tick\",\"id\":\"\",\"symbol\":\""+_Symbol+"\",\"bid\":"+
+               DoubleToString(t.bid,_Digits)+",\"ask\":"+DoubleToString(t.ask,_Digits)+
+               ",\"time_ms\":"+IntegerToString((long)t.time_msc)+"}");
+}
+
+//+------------------------------------------------------------------+
+//| Socket read + line framing                                       |
+//+------------------------------------------------------------------+
+void ReadAvailable()
+{
+   uint len = SocketIsReadable(g_sock);
+   while(len > 0)
+   {
+      uchar buf[];
+      int got = SocketRead(g_sock, buf, (int)len, 50);
+      if(got <= 0) break;
+      g_inbuf += CharArrayToString(buf, 0, got, CP_UTF8);
+      len = SocketIsReadable(g_sock);
+   }
+   int nl;
+   while((nl = StringFind(g_inbuf, "\n")) >= 0)
+   {
+      string line = StringSubstr(g_inbuf, 0, nl);
+      g_inbuf = StringSubstr(g_inbuf, nl + 1);
+      if(StringLen(line) > 0) HandleLine(line);
+   }
+}
+
+bool SendLine(string json)
+{
+   if(g_sock == INVALID_HANDLE) return false;
+   string payload = json + "\n";
+   uchar buf[];
+   int n = StringToCharArray(payload, buf, 0, -1, CP_UTF8) - 1; // drop NUL
+   if(n <= 0) return false;
+   return (SocketSend(g_sock, buf, n) == n);
+}
+
+//+------------------------------------------------------------------+
+//| Command dispatch — passive execution only                        |
+//+------------------------------------------------------------------+
+void HandleLine(string line)
+{
+   g_last_rx = TimeCurrent();
+   string type = JStr(line, "type");
+   string id   = JStr(line, "id");
+
+   if(type == "auth_ok")
+   {
+      g_authed = true;
+      Print("Ghaits: authenticated — account ", IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN)));
+      return;
+   }
+   if(type == "error")   { Print("Ghaits: server error ", line); return; }
+   if(type == "ping")    { SendLine("{\"v\":1,\"type\":\"pong\",\"id\":\"\"}"); return; }
+
+   if(type == "place_order") { DoPlaceOrder(id, line); return; }
+   if(type == "modify_order") { DoModifyOrder(id, line); return; }
+   if(type == "close_order") { DoCloseOrder(id, line); return; }
+   if(type == "cancel_order"){ Reply(id, "{\"ok\":true,\"status\":\"cancelled\"}"); return; }
+   if(type == "get_account") { Reply(id, "\"account\":"+AccountJson()); return; }
+   if(type == "get_positions"|| type=="get_orders") { Reply(id, "\"positions\":"+PositionsJson()); return; }
+   if(type == "get_symbol_spec"){ Reply(id, "\"spec\":"+SymbolSpecJson(JStr(line,"symbol"))); return; }
+   if(type == "get_candles") { DoGetCandles(id, line); return; }
+   if(type == "subscribe" || type == "unsubscribe") { Reply(id, "\"ok\":true"); return; }
+   if(type == "set_spread_policy") { ApplySpreadPolicy(line); return; }
+}
+
+//+------------------------------------------------------------------+
+//| Spread policy (bridge push) — entry orders only                  |
+//+------------------------------------------------------------------+
+void ApplySpreadPolicy(string line)
+{
+   g_spread_policy_configured = JBool(line, "spread_policy_configured", false);
+   if(!g_spread_policy_configured)
+   {
+      g_use_spread_filter = false;
+      return;
+   }
+   g_use_spread_filter = JBool(line, "use_spread_filter", false);
+   g_max_spread_points = (int)JNum(line, "max_spread_points");
+   if(g_max_spread_points <= 0) g_max_spread_points = InpMaxSpreadPoints;
+   g_entry_spread_tolerance_points = (int)JNum(line, "entry_spread_tolerance_points");
+   if(g_entry_spread_tolerance_points < 0) g_entry_spread_tolerance_points = 0;
+}
+
+bool SpreadOK(string symbol)
+{
+   if(!g_use_spread_filter) return true;
+   double pt = SymbolInfoDouble(symbol, SYMBOL_POINT);
+   if(pt <= 0) return true;
+   double ask = SymbolInfoDouble(symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(symbol, SYMBOL_BID);
+   int spreadPts = (int)MathRound((ask - bid) / pt);
+   return (spreadPts <= g_max_spread_points);
+}
+
+bool ShouldFillLimit(string symbol, bool is_buy, double entry_level)
+{
+   if(!g_use_spread_filter) return true;
+   double pt = SymbolInfoDouble(symbol, SYMBOL_POINT);
+   if(pt <= 0) return true;
+   double ask = SymbolInfoDouble(symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(symbol, SYMBOL_BID);
+   double tol = g_entry_spread_tolerance_points * pt;
+   if(is_buy) return (bid <= entry_level + tol);
+   return (ask >= entry_level - tol);
+}
+
+//+------------------------------------------------------------------+
+//| Order execution — exactly what the server commands               |
+//+------------------------------------------------------------------+
+void DoPlaceOrder(string id, string line)
+{
+   // 1) Confirm receipt immediately (delivery ack), then execute.
+   SendLine("{\"v\":1,\"type\":\"ack\",\"id\":\""+id+"\"}");
+
+   // Profit guard: block new orders once account profit reaches the cap.
+   if(EnableProfitGuard && AccountInfoDouble(ACCOUNT_PROFIT) >= MaxProfitUSD)
+   {
+      Print("Ghaits: profit guard triggered (profit=",
+            DoubleToString(AccountInfoDouble(ACCOUNT_PROFIT),2),
+            " >= MaxProfitUSD=", DoubleToString(MaxProfitUSD,2), ") — order blocked");
+      Reply(id, "\"ok\":false,\"status\":\"rejected\",\"comment\":\"profit_guard\","
+               "\"retcode\":0,\"order_id\":\"0\",\"filled_volume\":0,\"price\":0,"
+               "\"client_id\":\""+JStr(line,"client_id")+"\",\"symbol\":\""+JStr(line,"symbol")+"\","
+               "\"side\":\""+JStr(line,"side")+"\"");
+      return;
+   }
+
+   string symbol = JStr(line, "symbol");
+   // Batch FA: resolve canonical symbol (e.g. XAUUSD) to broker suffix (e.g. XAUUSDm)
+   // Match against g_declared_symbols[] — symbols this EA window serves.
+   for(int _ri = 0; _ri < ArraySize(g_declared_symbols); _ri++) {
+      string _decl = g_declared_symbols[_ri];
+      if(_decl != symbol && StringLen(_decl) > StringLen(symbol) &&
+         StringSubstr(_decl, 0, StringLen(symbol)) == symbol) {
+         Print("Ghaits: canonical->broker resolve: ", symbol, " -> ", _decl);
+         symbol = _decl;
+         break;
+      }
+   }
+   if(!SpreadOK(symbol))
+   {
+      Print("Ghaits: spread_filter — spread too wide for ", symbol);
+      Reply(id, "\"ok\":false,\"status\":\"rejected\",\"comment\":\"spread_filter\","
+               "\"retcode\":0,\"order_id\":\"0\",\"filled_volume\":0,\"price\":0,"
+               "\"client_id\":\""+JStr(line,"client_id")+"\",\"symbol\":\""+symbol+"\","
+               "\"side\":\""+JStr(line,"side")+"\"");
+      return;
+   }
+
+   string side   = JStr(line, "side");
+   double volume = JNum(line, "volume");
+   string otype  = JStr(line, "order_type");
+   double price  = JNum(line, "price");
+   double sl_req = JNum(line, "sl");   // broker-side SL (BUG-029)
+   double tp_req = JNum(line, "tp");   // broker-side TP (BUG-029)
+
+   MqlTradeRequest req; MqlTradeResult res;
+   ZeroMemory(req); ZeroMemory(res);
+   req.symbol   = symbol;
+   req.volume   = volume;
+   req.magic    = Magic;
+   req.deviation= 20;
+   req.comment  = "Ghaits";
+
+   bool is_buy = (side == "buy");
+   if(otype == "limit" || otype == "stop")
+   {
+      if(otype == "limit" && !ShouldFillLimit(symbol, is_buy, price))
+      {
+         Print("Ghaits: spread_filter — limit entry outside tolerance for ", symbol);
+         Reply(id, "\"ok\":false,\"status\":\"rejected\",\"comment\":\"spread_filter\","
+                  "\"retcode\":0,\"order_id\":\"0\",\"filled_volume\":0,\"price\":0,"
+                  "\"client_id\":\""+JStr(line,"client_id")+"\",\"symbol\":\""+symbol+"\","
+                  "\"side\":\""+side+"\"");
+         return;
+      }
+      req.action = TRADE_ACTION_PENDING;
+      req.price  = price;
+      if(otype == "limit") req.type = is_buy ? ORDER_TYPE_BUY_LIMIT : ORDER_TYPE_SELL_LIMIT;
+      else                 req.type = is_buy ? ORDER_TYPE_BUY_STOP  : ORDER_TYPE_SELL_STOP;
+   }
+   else
+   {
+      req.action = TRADE_ACTION_DEAL;
+      req.type   = is_buy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+      req.price  = is_buy ? SymbolInfoDouble(symbol, SYMBOL_ASK)
+                          : SymbolInfoDouble(symbol, SYMBOL_BID);
+      req.type_filling = ORDER_FILLING_FOK;
+      // Attach SL/TP when valid (>0 and beyond stops_level from entry).
+      if(sl_req > 0)
+      {
+         int slvl = (int)SymbolInfoInteger(symbol,SYMBOL_TRADE_STOPS_LEVEL);
+         double entry = req.price;
+         double min_dist = slvl * SymbolInfoDouble(symbol,SYMBOL_POINT);
+         bool sl_ok = is_buy ? (sl_req < entry - min_dist) : (sl_req > entry + min_dist);
+         if(sl_ok) req.sl = sl_req;
+      }
+      if(tp_req > 0)
+      {
+         int slvl = (int)SymbolInfoInteger(symbol,SYMBOL_TRADE_STOPS_LEVEL);
+         double entry = req.price;
+         double min_dist = slvl * SymbolInfoDouble(symbol,SYMBOL_POINT);
+         bool tp_ok = is_buy ? (tp_req > entry + min_dist) : (tp_req < entry - min_dist);
+         if(tp_ok) req.tp = tp_req;
+      }
+   }
+
+   bool ok = OrderSend(req, res);
+
+   // For market orders that filled but SL/TP were rejected (e.g. invalid stops),
+   // attempt TRADE_ACTION_SLTP with retry backoff. If still rejected, send an
+   // sltp_failed event so the engine can fail-closed (close the naked position).
+   bool sltp_attempt = false;
+   if(req.action == TRADE_ACTION_DEAL && ok && (res.retcode==TRADE_RETCODE_DONE || res.retcode==TRADE_RETCODE_PLACED))
+   {
+      if((sl_req > 0 && req.sl == 0) || (tp_req > 0 && req.tp == 0))
+         sltp_attempt = true;
+   }
+   if(sltp_attempt && res.order > 0)
+   {
+      int retry_sleep_ms = 500;
+      for(int rtry = 0; rtry < 3; rtry++)
+      {
+         Sleep(retry_sleep_ms);
+         retry_sleep_ms *= 2;
+         MqlTradeRequest req2; MqlTradeResult res2;
+         ZeroMemory(req2); ZeroMemory(res2);
+         req2.action   = TRADE_ACTION_SLTP;
+         req2.position = res.order;
+         req2.symbol   = symbol;
+         if(sl_req > 0 && req.sl == 0) req2.sl = sl_req;
+         if(tp_req > 0 && req.tp == 0) req2.tp = tp_req;
+         if(OrderSend(req2, res2) && (res2.retcode==TRADE_RETCODE_DONE || res2.retcode==TRADE_RETCODE_PLACED))
+         {
+            sltp_attempt = false;
+            break;
+         }
+      }
+   }
+   if(sltp_attempt && res.order > 0)
+   {
+      // SL/TP retries exhausted — emit warning for engine to fail-closed.
+      Print("Ghaits: SLTP retry failed ticket=", (long)res.order, " symbol=", symbol);
+      Reply(id, "\"client_id\":\""+JStr(line,"client_id")+"\","
+               "\"order_id\":\""+IntegerToString((long)res.order)+"\","
+               "\"retcode\":"+IntegerToString(res.retcode)+","
+               "\"status\":\"sltp_failed\","
+               "\"filled_volume\":"+DoubleToString(res.volume,2)+","
+               "\"price\":"+DoubleToString(res.price,_Digits)+","
+               "\"symbol\":\""+symbol+"\",\"side\":\""+side+"\","
+               "\"comment\":\"SLTP retry exhausted\"");
+      return;
+   }
+   string status = (ok && (res.retcode==TRADE_RETCODE_DONE || res.retcode==TRADE_RETCODE_PLACED))
+                   ? "filled" : "rejected";
+   string body = "\"client_id\":\""+JStr(line,"client_id")+"\","
+                 "\"order_id\":\""+IntegerToString((long)res.order)+"\","
+                 "\"retcode\":"+IntegerToString(res.retcode)+","
+                 "\"status\":\""+status+"\","
+                 "\"filled_volume\":"+DoubleToString(res.volume,2)+","
+                 "\"price\":"+DoubleToString(res.price,_Digits)+","
+                 "\"symbol\":\""+symbol+"\",\"side\":\""+side+"\","
+                 "\"comment\":\""+res.comment+"\"";
+   Reply(id, body);
+}
+
+void DoModifyOrder(string id, string line)
+{
+   // Protective SL/TP amend only (TRADE_ACTION_SLTP). Engine always sends both
+   // levels (current + override); missing/0 keeps the position's existing level.
+   SendLine("{\"v\":1,\"type\":\"ack\",\"id\":\""+id+"\"}");
+   long ticket = (long)JNum(line, "order_id");
+   double sl_req = JNum(line, "sl");
+   double tp_req = JNum(line, "tp");
+   bool ok = false;
+   int retcode = 0;
+   string status = "rejected";
+   string comment = "";
+   if(ticket > 0 && PositionSelectByTicket(ticket))
+   {
+      string sym = PositionGetString(POSITION_SYMBOL);
+      double cur_sl = PositionGetDouble(POSITION_SL);
+      double cur_tp = PositionGetDouble(POSITION_TP);
+      double new_sl = (sl_req > 0.0) ? sl_req : cur_sl;
+      double new_tp = (tp_req > 0.0) ? tp_req : cur_tp;
+      MqlTradeRequest req; MqlTradeResult res;
+      ZeroMemory(req); ZeroMemory(res);
+      req.action   = TRADE_ACTION_SLTP;
+      req.position = ticket;
+      req.symbol   = sym;
+      req.sl       = new_sl;
+      req.tp       = new_tp;
+      ok = OrderSend(req, res);
+      retcode = (int)res.retcode;
+      comment = res.comment;
+      if(ok && (res.retcode==TRADE_RETCODE_DONE || res.retcode==TRADE_RETCODE_PLACED
+                || res.retcode==TRADE_RETCODE_DONE_PARTIAL))
+         status = "modified";
+      else
+      {
+         ok = false;
+         status = "rejected";
+      }
+   }
+   else
+      comment = "position_not_found";
+   Reply(id, "\"ok\":"+(ok?"true":"false")
+            +",\"status\":\""+status+"\""
+            +",\"order_id\":\""+IntegerToString(ticket)+"\""
+            +",\"retcode\":"+IntegerToString(retcode)
+            +",\"sl\":"+DoubleToString(sl_req,_Digits)
+            +",\"tp\":"+DoubleToString(tp_req,_Digits)
+            +",\"comment\":\""+comment+"\"");
+}
+
+void DoCloseOrder(string id, string line)
+{
+   SendLine("{\"v\":1,\"type\":\"ack\",\"id\":\""+id+"\"}");
+   long ticket = (long)JNum(line, "order_id");
+   bool ok = false;
+   if(PositionSelectByTicket(ticket))
+   {
+      string sym = PositionGetString(POSITION_SYMBOL);
+      double vol = PositionGetDouble(POSITION_VOLUME);
+      long ptype = PositionGetInteger(POSITION_TYPE);
+      MqlTradeRequest req; MqlTradeResult res; ZeroMemory(req); ZeroMemory(res);
+      req.action = TRADE_ACTION_DEAL; req.symbol = sym; req.volume = vol;
+      req.position = ticket; req.magic = Magic; req.deviation = 20;
+      req.type  = (ptype==POSITION_TYPE_BUY) ? ORDER_TYPE_SELL : ORDER_TYPE_BUY;
+      req.price = (ptype==POSITION_TYPE_BUY) ? SymbolInfoDouble(sym,SYMBOL_BID)
+                                             : SymbolInfoDouble(sym,SYMBOL_ASK);
+      ok = OrderSend(req, res);
+   }
+   Reply(id, "\"ok\":"+(ok?"true":"false")+",\"status\":\""+(ok?"closed":"rejected")+"\"");
+}
+
+string ChartTimeframeString()
+{
+   switch(_Period)
+   {
+      case PERIOD_M1:  return "M1";
+      case PERIOD_M5:  return "M5";
+      case PERIOD_M15: return "M15";
+      case PERIOD_M30: return "M30";
+      case PERIOD_H1:  return "H1";
+      case PERIOD_H4:  return "H4";
+      case PERIOD_D1:  return "D1";
+      case PERIOD_W1:  return "W1";
+      case PERIOD_MN1: return "MN1";
+      default:         return "H1";
+   }
+}
+
+ENUM_TIMEFRAMES ParseTimeframe(string tf)
+{
+   string u = tf;
+   StringToUpper(u);
+   if(u == "" || u == "CURRENT") return PERIOD_CURRENT;
+   if(u == "M1")  return PERIOD_M1;
+   if(u == "M5")  return PERIOD_M5;
+   if(u == "M15") return PERIOD_M15;
+   if(u == "M30") return PERIOD_M30;
+   if(u == "H1")  return PERIOD_H1;
+   if(u == "H4")  return PERIOD_H4;
+   if(u == "D1")  return PERIOD_D1;
+   if(u == "W1")  return PERIOD_W1;
+   if(u == "MN1") return PERIOD_MN1;
+   return PERIOD_CURRENT;
+}
+
+bool IsSupportedTimeframe(string tf)
+{
+   string u = tf;
+   StringToUpper(u);
+   if(u == "M1" || u == "M5" || u == "M15" || u == "M30") return true;
+   if(u == "H1" || u == "H4" || u == "D1") return true;
+   return false;
+}
+
+bool IsDeclaredSymbol(string symbol)
+{
+   for(int i=0; i<ArraySize(g_declared_symbols); i++)
+      if(g_declared_symbols[i] == symbol) return true;
+   return false;
+}
+
+bool CandleRateLimited()
+{
+   datetime now = TimeCurrent();
+   int kept = 0;
+   for(int i=0; i<ArraySize(g_candle_req_times); i++)
+   {
+      if(now - g_candle_req_times[i] < 60)
+      {
+         g_candle_req_times[kept] = g_candle_req_times[i];
+         kept++;
+      }
+   }
+   ArrayResize(g_candle_req_times, kept);
+   if(kept >= MaxCandleRequestsPerMinute) return true;
+   int n = ArraySize(g_candle_req_times);
+   ArrayResize(g_candle_req_times, n + 1);
+   g_candle_req_times[n] = now;
+   return false;
+}
+
+void DoGetCandles(string id, string line)
+{
+   if(CandleRateLimited())
+   {
+      Reply(id, "\"ok\":false,\"error\":\"rate_limited\",\"candles\":[]");
+      return;
+   }
+
+   string symbol = JStr(line, "symbol");
+   if(StringLen(symbol) == 0)
+   {
+      Reply(id, "\"ok\":false,\"error\":\"symbol_unavailable\",\"candles\":[]");
+      return;
+   }
+   if(!IsDeclaredSymbol(symbol))
+   {
+      Reply(id, "\"ok\":false,\"error\":\"symbol_unavailable\",\"candles\":[]");
+      return;
+   }
+
+   string tfStr = JStr(line, "timeframe");
+   if(StringLen(tfStr) == 0 || tfStr == "CURRENT")
+      tfStr = ChartTimeframeString();
+   if(!IsSupportedTimeframe(tfStr))
+   {
+      Reply(id, "\"ok\":false,\"error\":\"unsupported_timeframe\",\"candles\":[]");
+      return;
+   }
+
+   int requested = (int)JNum(line, "count");
+   if(requested <= 0) requested = DefaultCandleBars;
+   int requested_clamped = requested;
+   if(requested_clamped > MaxCandleBarsPerRequest)
+      requested_clamped = MaxCandleBarsPerRequest;
+
+   if(!SymbolSelect(symbol, true))
+   {
+      Reply(id, "\"ok\":false,\"error\":\"symbol_unavailable\",\"candles\":[]");
+      return;
+   }
+
+   ENUM_TIMEFRAMES tf = ParseTimeframe(tfStr);
+   MqlRates rates[];
+   int got = CopyRates(symbol, tf, 0, requested_clamped, rates);
+   if(got <= 0)
+   {
+      Reply(id, "\"ok\":true,\"status\":\"no_data\",\"requested\":"+IntegerToString(requested)+
+            ",\"requested_clamped\":"+IntegerToString(requested_clamped)+
+            ",\"returned\":0,\"candles\":[]");
+      return;
+   }
+
+   string arr = "[";
+   for(int i=0;i<got;i++)
+   {
+      if(i>0) arr += ",";
+      arr += "{\"time\":"+IntegerToString((long)rates[i].time)+
+             ",\"open\":"+DoubleToString(rates[i].open,_Digits)+
+             ",\"high\":"+DoubleToString(rates[i].high,_Digits)+
+             ",\"low\":"+DoubleToString(rates[i].low,_Digits)+
+             ",\"close\":"+DoubleToString(rates[i].close,_Digits)+
+             ",\"tick_volume\":"+IntegerToString((long)rates[i].tick_volume)+
+             ",\"spread\":"+IntegerToString(rates[i].spread)+
+             ",\"real_volume\":"+IntegerToString((long)rates[i].real_volume)+"}";
+   }
+   arr += "]";
+   Reply(id, "\"ok\":true,\"status\":\"ok\",\"requested\":"+IntegerToString(requested)+
+         ",\"requested_clamped\":"+IntegerToString(requested_clamped)+
+         ",\"returned\":"+IntegerToString(got)+",\"candles\":"+arr);
+}
+
+//+------------------------------------------------------------------+
+//| Data serializers                                                 |
+//+------------------------------------------------------------------+
+string AccountJson()
+{
+   string mode = (AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_DEMO)?"demo":"real";
+   return "{\"login\":\""+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"\","
+          "\"server\":\""+AccountInfoString(ACCOUNT_SERVER)+"\","
+          "\"broker\":\""+AccountInfoString(ACCOUNT_COMPANY)+"\","
+          "\"currency\":\""+AccountInfoString(ACCOUNT_CURRENCY)+"\","
+          "\"leverage\":"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LEVERAGE))+","
+          "\"balance\":"+DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE),2)+","
+          "\"equity\":"+DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY),2)+","
+          "\"margin\":"+DoubleToString(AccountInfoDouble(ACCOUNT_MARGIN),2)+","
+          "\"free_margin\":"+DoubleToString(AccountInfoDouble(ACCOUNT_MARGIN_FREE),2)+","
+          "\"profit\":"+DoubleToString(AccountInfoDouble(ACCOUNT_PROFIT),2)+","
+          "\"mode\":\""+mode+"\"}";
+}
+
+string PositionsJson()
+{
+   string arr = "[";
+   int total = PositionsTotal(); int emitted = 0;
+   for(int i=0;i<total;i++)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(emitted>0) arr += ",";
+      string sym = PositionGetString(POSITION_SYMBOL);
+      long ptype = PositionGetInteger(POSITION_TYPE);
+      arr += "{\"ticket\":\""+IntegerToString((long)ticket)+"\",\"symbol\":\""+sym+"\","
+             "\"type\":\""+(ptype==POSITION_TYPE_BUY?"buy":"sell")+"\","
+             "\"volume\":"+DoubleToString(PositionGetDouble(POSITION_VOLUME),2)+","
+             "\"price_open\":"+DoubleToString(PositionGetDouble(POSITION_PRICE_OPEN),_Digits)+","
+             "\"price_current\":"+DoubleToString(PositionGetDouble(POSITION_PRICE_CURRENT),_Digits)+","
+             "\"sl\":"+DoubleToString(PositionGetDouble(POSITION_SL),_Digits)+","
+             "\"tp\":"+DoubleToString(PositionGetDouble(POSITION_TP),_Digits)+","
+             "\"profit\":"+DoubleToString(PositionGetDouble(POSITION_PROFIT),2)+","
+             "\"magic\":"+IntegerToString((long)PositionGetInteger(POSITION_MAGIC))+"}";
+      emitted++;
+   }
+   arr += "]";
+   return arr;
+}
+
+// Serialize closed deals over the rolling lookback window as a JSON array.
+// Balance operations (deposits/withdrawals) are included with type "balance"
+// so the engine can see them but exclude them from trade PnL. Deal time is the
+// broker/server epoch (seconds) — the engine normalizes it to UTC on ingest.
+string DealTypeStr(ENUM_DEAL_TYPE dtype)
+{
+   switch(dtype)
+   {
+      case DEAL_TYPE_BUY:                 return "buy";
+      case DEAL_TYPE_SELL:                return "sell";
+      case DEAL_TYPE_BALANCE:             return "balance";
+      case DEAL_TYPE_CREDIT:              return "credit";
+      case DEAL_TYPE_CHARGE:              return "charge";
+      case DEAL_TYPE_CORRECTION:          return "correction";
+      case DEAL_TYPE_BONUS:               return "bonus";
+      case DEAL_TYPE_COMMISSION:          return "commission";
+      default:                            return "other";
+   }
+}
+
+string DealEntryStr(ENUM_DEAL_ENTRY entry)
+{
+   switch(entry)
+   {
+      case DEAL_ENTRY_IN:     return "in";
+      case DEAL_ENTRY_OUT:    return "out";
+      case DEAL_ENTRY_INOUT:  return "inout";
+      case DEAL_ENTRY_OUT_BY: return "out_by";
+      default:                return "";
+   }
+}
+
+string DealsJson()
+{
+   int lookback = (DealsLookbackDays > 0) ? DealsLookbackDays : 45;
+   datetime from = TimeCurrent() - (datetime)lookback * 86400;
+   if(!HistorySelect(from, TimeCurrent())) return "[]";
+
+   int total = HistoryDealsTotal();
+   int cap = (MaxDealsPerPush > 0) ? MaxDealsPerPush : 500;
+   string arr = "[";
+   int emitted = 0;
+   // Iterate newest-first so a cap keeps the most recent deals.
+   for(int i = total - 1; i >= 0 && emitted < cap; i--)
+   {
+      ulong ticket = HistoryDealGetTicket(i);
+      if(ticket == 0) continue;
+      if(emitted > 0) arr += ",";
+      // DEAL_TYPE / DEAL_ENTRY are small enums (ENUM_DEAL_TYPE 0-8,
+      // ENUM_DEAL_ENTRY 0-3). HistoryDealGetInteger widens them to long, so we
+      // convert back to the exact enum type — safe by definition, and it lets
+      // the switch expressions stay enum-typed (no long->int narrowing).
+      ENUM_DEAL_TYPE  dtype = (ENUM_DEAL_TYPE)HistoryDealGetInteger(ticket, DEAL_TYPE);
+      ENUM_DEAL_ENTRY entry = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(ticket, DEAL_ENTRY);
+      arr += "{\"ticket\":"+IntegerToString((long)ticket)+","
+             "\"order\":"+IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_ORDER))+","
+             "\"position\":"+IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_POSITION_ID))+","
+             "\"symbol\":\""+HistoryDealGetString(ticket, DEAL_SYMBOL)+"\","
+             "\"type\":\""+DealTypeStr(dtype)+"\","
+             "\"entry\":\""+DealEntryStr(entry)+"\","
+             "\"volume\":"+DoubleToString(HistoryDealGetDouble(ticket, DEAL_VOLUME),2)+","
+             "\"price\":"+DoubleToString(HistoryDealGetDouble(ticket, DEAL_PRICE),_Digits)+","
+             "\"profit\":"+DoubleToString(HistoryDealGetDouble(ticket, DEAL_PROFIT),2)+","
+             "\"commission\":"+DoubleToString(HistoryDealGetDouble(ticket, DEAL_COMMISSION),2)+","
+             "\"swap\":"+DoubleToString(HistoryDealGetDouble(ticket, DEAL_SWAP),2)+","
+             "\"fee\":"+DoubleToString(HistoryDealGetDouble(ticket, DEAL_FEE),2)+","
+             "\"currency\":\""+AccountInfoString(ACCOUNT_CURRENCY)+"\","
+             "\"time\":"+IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_TIME))+"}";
+      emitted++;
+   }
+   arr += "]";
+   return arr;
+}
+
+string SymbolSpecJson(string sym)
+{
+   if(StringLen(sym)==0) sym=_Symbol;
+   return "{\"symbol\":\""+sym+"\","
+          "\"digits\":"+IntegerToString((long)SymbolInfoInteger(sym,SYMBOL_DIGITS))+","
+          "\"point\":"+DoubleToString(SymbolInfoDouble(sym,SYMBOL_POINT),8)+","
+          "\"tick_size\":"+DoubleToString(SymbolInfoDouble(sym,SYMBOL_TRADE_TICK_SIZE),8)+","
+          "\"tick_value\":"+DoubleToString(SymbolInfoDouble(sym,SYMBOL_TRADE_TICK_VALUE),5)+","
+          "\"volume_min\":"+DoubleToString(SymbolInfoDouble(sym,SYMBOL_VOLUME_MIN),2)+","
+          "\"volume_max\":"+DoubleToString(SymbolInfoDouble(sym,SYMBOL_VOLUME_MAX),2)+","
+          "\"volume_step\":"+DoubleToString(SymbolInfoDouble(sym,SYMBOL_VOLUME_STEP),2)+","
+          "\"stops_level\":"+IntegerToString((long)SymbolInfoInteger(sym,SYMBOL_TRADE_STOPS_LEVEL))+","
+          "\"contract_size\":"+DoubleToString(SymbolInfoDouble(sym,SYMBOL_TRADE_CONTRACT_SIZE),2)+","
+          "\"spread\":"+IntegerToString((long)SymbolInfoInteger(sym,SYMBOL_SPREAD))+"}";
+}
+
+//+------------------------------------------------------------------+
+//| Helpers: reply framing + minimal JSON field extraction           |
+//+------------------------------------------------------------------+
+void Reply(string id, string body)
+{
+   SendLine("{\"v\":1,\"type\":\"result\",\"id\":\""+id+"\","+body+"}");
+}
+
+string Trim(string s)
+{
+   StringTrimLeft(s); StringTrimRight(s); return s;
+}
+
+// Extract a string value for "key" from a flat JSON line (sufficient for the
+// server's structured, non-nested command frames).
+string JStr(string json, string key)
+{
+   string pat = "\""+key+"\":\"";
+   int p = StringFind(json, pat);
+   if(p < 0) return "";
+   p += StringLen(pat);
+   int e = StringFind(json, "\"", p);
+   if(e < 0) return "";
+   return StringSubstr(json, p, e - p);
+}
+
+double JNum(string json, string key)
+{
+   string pat = "\""+key+"\":";
+   int p = StringFind(json, pat);
+   if(p < 0) return 0.0;
+   p += StringLen(pat);
+   int e = p;
+   while(e < StringLen(json))
+   {
+      ushort c = StringGetCharacter(json, e);
+      if((c>='0'&&c<='9')||c=='.'||c=='-'||c=='+') e++;
+      else break;
+   }
+   return (double)StringToDouble(StringSubstr(json, p, e - p));
+}
+
+bool JBool(string json, string key, bool defaultVal=false)
+{
+   string pat = "\""+key+"\":";
+   int p = StringFind(json, pat);
+   if(p < 0) return defaultVal;
+   p += StringLen(pat);
+   if(StringSubstr(json, p, 4) == "true") return true;
+   if(StringSubstr(json, p, 5) == "false") return false;
+   return defaultVal;
+}
+//+------------------------------------------------------------------+
