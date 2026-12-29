@@ -1,0 +1,451 @@
+//@version=6
+// ============================================================================
+// TVC:GOLD Core Market State + Flow Exporter v4
+// Rebuilt from: TVC:GOLD Multi-Timeframe CSV Exporter v3
+//
+// Architecture contract
+// ---------------------
+// Code 1 owns chart-timeframe market state and flow:
+// - volatility / trend / participation regime
+// - complete EMA/SMA 20/50/100/200 system
+// - ATR-normalized MA distances and slopes
+// - canonical Session/Week VWAP state
+// - Bollinger dispersion state without redundant fixed bands
+// - lower-timeframe Delta proxy, RVOL, Daily/Weekly anchored CVD
+//
+// Code 2 should own Session path/boundary/tail and confirmed D/W/M structure.
+// CSV/data-window budget: 59 custom fields (hard target < 60).
+//
+// Research boundary
+// -----------------
+// Delta/CVD remain candle-direction proxies built from lower-timeframe bars.
+// They are NOT exchange bid/ask aggressor data, order-book data, or dealer flow.
+// Always audit Delta Volume Coverage before formal use.
+// ============================================================================
+indicator("TVC:GOLD Core Market State + Flow v4", shorttitle = "TVC Core State Flow v4", overlay = true, precision = 6)
+
+//==============================================================================
+// Inputs
+//==============================================================================
+const string GROUP_SOURCE = "1. Data Sources"
+const string GROUP_CALC = "2. Core Calculations"
+const string GROUP_REGIME = "3. Regime Features"
+const string GROUP_FLOW = "4. Delta and Relative Volume"
+maSource = input.source(close, "Moving Average Source", tooltip = "Canonical research setting is Close. The complete MA matrix and Bollinger dispersion share this source.", group = GROUP_SOURCE)
+const string CANONICAL_VWAP_TF = "1"
+atrLength = input.int(14, "ATR Length", minval = 1, group = GROUP_CALC)
+diLength = input.int(14, "DI Length", minval = 1, group = GROUP_CALC)
+adxSmoothing = input.int(14, "ADX Smoothing", minval = 1, group = GROUP_CALC)
+slopeLookback = input.int(5, "MA/VWAP Slope Lookback Bars", minval = 1, maxval = 100, group = GROUP_CALC)
+percentileLookback = input.int(60, "Regime Percentile Lookback", minval = 20, group = GROUP_REGIME)
+atrFastLength = input.int(5, "Fast ATR Length", minval = 2, group = GROUP_REGIME)
+atrSlowLength = input.int(20, "Slow ATR Length", minval = 5, group = GROUP_REGIME)
+rangeLookback = input.int(20, "Range Expansion Lookback", minval = 5, group = GROUP_REGIME)
+adxSlopeLength = input.int(5, "ADX Slope Lookback", minval = 1, group = GROUP_REGIME)
+efficiencyRatioLength = input.int(20, "Efficiency Ratio Length", minval = 2, group = GROUP_REGIME)
+bbWidthMultiplier = input.float(2.0, "BB Width Multiplier", minval = 0.5, step = 0.5, group = GROUP_REGIME)
+lowerTf = input.timeframe("1", "Volume Delta Lower Timeframe", group = GROUP_FLOW)
+rvolDays = input.int(20, "RVOL Lookback Days", minval = 5, maxval = 30, group = GROUP_FLOW)
+minRvolSamples = input.int(5, "Minimum RVOL Samples", minval = 2, maxval = 20, group = GROUP_FLOW)
+comparisonTimezone = input.string("America/Chicago", "Same-Time Comparison Timezone", options = ["America/Chicago", "America/New_York", "Asia/Shanghai", "Etc/UTC"], group = GROUP_FLOW)
+minimumDeltaCoverage = input.float(0.90, "Minimum Delta Volume Coverage", minval = 0.0, maxval = 1.0, step = 0.05, group = GROUP_FLOW)
+
+// Semantic capability gates
+//==============================================================================
+// Intraday includes minute/hour charts such as 15m, 60m and 4H (240m).
+// Native technical fields are valid on every chart timeframe.
+bool intradayMode = timeframe.isintraday
+bool minuteBasedIntraday = timeframe.isminutes
+float chartTfSeconds = timeframe.in_seconds()
+float lowerTfSeconds = timeframe.in_seconds(lowerTf)
+// request.security_lower_tf() is executed only when the requested timeframe is
+// truly lower than the chart timeframe. This avoids runtime failure on 1m,
+// seconds, daily, weekly, monthly, etc.
+bool deltaRequestSupported = intradayMode and not na(chartTfSeconds) and not na(lowerTfSeconds) and lowerTfSeconds > 0 and lowerTfSeconds < chartTfSeconds
+// The same-time RVOL engine is defined for minute-based intraday bars. It is
+// intentionally disabled on second charts and on daily/weekly/monthly charts.
+bool rvolSupported = minuteBasedIntraday
+// Canonical VWAP contract (v3): TVC:GOLD 1-minute HLC3 x 1-minute Volume.
+// 1m charts can accumulate natively; higher intraday charts request 1m arrays.
+// Second charts and D/W/M are gated to NA for these intraday-only fields.
+float canonicalVwapTfSeconds = timeframe.in_seconds(CANONICAL_VWAP_TF)
+bool canonicalVwapNative1m = intradayMode and not na(chartTfSeconds) and chartTfSeconds == canonicalVwapTfSeconds
+bool canonicalVwapRequestSupported = intradayMode and not na(chartTfSeconds) and not na(canonicalVwapTfSeconds) and canonicalVwapTfSeconds < chartTfSeconds
+bool sessionFieldsSupported = canonicalVwapNative1m or canonicalVwapRequestSupported
+//==============================================================================
+
+// Robust TVC:GOLD trading date / trading week
+//==============================================================================
+const string SESSION_TZ = "America/Chicago"
+const int SESSION_SHIFT_HOURS = 7            // 17:00 CT -> next trading date 00:00 CT
+const int MS_PER_HOUR = 60 * 60 * 1000
+const int MS_PER_DAY = 24 * MS_PER_HOUR
+const int SESSION_SHIFT_MS = SESSION_SHIFT_HOURS * MS_PER_HOUR
+// Shift the Chicago local clock by +7 hours. A Sunday 17:00 session open then
+// maps to Monday 00:00 trading date. IANA timezone handling makes this DST-safe.
+int shiftedTime = time + SESSION_SHIFT_MS
+int tradeYear = year(shiftedTime, SESSION_TZ)
+int tradeMonth = month(shiftedTime, SESSION_TZ)
+int tradeDay = dayofmonth(shiftedTime, SESSION_TZ)
+int tradeDow = dayofweek(shiftedTime, SESSION_TZ)
+int tradeDateKey = tradeYear * 10000 + tradeMonth * 100 + tradeDay
+bool newSession = intradayMode and not barstate.isfirst and tradeDateKey != tradeDateKey[1]
+// Build a stable Monday calendar key from the shifted trading date. Using a UTC
+// noon calendar surrogate avoids DST arithmetic issues while preserving the
+// Chicago trading-date calendar identity.
+int tradeDateUtcNoon = timestamp("Etc/UTC", tradeYear, tradeMonth, tradeDay, 12, 0)
+int daysFromMonday = tradeDow == dayofweek.sunday ? 6 : tradeDow - dayofweek.monday
+int mondayUtcNoon = tradeDateUtcNoon - daysFromMonday * MS_PER_DAY
+int mondayYear = year(mondayUtcNoon, "Etc/UTC")
+int mondayMonth = month(mondayUtcNoon, "Etc/UTC")
+int mondayDay = dayofmonth(mondayUtcNoon, "Etc/UTC")
+int tradeWeekKey = mondayYear * 10000 + mondayMonth * 100 + mondayDay
+bool newWeek = intradayMode and not barstate.isfirst and tradeWeekKey != tradeWeekKey[1]
+//==============================================================================
+
+// Canonical Session / Week VWAP (intraday semantics only)
+//==============================================================================
+// v3 definition: fixed 1-minute HLC3 weighted by fixed 1-minute TVC Volume.
+// This replaces v2's chart-timeframe HLC3 x chart-timeframe Volume VWAP, which
+// drifted across 15m/30m/60m/4H.  The same 1m weighted moments are accumulated
+// on every supported intraday chart, while D/W/M remain NA.
+var float canonSessionPV = 0.0
+var float canonSessionP2V = 0.0
+var float canonSessionV = 0.0
+var float canonWeekPV = 0.0
+var float canonWeekV = 0.0
+if sessionFieldsSupported
+    if newSession
+        canonSessionPV := 0.0
+        canonSessionP2V := 0.0
+        canonSessionV := 0.0
+    if newWeek
+        canonWeekPV := 0.0
+        canonWeekV := 0.0
+    if canonicalVwapNative1m
+        float p = hlc3
+        float v = nz(volume, 0.0)
+        if not na(p) and v > 0.0
+            canonSessionPV += p * v
+            canonSessionP2V += p * p * v
+            canonSessionV += v
+            canonWeekPV += p * v
+            canonWeekV += v
+    else if canonicalVwapRequestSupported
+        [canonPriceArr, canonVolumeArr] = request.security_lower_tf(
+             syminfo.tickerid,
+             CANONICAL_VWAP_TF,
+             [hlc3, volume]
+        )
+        int canonCount = array.size(canonPriceArr)
+        if canonCount > 0
+            for i = 0 to canonCount - 1
+                float p = array.get(canonPriceArr, i)
+                float v = nz(array.get(canonVolumeArr, i), 0.0)
+                if not na(p) and v > 0.0
+                    canonSessionPV += p * v
+                    canonSessionP2V += p * p * v
+                    canonSessionV += v
+                    canonWeekPV += p * v
+                    canonWeekV += v
+float sessionVWAP = sessionFieldsSupported and canonSessionV > 0.0 ? canonSessionPV / canonSessionV : na
+float weekVWAP = sessionFieldsSupported and canonWeekV > 0.0 ? canonWeekPV / canonWeekV : na
+float sessionVariance = sessionFieldsSupported and canonSessionV > 0.0 and not na(sessionVWAP) ? math.max(canonSessionP2V / canonSessionV - sessionVWAP * sessionVWAP, 0.0) : na
+float sessionVWAPStdev = not na(sessionVariance) ? math.sqrt(sessionVariance) : na
+
+//==============================================================================
+// Native chart-timeframe core market state
+//==============================================================================
+// Complete moving-average matrix: EMA/SMA 20/50/100/200.
+float ema20 = ta.ema(maSource, 20)
+float ema50 = ta.ema(maSource, 50)
+float ema100 = ta.ema(maSource, 100)
+float ema200 = ta.ema(maSource, 200)
+float sma20 = ta.sma(maSource, 20)
+float sma50 = ta.sma(maSource, 50)
+float sma100 = ta.sma(maSource, 100)
+float sma200 = ta.sma(maSource, 200)
+// Core volatility / trend state.
+float atr14 = ta.atr(atrLength)
+float atrPercent = close != 0 ? atr14 / close * 100.0 : na
+[plusDI14, minusDI14, adx14] = ta.dmi(diLength, adxSmoothing)
+// Regime features moved from the old State Extension into Code 1.
+float atrFast = ta.atr(atrFastLength)
+float atrSlow = ta.atr(atrSlowLength)
+float atrPercentile = ta.percentrank(atr14, percentileLookback)
+float volatilityRatio = not na(atrSlow) and atrSlow != 0.0 ? atrFast / atrSlow : na
+float barRange = high - low
+float rangeBaseline = ta.sma(barRange, rangeLookback)
+float rangeExpansionFactor = not na(rangeBaseline) and rangeBaseline != 0.0 ? barRange / rangeBaseline : na
+float adxSlope = bar_index >= adxSlopeLength and not na(adx14[adxSlopeLength]) ? (adx14 - adx14[adxSlopeLength]) / adxSlopeLength : na
+float erPath = ta.sma(math.abs(ta.change(close)), efficiencyRatioLength) * efficiencyRatioLength
+float efficiencyRatio = not na(erPath) and erPath != 0.0 and bar_index >= efficiencyRatioLength ? math.abs(close - close[efficiencyRatioLength]) / erPath : na
+// Bollinger dispersion uses the same MA source as the complete MA system.
+// Fixed upper/lower bands are intentionally not exported because they are reconstructable.
+float bbStdev20 = ta.stdev(maSource, 20)
+float bbWidthPct = not na(sma20) and sma20 != 0.0 and not na(bbStdev20) ? (2.0 * bbWidthMultiplier * bbStdev20) / math.abs(sma20) * 100.0 : na
+float bbWidthPercentile = ta.percentrank(bbWidthPct, percentileLookback)
+float bbPositionZ = not na(bbStdev20) and bbStdev20 > 0.0 ? (close - sma20) / bbStdev20 : na
+//==============================================================================
+// Helpers
+//==============================================================================
+distanceATR(float value, float reference, float atrValue) =>
+    not na(value) and not na(reference) and not na(atrValue) and atrValue > 0 ? (value - reference) / atrValue : na
+
+slopeATR(float value, int lookback, float atrValue) =>
+    not na(value) and not na(value[lookback]) and not na(atrValue) and atrValue > 0 ? (value - value[lookback]) / (atrValue * lookback) : na
+//==============================================================================
+// ATR-normalized location state
+// Positive means Close is above the reference; negative means below.
+//==============================================================================
+float ema20DistanceATR = distanceATR(close, ema20, atr14)
+float ema50DistanceATR = distanceATR(close, ema50, atr14)
+float ema100DistanceATR = distanceATR(close, ema100, atr14)
+float ema200DistanceATR = distanceATR(close, ema200, atr14)
+float sma20DistanceATR = distanceATR(close, sma20, atr14)
+float sma50DistanceATR = distanceATR(close, sma50, atr14)
+float sma100DistanceATR = distanceATR(close, sma100, atr14)
+float sma200DistanceATR = distanceATR(close, sma200, atr14)
+float sessionVWAPDistanceATR = distanceATR(close, sessionVWAP, atr14)
+float weekVWAPDistanceATR = distanceATR(close, weekVWAP, atr14)
+float sessionVWAPPositionZ = not na(sessionVWAPStdev) and sessionVWAPStdev > 0.0 ? (close - sessionVWAP) / sessionVWAPStdev : na
+//==============================================================================
+// ATR-normalized slope state
+//==============================================================================
+int barsFromSessionReset = ta.barssince(newSession)
+int barsFromWeekReset = ta.barssince(newWeek)
+float sessionVWAPSlopeATRRaw = slopeATR(sessionVWAP, slopeLookback, atr14)
+float weekVWAPSlopeATRRaw = slopeATR(weekVWAP, slopeLookback, atr14)
+float sessionVWAPSlopeATR = sessionFieldsSupported and barsFromSessionReset >= slopeLookback ? sessionVWAPSlopeATRRaw : na
+float weekVWAPSlopeATR = sessionFieldsSupported and barsFromWeekReset >= slopeLookback ? weekVWAPSlopeATRRaw : na
+float ema20SlopeATR = slopeATR(ema20, slopeLookback, atr14)
+float ema50SlopeATR = slopeATR(ema50, slopeLookback, atr14)
+float ema100SlopeATR = slopeATR(ema100, slopeLookback, atr14)
+float ema200SlopeATR = slopeATR(ema200, slopeLookback, atr14)
+float sma20SlopeATR = slopeATR(sma20, slopeLookback, atr14)
+float sma50SlopeATR = slopeATR(sma50, slopeLookback, atr14)
+float sma100SlopeATR = slopeATR(sma100, slopeLookback, atr14)
+float sma200SlopeATR = slopeATR(sma200, slopeLookback, atr14)
+
+// Estimated lower-timeframe Delta
+//==============================================================================
+// Output variables are initialized to NA. The lower-timeframe request is inside
+// a local conditional, which Pine v6 supports through dynamic requests.
+var float previousIntraClose = na
+var int previousPolarity = 1
+float lowerTfVolume = na
+float deltaVolumeCoverage = na
+float estimatedVolumeDelta = na
+float deltaRatio = na
+float volumeDeltaOpen = na
+float volumeDeltaHigh = na
+float volumeDeltaLow = na
+float volumeDeltaClose = na
+bool hasIntrabarData = false
+int deltaIntrabarCount = 0
+if deltaRequestSupported
+    [intraOpen, intraClose, intraVolume] = request.security_lower_tf(
+         syminfo.tickerid,
+         lowerTf,
+         [open, close, volume]
+    )
+    float estimatedBuyVolumeLocal = 0.0
+    float estimatedSellVolumeLocal = 0.0
+    float lowerTfVolumeLocal = 0.0
+    float cumulativeVolumeDeltaLocal = 0.0
+    float highestVolumeDeltaLocal = 0.0
+    float lowestVolumeDeltaLocal = 0.0
+    int intrabarCountLocal = array.size(intraClose)
+    if intrabarCountLocal > 0
+        for index = 0 to intrabarCountLocal - 1
+            float intraOpenValue = array.get(intraOpen, index)
+            float intraCloseValue = array.get(intraClose, index)
+            float intraVolumeValue = nz(array.get(intraVolume, index), 0.0)
+            int polarity = previousPolarity
+            if intraCloseValue > intraOpenValue
+                polarity := 1
+            else if intraCloseValue < intraOpenValue
+                polarity := -1
+            else if not na(previousIntraClose)
+                if intraCloseValue > previousIntraClose
+                    polarity := 1
+                else if intraCloseValue < previousIntraClose
+                    polarity := -1
+            if polarity > 0
+                estimatedBuyVolumeLocal += intraVolumeValue
+            else
+                estimatedSellVolumeLocal += intraVolumeValue
+            float currentSignedVolume = intraVolumeValue * polarity
+            cumulativeVolumeDeltaLocal += currentSignedVolume
+            highestVolumeDeltaLocal := math.max(highestVolumeDeltaLocal, cumulativeVolumeDeltaLocal)
+            lowestVolumeDeltaLocal := math.min(lowestVolumeDeltaLocal, cumulativeVolumeDeltaLocal)
+            lowerTfVolumeLocal += intraVolumeValue
+            previousIntraClose := intraCloseValue
+            previousPolarity := polarity
+    bool hasIntrabarDataLocal = intrabarCountLocal > 0 and lowerTfVolumeLocal > 0
+    deltaIntrabarCount := intrabarCountLocal
+    hasIntrabarData := hasIntrabarDataLocal
+    lowerTfVolume := hasIntrabarDataLocal ? lowerTfVolumeLocal : na
+    estimatedVolumeDelta := hasIntrabarDataLocal ? estimatedBuyVolumeLocal - estimatedSellVolumeLocal : na
+    deltaRatio := hasIntrabarDataLocal ? estimatedVolumeDelta / lowerTfVolumeLocal : na
+    volumeDeltaOpen := hasIntrabarDataLocal ? 0.0 : na
+    volumeDeltaHigh := hasIntrabarDataLocal ? highestVolumeDeltaLocal : na
+    volumeDeltaLow := hasIntrabarDataLocal ? lowestVolumeDeltaLocal : na
+    volumeDeltaClose := hasIntrabarDataLocal ? cumulativeVolumeDeltaLocal : na
+    deltaVolumeCoverage := hasIntrabarDataLocal and not na(volume) and volume > 0 ? lowerTfVolumeLocal / volume : na
+bool deltaDataAvailable = deltaRequestSupported and hasIntrabarData and not na(deltaVolumeCoverage) and deltaVolumeCoverage >= minimumDeltaCoverage
+//==============================================================================
+// Daily and weekly anchored CVD OHLC (intraday only)
+//==============================================================================
+var float dailyCVDAccumulator = 0.0
+var float weeklyCVDAccumulator = 0.0
+float dailyCVDBase = na
+float weeklyCVDBase = na
+float dailyCVDOpen = na
+float dailyCVDHigh = na
+float dailyCVDLow = na
+float dailyCVDClose = na
+float weeklyCVDOpen = na
+float weeklyCVDHigh = na
+float weeklyCVDLow = na
+float weeklyCVDClose = na
+if intradayMode
+    dailyCVDBase := newSession ? 0.0 : nz(dailyCVDAccumulator[1], 0.0)
+    weeklyCVDBase := newWeek ? 0.0 : nz(weeklyCVDAccumulator[1], 0.0)
+    dailyCVDAccumulator := dailyCVDBase + nz(volumeDeltaClose, 0.0)
+    weeklyCVDAccumulator := weeklyCVDBase + nz(volumeDeltaClose, 0.0)
+    dailyCVDOpen := hasIntrabarData ? dailyCVDBase : na
+    dailyCVDHigh := hasIntrabarData ? dailyCVDBase + volumeDeltaHigh : na
+    dailyCVDLow := hasIntrabarData ? dailyCVDBase + volumeDeltaLow : na
+    dailyCVDClose := hasIntrabarData ? dailyCVDAccumulator : na
+    weeklyCVDOpen := hasIntrabarData ? weeklyCVDBase : na
+    weeklyCVDHigh := hasIntrabarData ? weeklyCVDBase + volumeDeltaHigh : na
+    weeklyCVDLow := hasIntrabarData ? weeklyCVDBase + volumeDeltaLow : na
+    weeklyCVDClose := hasIntrabarData ? weeklyCVDAccumulator : na
+else
+    dailyCVDAccumulator := 0.0
+    weeklyCVDAccumulator := 0.0
+//==============================================================================
+// Same-time relative volume (minute-based intraday only)
+//==============================================================================
+const int MINUTES_PER_DAY = 1440
+const int MAX_RVOL_DAYS = 30
+var array<float> rvolBuffer = array.new<float>(MINUTES_PER_DAY * MAX_RVOL_DAYS, na)
+var array<float> rvolSums = array.new<float>(MINUTES_PER_DAY, 0.0)
+var array<int> rvolCounts = array.new<int>(MINUTES_PER_DAY, 0)
+var array<int> rvolPointers = array.new<int>(MINUTES_PER_DAY, 0)
+float relativeVolume = na
+int historicalSampleCount = 0
+if rvolSupported
+    int currentHour = hour(time, comparisonTimezone)
+    int currentMinute = minute(time, comparisonTimezone)
+    int minuteOfDay = currentHour * 60 + currentMinute
+    float historicalVolumeSum = array.get(rvolSums, minuteOfDay)
+    historicalSampleCount := array.get(rvolCounts, minuteOfDay)
+    bool rvolReady = historicalSampleCount >= minRvolSamples
+    float sameTimeAverageVolume = rvolReady ? historicalVolumeSum / historicalSampleCount : na
+    relativeVolume := not na(sameTimeAverageVolume) and sameTimeAverageVolume > 0 ? volume / sameTimeAverageVolume : na
+    // Add current confirmed bar only after calculating its comparison value.
+    if barstate.isconfirmed and not na(volume)
+        int pointer = array.get(rvolPointers, minuteOfDay)
+        int bufferIndex = minuteOfDay * MAX_RVOL_DAYS + pointer
+        float oldVolume = array.get(rvolBuffer, bufferIndex)
+        float updatedSum = historicalVolumeSum
+        int updatedCount = historicalSampleCount
+        if not na(oldVolume)
+            updatedSum -= oldVolume
+        else
+            updatedCount += 1
+        updatedSum += volume
+        array.set(rvolBuffer, bufferIndex, volume)
+        array.set(rvolSums, minuteOfDay, updatedSum)
+        array.set(rvolCounts, minuteOfDay, math.min(updatedCount, rvolDays))
+        array.set(rvolPointers, minuteOfDay, (pointer + 1) % rvolDays)
+//==============================================================================
+
+//==============================================================================
+// Export status table (not part of CSV fields)
+//==============================================================================
+string modeText = intradayMode ? "INTRADAY-FULL" : "HTF-NATIVE"
+string sessionText = sessionFieldsSupported ? "Canonical 1m Session/Week VWAP ON" : "Session/VWAP fields gated to NA"
+string deltaText = deltaRequestSupported ? "Delta ON | LTF=" + lowerTf + " | Coverage=" + (na(deltaVolumeCoverage) ? "NA" : str.tostring(deltaVolumeCoverage, "#.###")) : "Delta OFF on this timeframe"
+string rvolText = rvolSupported ? "Same-time RVOL ON" : "Same-time RVOL gated to NA"
+var table exportStatusTable = table.new(position.top_right, 1, 5, border_width = 1, frame_color = color.new(color.teal, 20), border_color = color.new(color.gray, 55))
+if barstate.islast
+    table.cell(exportStatusTable, 0, 0, "TVC Core State + Flow v4 | 59 fields", text_color = color.white, bgcolor = color.new(color.teal, 15), text_size = size.small)
+    table.cell(exportStatusTable, 0, 1, "Mode: " + modeText + " | TF=" + timeframe.period, text_color = color.white, bgcolor = color.new(color.blue, 75), text_size = size.small)
+    table.cell(exportStatusTable, 0, 2, sessionText, text_color = color.white, bgcolor = color.new(color.gray, 75), text_size = size.small)
+    table.cell(exportStatusTable, 0, 3, deltaText, text_color = deltaDataAvailable ? color.lime : color.white, bgcolor = color.new(color.gray, 75), text_size = size.small)
+    table.cell(exportStatusTable, 0, 4, rvolText, text_color = color.white, bgcolor = color.new(color.gray, 75), text_size = size.small)
+
+//==============================================================================
+// CSV/data-window fields — 59 custom plots
+//==============================================================================
+// A. Data quality / volatility / trend / participation regime (13)
+plot(deltaVolumeCoverage, title = "C1_01_Delta_Volume_Coverage", display = display.data_window)
+plot(atr14, title = "C1_02_ATR_14", display = display.data_window)
+plot(atrPercent, title = "C1_03_ATR_Percent", display = display.data_window)
+plot(atrPercentile, title = "C1_04_ATR_Percentile_60", display = display.data_window)
+plot(volatilityRatio, title = "C1_05_ATR5_ATR20_Ratio", display = display.data_window)
+plot(rangeExpansionFactor, title = "C1_06_Range_Expansion_Factor", display = display.data_window)
+plot(plusDI14, title = "C1_07_Plus_DI_14", display = display.data_window)
+plot(minusDI14, title = "C1_08_Minus_DI_14", display = display.data_window)
+plot(adx14, title = "C1_09_ADX_14", display = display.data_window)
+plot(adxSlope, title = "C1_10_ADX_Slope_5", display = display.data_window)
+plot(efficiencyRatio, title = "C1_11_Efficiency_Ratio_20", display = display.data_window)
+plot(relativeVolume, title = "C1_12_Relative_Volume", display = display.data_window)
+plot(bbWidthPercentile, title = "C1_13_BBWidth_Percentile_60", display = display.data_window)
+// B. Complete chart-timeframe moving-average values (8)
+plot(ema20, title = "C1_14_EMA_20", display = display.data_window)
+plot(ema50, title = "C1_15_EMA_50", display = display.data_window)
+plot(ema100, title = "C1_16_EMA_100", display = display.data_window)
+plot(ema200, title = "C1_17_EMA_200", display = display.data_window)
+plot(sma20, title = "C1_18_SMA_20", display = display.data_window)
+plot(sma50, title = "C1_19_SMA_50", display = display.data_window)
+plot(sma100, title = "C1_20_SMA_100", display = display.data_window)
+plot(sma200, title = "C1_21_SMA_200", display = display.data_window)
+// C. ATR-normalized MA distances (8)
+plot(ema20DistanceATR, title = "C1_22_EMA20_Distance_ATR", display = display.data_window)
+plot(ema50DistanceATR, title = "C1_23_EMA50_Distance_ATR", display = display.data_window)
+plot(ema100DistanceATR, title = "C1_24_EMA100_Distance_ATR", display = display.data_window)
+plot(ema200DistanceATR, title = "C1_25_EMA200_Distance_ATR", display = display.data_window)
+plot(sma20DistanceATR, title = "C1_26_SMA20_Distance_ATR", display = display.data_window)
+plot(sma50DistanceATR, title = "C1_27_SMA50_Distance_ATR", display = display.data_window)
+plot(sma100DistanceATR, title = "C1_28_SMA100_Distance_ATR", display = display.data_window)
+plot(sma200DistanceATR, title = "C1_29_SMA200_Distance_ATR", display = display.data_window)
+// D. ATR-normalized MA slopes (8)
+plot(ema20SlopeATR, title = "C1_30_EMA20_Slope_ATR", display = display.data_window)
+plot(ema50SlopeATR, title = "C1_31_EMA50_Slope_ATR", display = display.data_window)
+plot(ema100SlopeATR, title = "C1_32_EMA100_Slope_ATR", display = display.data_window)
+plot(ema200SlopeATR, title = "C1_33_EMA200_Slope_ATR", display = display.data_window)
+plot(sma20SlopeATR, title = "C1_34_SMA20_Slope_ATR", display = display.data_window)
+plot(sma50SlopeATR, title = "C1_35_SMA50_Slope_ATR", display = display.data_window)
+plot(sma100SlopeATR, title = "C1_36_SMA100_Slope_ATR", display = display.data_window)
+plot(sma200SlopeATR, title = "C1_37_SMA200_Slope_ATR", display = display.data_window)
+// E. Canonical VWAP state (8)
+plot(sessionVWAP, title = "C1_38_Session_VWAP", display = display.data_window)
+plot(weekVWAP, title = "C1_39_Week_VWAP", display = display.data_window)
+plot(sessionVWAPStdev, title = "C1_40_Session_VWAP_Stdev", display = display.data_window)
+plot(sessionVWAPPositionZ, title = "C1_41_Session_VWAP_Position_Z", display = display.data_window)
+plot(sessionVWAPDistanceATR, title = "C1_42_Session_VWAP_Distance_ATR", display = display.data_window)
+plot(weekVWAPDistanceATR, title = "C1_43_Week_VWAP_Distance_ATR", display = display.data_window)
+plot(sessionVWAPSlopeATR, title = "C1_44_Session_VWAP_Slope_ATR", display = display.data_window)
+plot(weekVWAPSlopeATR, title = "C1_45_Week_VWAP_Slope_ATR", display = display.data_window)
+// F. Bollinger dispersion state (2)
+plot(bbStdev20, title = "C1_46_BB_Stdev_20", display = display.data_window)
+plot(bbPositionZ, title = "C1_47_BB_Position_Z", display = display.data_window)
+// G. Single-bar lower-timeframe Delta proxy (4)
+plot(deltaRatio, title = "C1_48_Delta_Ratio", display = display.data_window)
+plot(volumeDeltaHigh, title = "C1_49_Volume_Delta_High", display = display.data_window)
+plot(volumeDeltaLow, title = "C1_50_Volume_Delta_Low", display = display.data_window)
+plot(volumeDeltaClose, title = "C1_51_Volume_Delta_Close", display = display.data_window)
+// H. Daily anchored CVD OHLC (4)
+plot(dailyCVDOpen, title = "C1_52_Daily_CVD_Open", display = display.data_window)
+plot(dailyCVDHigh, title = "C1_53_Daily_CVD_High", display = display.data_window)
+plot(dailyCVDLow, title = "C1_54_Daily_CVD_Low", display = display.data_window)
+plot(dailyCVDClose, title = "C1_55_Daily_CVD_Close", display = display.data_window)
+// I. Weekly anchored CVD OHLC (4)
+plot(weeklyCVDOpen, title = "C1_56_Weekly_CVD_Open", display = display.data_window)
+plot(weeklyCVDHigh, title = "C1_57_Weekly_CVD_High", display = display.data_window)
+plot(weeklyCVDLow, title = "C1_58_Weekly_CVD_Low", display = display.data_window)
+plot(weeklyCVDClose, title = "C1_59_Weekly_CVD_Close", display = display.data_window)

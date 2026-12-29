@@ -1,0 +1,535 @@
+// This work is licensed under a Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0) https://creativecommons.org/licenses/by-nc-sa/4.0/
+//
+// Defaults are set for MNQ / MES micro futures (per-contract commission,
+// whole-contract sizing, flat at the NY session end). For crypto or other
+// 24/7 markets, switch commission to percent and turn off Flat at Session End.
+//
+// Backtest of the ICT entry model from sessions-ob.pine:
+//   SSL/BSL sweep → displacement → MSS → limit order at the FVG/OB of that leg.
+//   Stop beyond the sweep extreme, target = opposite liquidity or fixed R.
+//
+// The detection logic below mirrors sessions-ob.pine. Keep the two in sync
+// when changing detection rules. Drawing code is removed; the Strategy Tester
+// shows the trades.
+
+//@version=6
+strategy('ICT Entry Model — Backtest', 'ICT BT', overlay = true,
+     initial_capital = 10000, currency = currency.NONE,
+     default_qty_type = strategy.fixed, default_qty_value = 1,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 0.62,
+     slippage = 1, pyramiding = 0, max_bars_back = 500,
+     margin_long = 0, margin_short = 0)
+
+// ============================================================================
+// INPUTS — BACKTEST
+// ============================================================================
+
+grp_bt       = 'Backtest'
+bt_start     = input.time(timestamp('2020-01-01T00:00:00'), 'From', group = grp_bt)
+bt_end       = input.time(timestamp('2099-01-01T00:00:00'), 'To',   group = grp_bt)
+bt_dir       = input.string('Both', 'Direction', options = ['Both', 'Long only', 'Short only'], group = grp_bt)
+bt_size_mode = input.string('Risk % of Equity', 'Position Size', options = ['Risk % of Equity', 'Fixed Qty'], group = grp_bt,
+     tooltip = 'Risk % of Equity: quantity is chosen so that hitting the stop loses this percent of current equity.\nFutures (MNQ/MES): rounded down to whole contracts, minimum 1 and at most Max Contracts, so risk on a wide stop can exceed the target %.\nFixed Qty: always the quantity below.')
+bt_max_ctr   = input.int(10, 'Max Contracts (futures)', minval = 1, maxval = 500, group = grp_bt)
+bt_risk_pct  = input.float(1.0, 'Risk %',    minval = 0.1, maxval = 10, step = 0.1, group = grp_bt)
+bt_fixed_qty = input.float(1.0, 'Fixed Qty', minval = 0.0001, group = grp_bt)
+bt_max_day   = input.int(2, 'Max Trades / Day', minval = 1, maxval = 20, group = grp_bt)
+bt_max_hold  = input.int(0, 'Max Bars in Trade (0 = off)', minval = 0, group = grp_bt,
+     tooltip = 'Close the position at market after this many bars if neither stop nor target was hit.')
+bt_eod       = input.bool(true, 'Flat at Session End (NY)', group = grp_bt, inline = 'eod')
+bt_eod_hhmm  = input.int(1600, '', minval = 0, maxval = 2359, group = grp_bt, inline = 'eod',
+     tooltip = 'Day-trading mode: at the first bar that ends at or after this New York time, cancel all setups, pending orders and close any open position at the close of that bar. ICT killzone setups are intraday; on MNQ/MES this avoided multi-day holds and improved results in testing. On by default for MNQ/MES; turn off for 24/7 markets such as crypto.')
+bt_show_stats = input.bool(true, 'Show Stats Panel', group = grp_bt)
+
+// ============================================================================
+// INPUTS — MODEL (same defaults as sessions-ob.pine)
+// ============================================================================
+
+grp_liq         = 'Liquidity'
+liq_length      = input.int(10,    'Pivot Length', group = grp_liq, minval = 2, maxval = 50)
+liq_tol_atr     = input.float(0.1, 'Equal Tolerance (× ATR)', group = grp_liq, minval = 0, step = 0.05)
+liq_min_touches = input.int(1,     'Min Touches', group = grp_liq, minval = 1, maxval = 5,
+     tooltip = '1 = every swing is liquidity. 2+ = only Equal Highs / Equal Lows.')
+liq_sweep_mode  = input.string('Wick Rejection', 'Sweep Mode', group = grp_liq, options = ['Wick Rejection', 'Any Break'])
+
+grp_disp         = 'Displacement & FVG'
+disp_mult        = input.float(1.5, 'Displacement (× ATR)', group = grp_disp, minval = 0.1, step = 0.1)
+fvg_require_disp = input.bool(true, 'FVG Requires Displacement', group = grp_disp)
+fvg_max          = input.int(5, 'Max FVGs per Side', group = grp_disp, minval = 1, maxval = 20)
+fvg_mitigate     = input.string('Close Through', 'FVG Mitigation', group = grp_disp, options = ['Close Through', 'Wick Through', 'First Touch'])
+
+grp_pd          = 'Premium & Discount'
+pd_use_filter   = input.bool(true, 'Use as Setup Filter', group = grp_pd)
+pd_swing_length = input.int(20, 'Swing Length', group = grp_pd, minval = 5, maxval = 100)
+
+grp_kz     = 'Killzones'
+kz_filter  = input.bool(true, 'Require Killzone for Sweep', group = grp_kz)
+kz_tz      = input.string('America/New_York', 'Killzone Timezone', group = grp_kz, options = ['America/New_York', 'Europe/London', 'UTC'])
+kz_lon_on  = input.bool(true,  'London KZ', inline = 'kz_lon',  group = grp_kz)
+kz_lon     = input.session('0200-0500', '', inline = 'kz_lon',  group = grp_kz)
+kz_nyam_on = input.bool(true,  'NY AM KZ', inline = 'kz_nyam', group = grp_kz)
+kz_nyam    = input.session('0700-1000', '',  inline = 'kz_nyam', group = grp_kz)
+kz_nypm_on = input.bool(false, 'NY PM KZ', inline = 'kz_nypm', group = grp_kz)
+kz_nypm    = input.session('1330-1600', '',  inline = 'kz_nypm', group = grp_kz)
+
+grp_ict          = 'ICT Entry Model'
+ict_swing_len    = input.int(3,  'MSS Swing Length', group = grp_ict, minval = 1, maxval = 20)
+ict_mss_lookback = input.int(20, 'MSS Fallback Lookback', group = grp_ict, minval = 5, maxval = 100)
+ict_model_window = input.int(50, 'Setup Window (bars)', group = grp_ict, minval = 10, maxval = 200)
+ict_zone_pref    = input.string('FVG first', 'Entry Zone', group = grp_ict, options = ['FVG first', 'OB first', 'FVG only', 'OB only'])
+ict_entry_lvl    = input.string('Zone Edge', 'Entry Level', group = grp_ict, options = ['Zone Edge', 'Midpoint (CE)'])
+ict_sl_buf       = input.float(0.1, 'SL Buffer (× ATR)', group = grp_ict, minval = 0, step = 0.05)
+ict_tp_mode      = input.string('Opposite Liquidity', 'Target', group = grp_ict, options = ['Opposite Liquidity', 'Fixed R'])
+ict_rr           = input.float(2.0, 'Min R:R', group = grp_ict, minval = 0.5, step = 0.5)
+ict_use_htf      = input.bool(false, 'HTF Bias Filter', group = grp_ict, inline = 'htf')
+ict_htf_tf       = input.timeframe('240', '', group = grp_ict, inline = 'htf')
+ict_htf_len      = input.int(50, '', group = grp_ict, inline = 'htf', minval = 5, maxval = 400)
+
+// ============================================================================
+// TYPES
+// ============================================================================
+
+type FVG
+    float top
+    float btm
+    int   left_bar
+    int   created_bar
+    bool  alive = true
+
+type Liq
+    float price
+    int   left_time
+    int   touches  = 1
+    bool  done     = false
+    bool  swept    = false
+    int   end_time = na
+
+type Setup
+    int    state     = 0
+    int    start_bar = na
+    int    mss_bar   = na
+    float  sweep_ext = na
+    float  mss_lvl   = na
+    float  ob_top    = na
+    float  ob_btm    = na
+    int    ob_bar    = na
+    float  zone_top  = na
+    float  zone_btm  = na
+    string zone_kind = ''
+    float  entry     = na
+    float  sl        = na
+    float  tp        = na
+
+// ============================================================================
+// GLOBALS
+// ============================================================================
+
+n       = bar_index
+sys_atr = ta.atr(14)
+in_bt   = time >= bt_start and time <= bt_end
+
+// Killzones
+in_kz_lon  = not na(time(timeframe.period, kz_lon,  kz_tz)) and kz_lon_on
+in_kz_nyam = not na(time(timeframe.period, kz_nyam, kz_tz)) and kz_nyam_on
+in_kz_nypm = not na(time(timeframe.period, kz_nypm, kz_tz)) and kz_nypm_on
+in_kz      = in_kz_lon or in_kz_nyam or in_kz_nypm
+kz_ok      = not kz_filter or not timeframe.isintraday or in_kz
+
+// Displacement
+disp_body = math.abs(close - open)
+disp_bull = barstate.isconfirmed and disp_body >= sys_atr * disp_mult and close > open
+disp_bear = barstate.isconfirmed and disp_body >= sys_atr * disp_mult and close < open
+
+// ============================================================================
+// FAIR VALUE GAPS
+// ============================================================================
+
+fvg_bull_cond = barstate.isconfirmed and low > high[2] and (not fvg_require_disp or disp_bull[1])
+fvg_bear_cond = barstate.isconfirmed and high < low[2] and (not fvg_require_disp or disp_bear[1])
+
+var bull_fvgs = array.new<FVG>()
+var bear_fvgs = array.new<FVG>()
+
+new_fvg(array<FVG> fvgs, float top, float btm) =>
+    fvgs.unshift(FVG.new(top, btm, n - 1, n))
+    if fvgs.size() > fvg_max
+        FVG old = fvgs.pop()
+        old.alive := false
+    fvgs.size()
+
+if fvg_bull_cond
+    new_fvg(bull_fvgs, low, high[2])
+if fvg_bear_cond
+    new_fvg(bear_fvgs, low[2], high)
+
+mitigate_fvgs(array<FVG> fvgs, bool bull) =>
+    if fvgs.size() > 0
+        for i = fvgs.size() - 1 to 0
+            FVG f = fvgs.get(i)
+            if n > f.created_bar
+                bool breached = switch fvg_mitigate
+                    'Close Through' => bull ? close < f.btm : close > f.top
+                    'Wick Through'  => bull ? low < f.btm   : high > f.top
+                    => bull ? low <= f.top : high >= f.btm
+                if breached
+                    f.alive := false
+                    fvgs.remove(i)
+    fvgs.size()
+
+if barstate.isconfirmed
+    mitigate_fvgs(bull_fvgs, true)
+    mitigate_fvgs(bear_fvgs, false)
+
+// ============================================================================
+// PREMIUM & DISCOUNT
+// ============================================================================
+
+pd_ph = ta.pivothigh(high, pd_swing_length, pd_swing_length)
+pd_pl = ta.pivotlow(low,   pd_swing_length, pd_swing_length)
+
+var float pd_swing_high = na
+var float pd_swing_low  = na
+
+if not na(pd_ph)
+    pd_swing_high := high[pd_swing_length]
+else if not na(pd_swing_high) and high > pd_swing_high
+    pd_swing_high := high
+
+if not na(pd_pl)
+    pd_swing_low := low[pd_swing_length]
+else if not na(pd_swing_low) and low < pd_swing_low
+    pd_swing_low := low
+
+pd_range_valid = not na(pd_swing_high) and not na(pd_swing_low) and pd_swing_high > pd_swing_low
+pd_equil       = pd_range_valid ? math.avg(pd_swing_high, pd_swing_low) : na
+in_premium     = pd_range_valid and close > pd_equil
+in_discount    = pd_range_valid and close < pd_equil
+
+// ============================================================================
+// LIQUIDITY
+// ============================================================================
+
+liq_ph = ta.pivothigh(high, liq_length, liq_length)
+liq_pl = ta.pivotlow(low,   liq_length, liq_length)
+
+var bsl_levels = array.new<Liq>()
+var ssl_levels = array.new<Liq>()
+
+liq_tol = liq_tol_atr * sys_atr
+
+register_liq(array<Liq> levels, float px, int t, float tol, bool is_high) =>
+    bool merged = false
+    if levels.size() > 0
+        for lv in levels
+            if not lv.done and math.abs(px - lv.price) <= tol
+                lv.touches += 1
+                if is_high ? px > lv.price : px < lv.price
+                    lv.price := px
+                merged := true
+                break
+    if not merged
+        levels.unshift(Liq.new(px, t))
+        if levels.size() > 50
+            levels.pop()
+    merged
+
+if not na(liq_ph)
+    register_liq(bsl_levels, high[liq_length], time[liq_length], liq_tol, true)
+if not na(liq_pl)
+    register_liq(ssl_levels, low[liq_length], time[liq_length], liq_tol, false)
+
+process_liq(array<Liq> levels, bool is_high) =>
+    bool swept = false
+    if levels.size() > 0
+        for lv in levels
+            if not lv.done
+                bool hit = is_high ? high > lv.price : low < lv.price
+                if hit
+                    lv.done     := true
+                    lv.end_time := time
+                    if lv.touches >= liq_min_touches
+                        bool rejected = is_high ? close < lv.price : close > lv.price
+                        lv.swept := rejected
+                        if rejected or liq_sweep_mode == 'Any Break'
+                            swept := true
+    swept
+
+bool bsl_sweep = false
+bool ssl_sweep = false
+if barstate.isconfirmed
+    bsl_sweep := process_liq(bsl_levels, true)
+    ssl_sweep := process_liq(ssl_levels, false)
+
+nearest_liq(array<Liq> levels, float from_px, bool above) =>
+    float best = na
+    if levels.size() > 0
+        for lv in levels
+            if not lv.done and lv.touches >= liq_min_touches
+                bool beyond = above ? lv.price > from_px : lv.price < from_px
+                bool closer = na(best) or (above ? lv.price < best : lv.price > best)
+                if beyond and closer
+                    best := lv.price
+    best
+
+// ============================================================================
+// ICT ENTRY MODEL
+// ============================================================================
+
+[htf_c, htf_ma] = request.security(syminfo.tickerid, ict_htf_tf, [close[1], ta.ema(close, ict_htf_len)[1]], lookahead = barmerge.lookahead_on)
+htf_bull_ok = not ict_use_htf or (not na(htf_ma) and htf_c > htf_ma)
+htf_bear_ok = not ict_use_htf or (not na(htf_ma) and htf_c < htf_ma)
+
+ms_ph = ta.pivothigh(high, ict_swing_len, ict_swing_len)
+ms_pl = ta.pivotlow(low,   ict_swing_len, ict_swing_len)
+var float ms_last_high = na
+var float ms_last_low  = na
+if not na(ms_ph)
+    ms_last_high := high[ict_swing_len]
+if not na(ms_pl)
+    ms_last_low := low[ict_swing_len]
+
+mss_fb_hi = ta.highest(high, ict_mss_lookback)
+mss_fb_lo = ta.lowest(low,   ict_mss_lookback)
+bull_mss_level = not na(ms_last_high) and ms_last_high > close ? ms_last_high : mss_fb_hi
+bear_mss_level = not na(ms_last_low)  and ms_last_low  < close ? ms_last_low  : mss_fb_lo
+
+find_ict_ob(bool bull, int maxback) =>
+    float t = na
+    float b = na
+    int   x = na
+    for i = 1 to maxback
+        bool opp = bull ? close[i] < open[i] : close[i] > open[i]
+        if opp
+            t := high[i]
+            b := low[i]
+            x := n - i
+            break
+    [t, b, x]
+
+[bull_ob_t, bull_ob_b, bull_ob_x] = find_ict_ob(true,  10)
+[bear_ob_t, bear_ob_b, bear_ob_x] = find_ict_ob(false, 10)
+
+pick_fvg(array<FVG> fvgs, int since_bar, bool bull) =>
+    float t = na
+    float b = na
+    int   x = na
+    if fvgs.size() > 0
+        for f in fvgs
+            bool fresh = f.alive and f.created_bar >= since_bar
+            bool away  = bull ? f.top < close : f.btm > close
+            if fresh and away
+                t := f.top
+                b := f.btm
+                x := f.left_bar
+                break
+    [t, b, x]
+
+method reset(Setup s) =>
+    s.state     := 0
+    s.start_bar := na
+    s.mss_bar   := na
+    s.sweep_ext := na
+    s.mss_lvl   := na
+    s.ob_top    := na
+    s.ob_btm    := na
+    s.ob_bar    := na
+    s.zone_top  := na
+    s.zone_btm  := na
+    s.zone_kind := ''
+    s.entry     := na
+    s.sl        := na
+    s.tp        := na
+
+// Returns [armed_now, triggered, killed]
+ict_update(Setup s, bool bull, bool sweep, float sweep_px, bool filters_ok, bool disp, float mss_level, float ob_t, float ob_b, int ob_x, array<FVG> fvgs, array<Liq> targets) =>
+    bool armed_now = false
+    bool triggered = false
+    bool killed    = false
+
+    if s.state > 0
+        bool through = bull ? low < s.sweep_ext : high > s.sweep_ext
+        bool expired = n - s.start_bar > ict_model_window
+        if through or expired
+            s.reset()
+            killed := true
+
+    if s.state == 0 and sweep and filters_ok
+        s.state     := 1
+        s.start_bar := n
+        s.sweep_ext := sweep_px
+        s.mss_lvl   := mss_level
+
+    if s.state == 1 and disp
+        s.state  := 2
+        s.ob_top := ob_t
+        s.ob_btm := ob_b
+        s.ob_bar := ob_x
+
+    if s.state == 2 and not na(s.mss_lvl)
+        if bull ? close > s.mss_lvl : close < s.mss_lvl
+            s.state   := 3
+            s.mss_bar := n
+
+    if s.state == 3 and na(s.zone_top)
+        [ft, fb, fx] = pick_fvg(fvgs, s.start_bar, bull)
+        bool has_fvg = not na(ft)
+        bool has_ob  = not na(s.ob_top) and (bull ? s.ob_top < close : s.ob_btm > close)
+        bool use_fvg = false
+        bool use_ob  = false
+        switch ict_zone_pref
+            'FVG only' => use_fvg := has_fvg
+            'OB only'  => use_ob  := has_ob
+            'OB first' =>
+                use_ob  := has_ob
+                use_fvg := not has_ob and has_fvg
+            =>
+                use_fvg := has_fvg
+                use_ob  := not has_fvg and has_ob and n > s.mss_bar
+
+        if use_fvg or use_ob
+            float zt   = use_fvg ? ft : s.ob_top
+            float zb   = use_fvg ? fb : s.ob_btm
+            float ep   = ict_entry_lvl == 'Midpoint (CE)' ? math.avg(zt, zb) : (bull ? zt : zb)
+            float sl_px = bull ? s.sweep_ext - sys_atr * ict_sl_buf : s.sweep_ext + sys_atr * ict_sl_buf
+            float risk  = bull ? ep - sl_px : sl_px - ep
+            if risk > 0
+                float rr_tp  = bull ? ep + risk * ict_rr : ep - risk * ict_rr
+                float liq_tp = ict_tp_mode == 'Opposite Liquidity' ? nearest_liq(targets, ep, bull) : na
+                bool  liq_ok = not na(liq_tp) and math.abs(liq_tp - ep) >= risk * ict_rr
+                s.zone_top  := zt
+                s.zone_btm  := zb
+                s.zone_kind := use_fvg ? 'FVG' : 'OB'
+                s.entry     := ep
+                s.sl        := sl_px
+                s.tp        := liq_ok ? liq_tp : rr_tp
+                armed_now   := true
+            else
+                s.reset()
+                killed := true
+
+    else if s.state == 3 and not na(s.entry)
+        bool touched = bull ? low <= s.entry : high >= s.entry
+        if touched
+            triggered := true
+            s.reset()
+
+    [armed_now, triggered, killed]
+
+var Setup bull_setup = Setup.new()
+var Setup bear_setup = Setup.new()
+
+pd_bull_ok = not pd_use_filter or not pd_range_valid or in_discount
+pd_bear_ok = not pd_use_filter or not pd_range_valid or in_premium
+
+bool bull_armed = false
+bool bear_armed = false
+
+if barstate.isconfirmed
+    [ba, bt, bk] = ict_update(bull_setup, true,  ssl_sweep, low,  pd_bull_ok and kz_ok and htf_bull_ok, disp_bull, bull_mss_level, bull_ob_t, bull_ob_b, bull_ob_x, bull_fvgs, bsl_levels)
+    [sa, st, sk] = ict_update(bear_setup, false, bsl_sweep, high, pd_bear_ok and kz_ok and htf_bear_ok, disp_bear, bear_mss_level, bear_ob_t, bear_ob_b, bear_ob_x, bear_fvgs, ssl_levels)
+    bull_armed := ba
+    bear_armed := sa
+
+// ============================================================================
+// ORDERS
+// ============================================================================
+
+// Risk-based size.
+// Futures: whole contracts between 1 and Max Contracts (margin is not simulated).
+// Other markets: capped so the position value never exceeds equity.
+is_futures = syminfo.type == 'futures'
+calc_qty(float entry_px, float stop_px) =>
+    float per_unit = math.abs(entry_px - stop_px) * syminfo.pointvalue
+    float risk_qty = per_unit > 0 ? strategy.equity * bt_risk_pct / 100 / per_unit : bt_fixed_qty
+    float fut_qty  = math.min(bt_max_ctr, math.max(1, math.floor(risk_qty)))
+    float max_qty  = strategy.equity / (entry_px * syminfo.pointvalue)
+    float sized    = is_futures ? fut_qty : math.min(risk_qty, max_qty)
+    bt_size_mode == 'Fixed Qty' ? bt_fixed_qty : sized
+
+new_day = ta.change(time('D')) != 0
+var int trades_today = 0
+if new_day
+    trades_today := 0
+if strategy.position_size != 0 and strategy.position_size[1] == 0
+    trades_today += 1
+
+flat       = strategy.position_size == 0
+allow_long = bt_dir != 'Short only'
+allow_shrt = bt_dir != 'Long only'
+can_trade  = in_bt and flat and trades_today < bt_max_day
+
+if bull_armed and allow_long and can_trade
+    strategy.entry('Long', strategy.long, qty = calc_qty(bull_setup.entry, bull_setup.sl), limit = bull_setup.entry)
+    strategy.exit('Long Exit', 'Long', stop = bull_setup.sl, limit = bull_setup.tp)
+
+if bear_armed and allow_shrt and can_trade
+    strategy.entry('Short', strategy.short, qty = calc_qty(bear_setup.entry, bear_setup.sl), limit = bear_setup.entry)
+    strategy.exit('Short Exit', 'Short', stop = bear_setup.sl, limit = bear_setup.tp)
+
+// Cancel a resting entry once its setup is gone (filled, invalidated or expired)
+if bull_setup.state != 3 and strategy.position_size <= 0
+    strategy.cancel('Long')
+if bear_setup.state != 3 and strategy.position_size >= 0
+    strategy.cancel('Short')
+
+// Never let a resting order flip an open position
+if strategy.position_size > 0
+    strategy.cancel('Short')
+if strategy.position_size < 0
+    strategy.cancel('Long')
+
+// Optional end-of-session flat (New York time), checked on the bar that
+// crosses the cut-off so the exit happens at that bar's close
+eod_cut    = int(bt_eod_hhmm / 100) * 60 + bt_eod_hhmm % 100
+eod_open_m = hour(time, 'America/New_York') * 60 + minute(time, 'America/New_York')
+eod_clos_m = hour(time_close, 'America/New_York') * 60 + minute(time_close, 'America/New_York')
+eod_bar    = bt_eod and timeframe.isintraday and eod_open_m < eod_cut and eod_clos_m >= eod_cut
+if eod_bar
+    bull_setup.reset()
+    bear_setup.reset()
+    strategy.cancel('Long')
+    strategy.cancel('Short')
+    strategy.close_all(comment = 'Session end', immediately = true)
+
+// Optional time stop
+if bt_max_hold > 0 and strategy.opentrades > 0
+    if n - strategy.opentrades.entry_bar_index(0) >= bt_max_hold
+        strategy.close_all(comment = 'Time stop')
+
+// ============================================================================
+// PLOTS
+// ============================================================================
+
+plot(bull_setup.state == 3 ? bull_setup.entry : na, 'Long Entry',  color.new(#4169E1, 0), 1, plot.style_linebr)
+plot(bull_setup.state == 3 ? bull_setup.sl    : na, 'Long SL',     color.new(#e01000, 40), 1, plot.style_linebr)
+plot(bull_setup.state == 3 ? bull_setup.tp    : na, 'Long TP',     color.new(#1a9e00, 40), 1, plot.style_linebr)
+plot(bear_setup.state == 3 ? bear_setup.entry : na, 'Short Entry', color.new(#708090, 0), 1, plot.style_linebr)
+plot(bear_setup.state == 3 ? bear_setup.sl    : na, 'Short SL',    color.new(#e01000, 40), 1, plot.style_linebr)
+plot(bear_setup.state == 3 ? bear_setup.tp    : na, 'Short TP',    color.new(#1a9e00, 40), 1, plot.style_linebr)
+plotshape(ssl_sweep, 'SSL Sweep', shape.circle, location.belowbar, color.new(#1a9e00, 40), size = size.tiny)
+plotshape(bsl_sweep, 'BSL Sweep', shape.circle, location.abovebar, color.new(#e01000, 40), size = size.tiny)
+
+// ============================================================================
+// STATS PANEL
+// ============================================================================
+
+var table stats = na
+if bt_show_stats and barstate.islast
+    if na(stats)
+        stats := table.new(position.top_right, 2, 5, bgcolor = color.new(#141823, 10), border_width = 1, border_color = color.new(#2a2e39, 0), frame_width = 1, frame_color = color.new(#2a2e39, 0))
+    int   closed = strategy.closedtrades
+    float wr     = closed > 0 ? strategy.wintrades * 100.0 / closed : na
+    float pf     = strategy.grossloss > 0 ? strategy.grossprofit / strategy.grossloss : na
+    float avg_tr = closed > 0 ? strategy.netprofit / closed : na
+    color txt    = color.new(#d1d4dc, 0)
+    color dim    = color.new(#787b86, 0)
+    table.cell(stats, 0, 0, 'ICT Backtest', text_color = color.new(#f0f0f0, 0), text_size = size.small)
+    table.cell(stats, 1, 0, syminfo.ticker + ' · ' + timeframe.period, text_color = dim, text_size = size.tiny)
+    table.cell(stats, 0, 1, 'Trades',        text_color = dim, text_size = size.tiny)
+    table.cell(stats, 1, 1, str.tostring(closed), text_color = txt, text_size = size.tiny)
+    table.cell(stats, 0, 2, 'Win rate',      text_color = dim, text_size = size.tiny)
+    table.cell(stats, 1, 2, na(wr) ? '—' : str.tostring(wr, '#.0') + '%', text_color = txt, text_size = size.tiny)
+    table.cell(stats, 0, 3, 'Profit factor', text_color = dim, text_size = size.tiny)
+    table.cell(stats, 1, 3, na(pf) ? '—' : str.tostring(pf, '#.00'), text_color = na(pf) ? txt : pf >= 1 ? #1a9e00 : #e01000, text_size = size.tiny)
+    table.cell(stats, 0, 4, 'Avg trade',     text_color = dim, text_size = size.tiny)
+    table.cell(stats, 1, 4, na(avg_tr) ? '—' : str.tostring(avg_tr, '#.##'), text_color = txt, text_size = size.tiny)

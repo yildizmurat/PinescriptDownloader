@@ -1,0 +1,403 @@
+//@version=6
+// =============================================================================
+// NQ Magnet Framework — v3 TPT 150K Edition (Iter 6)
+//
+// v2 Setup A logic, sizing/partials/kill rules rebuilt around Take Profit
+// Trader's 150K eval (EOD trailing) and PRO (intraday trailing) constraints.
+//
+// What's different from v2:
+//   - Mode toggle (Eval / PRO) — switches sizing, partials, kill rules
+//   - TPT drawdown-floor simulation (intraday on PRO, EOD on Eval)
+//   - Breach detection: liquidates and halts if equity < floor
+//   - Contract scaling table replaces percent-of-equity sizing
+//   - PRO partials: 70/30/0 (no T3 trail) — intraday-trailing-aware
+//   - Eval partials: 50/50 (no T3 — soft cap captures realized P&L)
+//   - Daily kill rules in dollars: −$750 eval, −$500 PRO, $750 giveback PRO
+//   - Eval soft cap: stop after +$1,800 to respect 50% consistency rule
+//   - Setup B disabled; Setup C disabled on PRO, eval-1-contract scalp only
+//   - 5:00 PM ET hard close (TPT requirement) in addition to 11:00 time stop
+// =============================================================================
+strategy(
+     "NQ Magnet v3 TPT 150K",
+     overlay              = true,
+     initial_capital      = 150000,
+     default_qty_type     = strategy.fixed,
+     default_qty_value    = 1,
+     pyramiding           = 0,
+     commission_type      = strategy.commission.cash_per_contract,
+     commission_value     = 2.50,
+     slippage             = 4,
+     margin_long          = 5.0,
+     margin_short         = 5.0)
+
+// -----------------------------------------------------------------------------
+// Mode + TPT account constants
+// -----------------------------------------------------------------------------
+g_mode = "TPT phase"
+mode = input.string("Eval", "Mode", options=["Eval", "PRO"], group=g_mode)
+tpt_start_balance = input.float(150000, "TPT starting balance", group=g_mode)
+tpt_max_dd        = input.float(4500,   "TPT max drawdown ($)", group=g_mode)
+tpt_buffer_target = input.float(154500, "Clean-payout buffer ($)", group=g_mode)
+tpt_cushion_target = input.float(159500, "Buffer + $5K cushion ($)", group=g_mode)
+tpt_max_contracts = input.int(15, "TPT max contracts (hard cap)", group=g_mode, minval=1, maxval=15)
+
+// -----------------------------------------------------------------------------
+// Setup A inputs (carried from v2)
+// -----------------------------------------------------------------------------
+g_setup = "Setup A"
+enable_a_conf  = input.bool(true, "Setup A-Confluence enabled", group=g_setup)
+enable_a_std   = input.bool(true, "Setup A-Standard enabled (Eval) / 1-NQ on PRO", group=g_setup)
+confluence_pct = input.float(0.10, "VWAP confluence tolerance (%)", group=g_setup, minval=0.01, step=0.01) / 100.0
+min_drift_pct  = input.float(0.02, "Min drift from magnet at arm (%)", group=g_setup, minval=0.0, step=0.01) / 100.0
+
+// -----------------------------------------------------------------------------
+// Regime filters
+// -----------------------------------------------------------------------------
+g_filter = "Regime filters"
+use_nr7       = input.bool(true,  "Skip NR7 days", group=g_filter)
+use_gap       = input.bool(true,  "Skip large overnight gap days", group=g_filter)
+gap_pct       = input.float(0.5,  "Gap threshold (%)", group=g_filter, minval=0.1, step=0.1) / 100.0
+
+// -----------------------------------------------------------------------------
+// Stops & buffers
+// -----------------------------------------------------------------------------
+g_stops = "Stops"
+stop_buffer_t   = input.int(4,    "Stop buffer (ticks past extreme)", group=g_stops, minval=0)
+t2_extension_eval = input.float(0.5, "Eval T2 extension (× OR range)", group=g_stops, minval=0.0, step=0.1)
+t2_extension_pro  = input.float(0.3, "PRO T2 extension (× OR range)",  group=g_stops, minval=0.0, step=0.1)
+
+// -----------------------------------------------------------------------------
+// Daily kill rules (TPT-aware)
+// -----------------------------------------------------------------------------
+g_kill = "Kill rules ($)"
+eval_daily_loss_cap   = input.float(750,  "Eval: stop trading at −$X for the day", group=g_kill, minval=100, step=50)
+eval_daily_soft_cap   = input.float(1800, "Eval: stop trading at +$X (consistency)", group=g_kill, minval=200, step=100)
+pro_daily_loss_cap    = input.float(500,  "PRO:  stop trading at −$X for the day",  group=g_kill, minval=100, step=50)
+pro_giveback_cap      = input.float(750,  "PRO:  stop if peak-to-trough giveback > $X", group=g_kill, minval=100, step=50)
+max_consec_losses     = input.int(2,      "Stop after N consecutive losses", group=g_kill, minval=1)
+
+// -----------------------------------------------------------------------------
+// Time helpers (ET)
+// -----------------------------------------------------------------------------
+ny_h = hour(time, "America/New_York")
+ny_m = minute(time, "America/New_York")
+ny_t = ny_h * 60 + ny_m
+
+is_new_session  = ny_t == 570 and ny_t[1] != 570    // 9:30 ET
+in_or_window    = ny_t >= 570 and ny_t < 585        // 9:30 .. 9:44
+is_arm_bar      = ny_t == 600 and ny_t[1] != 600    // 10:00 ET
+in_trade_window = ny_t >= 600 and ny_t < 660        // 10:00 .. 10:59
+past_time_stop  = ny_t >= 660                        // 11:00 ET (Setup A close)
+past_5pm        = ny_t >= 1020                       // 17:00 ET (TPT hard close)
+is_eod_bar      = ny_t == 1020 and ny_t[1] != 1020   // 5:00 PM trigger
+
+// -----------------------------------------------------------------------------
+// Daily filters (NR7 + gap)
+// -----------------------------------------------------------------------------
+prev_high  = request.security(syminfo.tickerid, "D", high[1],  lookahead=barmerge.lookahead_off)
+prev_low   = request.security(syminfo.tickerid, "D", low[1],   lookahead=barmerge.lookahead_off)
+prev_close = request.security(syminfo.tickerid, "D", close[1], lookahead=barmerge.lookahead_off)
+prev_range = prev_high - prev_low
+range_2d   = request.security(syminfo.tickerid, "D", high[2] - low[2], lookahead=barmerge.lookahead_off)
+range_3d   = request.security(syminfo.tickerid, "D", high[3] - low[3], lookahead=barmerge.lookahead_off)
+range_4d   = request.security(syminfo.tickerid, "D", high[4] - low[4], lookahead=barmerge.lookahead_off)
+range_5d   = request.security(syminfo.tickerid, "D", high[5] - low[5], lookahead=barmerge.lookahead_off)
+range_6d   = request.security(syminfo.tickerid, "D", high[6] - low[6], lookahead=barmerge.lookahead_off)
+range_7d   = request.security(syminfo.tickerid, "D", high[7] - low[7], lookahead=barmerge.lookahead_off)
+is_nr7 = prev_range < range_2d and prev_range < range_3d and prev_range < range_4d and prev_range < range_5d and prev_range < range_6d and prev_range < range_7d
+
+sess_first_open = request.security(syminfo.tickerid, "D", open, lookahead=barmerge.lookahead_off)
+gap_size = math.abs(sess_first_open - prev_close) / prev_close
+is_large_gap = gap_size > gap_pct
+skip_day_filter = (use_nr7 and is_nr7) or (use_gap and is_large_gap)
+
+// -----------------------------------------------------------------------------
+// Opening range
+// -----------------------------------------------------------------------------
+var float or_h = na
+var float or_l = na
+var float or_o = na
+var float or_c = na
+var float or_m = na
+var float or_range = na
+var bool  or_locked = false
+
+if is_new_session
+    or_h := high
+    or_l := low
+    or_o := open
+    or_c := close
+    or_m := na
+    or_range := na
+    or_locked := false
+
+if in_or_window and not is_new_session
+    or_h := math.max(or_h, high)
+    or_l := math.min(or_l, low)
+    or_c := close
+
+just_left_or = (not in_or_window) and in_or_window[1]
+if just_left_or and not na(or_h) and not na(or_l)
+    or_m := (or_h + or_l) / 2
+    or_range := or_h - or_l
+    or_locked := true
+
+// -----------------------------------------------------------------------------
+// Session VWAP
+// -----------------------------------------------------------------------------
+var float vwap_pv = 0.0
+var float vwap_v  = 0.0
+if is_new_session
+    vwap_pv := 0.0
+    vwap_v  := 0.0
+vwap_pv += hlc3 * volume
+vwap_v  += volume
+session_vwap = vwap_v > 0 ? vwap_pv / vwap_v : close
+
+// -----------------------------------------------------------------------------
+// TPT account simulation: drawdown floor + breach
+// -----------------------------------------------------------------------------
+var float equity_anchor = tpt_start_balance      // running peak (intraday for PRO, EOD for Eval)
+var float dd_floor      = tpt_start_balance - tpt_max_dd  // initial floor
+var bool  tpt_breached  = false
+var float eod_balance   = tpt_start_balance      // last 5pm balance for Eval mode
+
+is_pro = mode == "PRO"
+
+// Update equity_anchor & floor
+if is_pro
+    // intraday trailing: every bar where equity makes a new high
+    if strategy.equity > equity_anchor
+        equity_anchor := strategy.equity
+        cand_floor = equity_anchor - tpt_max_dd
+        dd_floor := math.min(cand_floor, tpt_start_balance)
+else
+    // EOD trailing: only update at 5pm bar
+    if is_eod_bar
+        eod_balance := strategy.equity
+        if eod_balance > equity_anchor
+            equity_anchor := eod_balance
+            cand_floor = equity_anchor - tpt_max_dd
+            dd_floor := math.min(cand_floor, tpt_start_balance)
+
+// Breach check
+if not tpt_breached and strategy.equity < dd_floor
+    tpt_breached := true
+    if strategy.position_size != 0
+        strategy.close_all(comment="TPT BREACH")
+
+// -----------------------------------------------------------------------------
+// Session P&L tracking (kill rules)
+// -----------------------------------------------------------------------------
+var float session_start_equity = tpt_start_balance
+var float session_peak_pnl     = 0.0
+var float session_trough_pnl   = 0.0
+var int   session_consec_loss  = 0
+var int   prev_closed_count    = 0
+var bool  session_killed       = false
+var int   day_count            = 0
+
+if is_new_session
+    session_start_equity := strategy.equity
+    session_peak_pnl     := 0.0
+    session_trough_pnl   := 0.0
+    session_consec_loss  := 0
+    session_killed       := false
+    prev_closed_count    := strategy.closedtrades
+    day_count            := day_count + 1
+
+session_pnl = strategy.equity - session_start_equity
+session_peak_pnl   := math.max(session_peak_pnl, session_pnl)
+session_trough_pnl := math.min(session_trough_pnl, session_pnl)
+giveback = session_peak_pnl - session_pnl
+
+// Track consecutive losses
+new_closed = strategy.closedtrades > prev_closed_count
+if new_closed
+    last_idx = strategy.closedtrades - 1
+    last_pnl = strategy.closedtrades.profit(last_idx)
+    if last_pnl < 0
+        session_consec_loss := session_consec_loss + 1
+    else
+        session_consec_loss := 0
+    prev_closed_count := strategy.closedtrades
+
+// Apply kill rules
+loss_cap = is_pro ? pro_daily_loss_cap : eval_daily_loss_cap
+soft_cap = eval_daily_soft_cap
+if session_consec_loss >= max_consec_losses
+    session_killed := true
+if session_pnl <= -loss_cap
+    session_killed := true
+if not is_pro and session_pnl >= soft_cap
+    session_killed := true     // eval consistency rule
+if is_pro and giveback >= pro_giveback_cap and session_pnl < session_peak_pnl
+    session_killed := true
+
+// Combined trade gate
+can_trade_today = not tpt_breached and not session_killed and not skip_day_filter
+
+// -----------------------------------------------------------------------------
+// Setup A arming
+// -----------------------------------------------------------------------------
+var bool  is_conf      = false
+var int   trade_dir    = 0
+var float magnet_price = na
+var float stop_price   = na
+var bool  setup_armed  = false
+
+if is_new_session
+    is_conf := false
+    trade_dir := 0
+    magnet_price := na
+    stop_price := na
+    setup_armed := false
+
+if is_arm_bar and or_locked and can_trade_today
+    vwap_at_arm = session_vwap
+    conf_high = math.abs(or_h - vwap_at_arm) <= confluence_pct * vwap_at_arm
+    conf_low  = math.abs(or_l - vwap_at_arm) <= confluence_pct * vwap_at_arm
+
+    drift_h = or_h - close
+    drift_l = close - or_l
+    min_drift = min_drift_pct * close
+
+    if conf_high and drift_h >= min_drift and enable_a_conf
+        trade_dir := 1
+        magnet_price := or_h
+        stop_price := or_l - stop_buffer_t * syminfo.mintick
+        is_conf := true
+        setup_armed := true
+    else if conf_low and drift_l >= min_drift and enable_a_conf
+        trade_dir := -1
+        magnet_price := or_l
+        stop_price := or_h + stop_buffer_t * syminfo.mintick
+        is_conf := true
+        setup_armed := true
+    else if enable_a_std and (drift_h >= min_drift or drift_l >= min_drift)
+        if drift_h > drift_l
+            trade_dir := 1
+            magnet_price := or_h
+            stop_price := or_l - stop_buffer_t * syminfo.mintick
+        else
+            trade_dir := -1
+            magnet_price := or_l
+            stop_price := or_h + stop_buffer_t * syminfo.mintick
+        is_conf := false
+        setup_armed := true
+
+// -----------------------------------------------------------------------------
+// TPT-aware contract sizing tables
+// -----------------------------------------------------------------------------
+tpt_qty_for_setup(is_confluence) =>
+    int q = 1
+    if is_pro
+        if dd_floor >= tpt_start_balance and strategy.equity >= tpt_cushion_target
+            // Buffer + $5K, floor stopped trailing
+            q := is_confluence ? 3 : 2
+        else if strategy.equity >= tpt_buffer_target
+            // Buffer cleared
+            q := is_confluence ? 2 : 1
+        else if dd_floor >= tpt_start_balance
+            // Floor at $150K but equity below buffer (post-drawdown)
+            q := is_confluence ? 2 : 1
+        else
+            q := 1     // pre-buffer: 1 NQ both
+    else
+        // Eval mode: day-based scaling
+        if day_count >= 7 and strategy.equity > tpt_start_balance + 5000
+            q := is_confluence ? 3 : 2
+        else if day_count >= 4 and strategy.equity > tpt_start_balance + 2000
+            q := is_confluence ? 2 : 1
+        else
+            q := 1
+    math.min(q, tpt_max_contracts)
+
+// -----------------------------------------------------------------------------
+// Entry execution
+// -----------------------------------------------------------------------------
+can_enter = setup_armed and in_trade_window and strategy.position_size == 0 and can_trade_today
+
+if can_enter and trade_dir == 1
+    qty = tpt_qty_for_setup(is_conf)
+    t1  = magnet_price
+    t2_ext = is_pro ? t2_extension_pro : t2_extension_eval
+    t2  = magnet_price + t2_ext * or_range
+
+    if is_pro
+        // 70 / 30 / 0 partials, no T3
+        if qty >= 2
+            qt1 = math.max(1, math.round(qty * 0.7))
+            qt2 = math.max(1, qty - qt1)
+            total = qt1 + qt2
+            strategy.entry("Long", strategy.long, qty=total, comment=is_conf ? "PRO A-Conf L" : "PRO A-Std L")
+            strategy.exit("L-T1", "Long", qty=qt1, limit=t1, stop=stop_price)
+            strategy.exit("L-T2", "Long", qty=qt2, limit=t2, stop=stop_price)
+        else
+            strategy.entry("Long", strategy.long, qty=qty, comment=is_conf ? "PRO A-Conf L" : "PRO A-Std L")
+            strategy.exit("L-Exit", "Long", limit=t1, stop=stop_price)
+    else
+        // Eval: 50 / 50 partials, no T3 (soft cap captures realized P&L)
+        if qty >= 2
+            qt1 = math.max(1, math.round(qty * 0.5))
+            qt2 = math.max(1, qty - qt1)
+            total = qt1 + qt2
+            strategy.entry("Long", strategy.long, qty=total, comment=is_conf ? "Eval A-Conf L" : "Eval A-Std L")
+            strategy.exit("L-T1", "Long", qty=qt1, limit=t1, stop=stop_price)
+            strategy.exit("L-T2", "Long", qty=qt2, limit=t2, stop=stop_price)
+        else
+            strategy.entry("Long", strategy.long, qty=qty, comment=is_conf ? "Eval A-Conf L" : "Eval A-Std L")
+            strategy.exit("L-Exit", "Long", limit=t1, stop=stop_price)
+    setup_armed := false
+
+if can_enter and trade_dir == -1
+    qty = tpt_qty_for_setup(is_conf)
+    t1  = magnet_price
+    t2_ext = is_pro ? t2_extension_pro : t2_extension_eval
+    t2  = magnet_price - t2_ext * or_range
+
+    if is_pro
+        if qty >= 2
+            qt1 = math.max(1, math.round(qty * 0.7))
+            qt2 = math.max(1, qty - qt1)
+            total = qt1 + qt2
+            strategy.entry("Short", strategy.short, qty=total, comment=is_conf ? "PRO A-Conf S" : "PRO A-Std S")
+            strategy.exit("S-T1", "Short", qty=qt1, limit=t1, stop=stop_price)
+            strategy.exit("S-T2", "Short", qty=qt2, limit=t2, stop=stop_price)
+        else
+            strategy.entry("Short", strategy.short, qty=qty, comment=is_conf ? "PRO A-Conf S" : "PRO A-Std S")
+            strategy.exit("S-Exit", "Short", limit=t1, stop=stop_price)
+    else
+        if qty >= 2
+            qt1 = math.max(1, math.round(qty * 0.5))
+            qt2 = math.max(1, qty - qt1)
+            total = qt1 + qt2
+            strategy.entry("Short", strategy.short, qty=total, comment=is_conf ? "Eval A-Conf S" : "Eval A-Std S")
+            strategy.exit("S-T1", "Short", qty=qt1, limit=t1, stop=stop_price)
+            strategy.exit("S-T2", "Short", qty=qt2, limit=t2, stop=stop_price)
+        else
+            strategy.entry("Short", strategy.short, qty=qty, comment=is_conf ? "Eval A-Conf S" : "Eval A-Std S")
+            strategy.exit("S-Exit", "Short", limit=t1, stop=stop_price)
+    setup_armed := false
+
+// -----------------------------------------------------------------------------
+// Time stops
+//   - 11:00 ET: close Setup A (framework rule)
+//   - 5:00 PM ET: TPT hard close, close anything still open
+// -----------------------------------------------------------------------------
+if past_time_stop and strategy.position_size != 0
+    strategy.close_all(comment="11:00 stop")
+if past_5pm and strategy.position_size != 0
+    strategy.close_all(comment="5pm hard close")
+
+// -----------------------------------------------------------------------------
+// Plots
+// -----------------------------------------------------------------------------
+plot(or_locked ? or_h : na, "OR_H", color=color.new(color.green, 20), style=plot.style_linebr, linewidth=2)
+plot(or_locked ? or_l : na, "OR_L", color=color.new(color.red, 20), style=plot.style_linebr, linewidth=2)
+plot(or_locked ? or_m : na, "OR_M", color=color.new(color.gray, 50), style=plot.style_linebr, linewidth=1)
+plot(session_vwap, "VWAP", color=color.orange, linewidth=2)
+plotshape(is_arm_bar and setup_armed and is_conf, "A-Conf", style=shape.triangleup, location=location.belowbar, color=color.fuchsia, size=size.small)
+plotshape(is_arm_bar and setup_armed and not is_conf, "A-Std", style=shape.triangleup, location=location.belowbar, color=color.aqua, size=size.tiny)
+plotshape(skip_day_filter and is_new_session, "skip", style=shape.xcross, location=location.top, color=color.red, size=size.small)
+plotshape(tpt_breached and not tpt_breached[1], "BREACH", style=shape.xcross, location=location.top, color=color.red, size=size.large, text="BREACH")

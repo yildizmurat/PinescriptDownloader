@@ -1,0 +1,712 @@
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+// If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+// © MQLSoftware
+//@version=6
+//
+// AMD Cycle Tracker [MQLSoftware]
+//
+// A rule-based state machine that tracks one liquidity cycle at a time:
+//   A  Accumulation  - a qualified, LOCKED consolidation range (a rule-based proxy;
+//                      OHLC data cannot prove institutional accumulation)
+//   M  Manipulation  - a liquidity sweep: price pushes beyond the locked range by a
+//                      minimum depth and closes back inside within a short window
+//   S  Structure     - after the sweep: a market-structure shift (close through a
+//                      confirmed swing) AND a directional fair value gap, in any order
+//   D  Distribution  - measurable expansion: a close beyond a reference by a multiple
+//                      of the locked range height - or invalidated / timed out
+//
+// Original contribution:
+//   1. One deterministic cycle machine IDLE > RANGE > BREACH > SWEPT > CONFIRMED > outcome.
+//      Exactly one setup is alive at any time, so signals can never overlap or contradict.
+//   2. Range LOCKING: once a window qualifies, its boundaries are frozen. Sweeps, targets
+//      and invalidation are all measured against frozen numbers - never against a range
+//      that is redrawn after the fact.
+//   3. Operational definitions for every phase, with explicit timeout and invalidation,
+//      and event counters that report outcomes of the model - not trade results.
+//
+// Repaint policy: ALL state transitions, drawings, counters and alerts are produced on
+// CONFIRMED bars (barstate.isconfirmed). Pivots are used only after their right-side
+// bars have closed, and the structure level used for an MSS is fixed BEFORE the bar that
+// breaks it. The only intrabar element is the dashed "forming range" outline and the
+// status panel text on the live bar, both explicitly provisional. The HTF context reads
+// the last CLOSED higher-timeframe bar ([1] with lookahead_on - the documented safe form).
+//
+// This is an analytical tool, not a trading system. Bias is a model state, not a prediction.
+
+indicator("AMD Cycle Tracker [MQLSoftware]", shorttitle="MQLSoftware - AMD Cycle Tracker", overlay=true, max_boxes_count=300, max_lines_count=300, max_labels_count=300, max_bars_back=500)
+
+// ─── DESIGN TOKENS ────────────────────────────────────────────────────────────
+color NS_WHITE = color.rgb(225, 230, 240)
+color NS_LBL   = color.rgb(170, 178, 195)
+color NS_SEC   = color.rgb( 90,  98, 115)
+color NS_BG    = color.new(color.rgb(8, 11, 18), 4)
+color NS_ROW   = color.new(color.rgb(16, 20, 30), 6)
+color NS_INK   = color.rgb(10, 14, 22)
+
+// ─── INPUTS ───────────────────────────────────────────────────────────────────
+const string G_DET = "◆ Detection"
+const string G_FIL = "◆ Filters"
+const string G_DSP = "◆ Display"
+const string G_ALT = "◆ Alerts"
+
+int   rngLen    = input.int(20, "Range Lookback", minval = 8, maxval = 100, group = G_DET,
+     tooltip = "Number of completed bars examined as a candidate consolidation. This is also the minimum duration of a range.")
+int   atrLen    = input.int(14, "ATR Length", minval = 5, maxval = 50, group = G_DET,
+     tooltip = "ATR (Wilder) used to scale every size threshold, so the same settings adapt to any symbol or volatility regime.")
+float minRngAtr = input.float(1.0, "Range Height Min (x ATR)", minval = 0.2, step = 0.1, group = G_DET,
+     tooltip = "A candidate range must be at least this tall, measured in ATR units. Rejects ranges that are too thin to hold meaningful liquidity.")
+float maxRngAtr = input.float(4.0, "Range Height Max (x ATR)", minval = 0.5, step = 0.1, group = G_DET,
+     tooltip = "A candidate range must be no taller than this, measured in ATR units. Rejects trending or expanded windows.")
+int   minTouch  = input.int(2, "Min Boundary Touches (each side)", minval = 0, maxval = 6, group = G_DET,
+     tooltip = "Minimum number of bars whose high reached the top 15% of the range, and whose low reached the bottom 15%. 0 disables the requirement.")
+float maxEff    = input.float(0.35, "Max Directional Efficiency", minval = 0.05, maxval = 1.0, step = 0.05, group = G_DET,
+     tooltip = "Kaufman efficiency of closes over the window = |net move| / total path. Low = choppy and compressed, high = trending. 1.0 disables the filter.")
+int   maxAge    = input.int(40, "Max Range Age (bars after lock)", minval = 5, maxval = 200, group = G_DET,
+     tooltip = "A locked range that has not been swept or broken within this many bars is dropped as stale.")
+float sweepAtr  = input.float(0.10, "Sweep Min Depth (x ATR)", minval = 0.0, step = 0.05, group = G_DET,
+     tooltip = "How far beyond the locked boundary price must trade (wick counts) to register a breach. ATR of the lock bar is used, so the threshold is frozen with the range.")
+int   reWin     = input.int(1, "Re-entry Window (extra bars)", minval = 0, maxval = 5, group = G_DET,
+     tooltip = "0 = the breaching bar itself must close back inside the range. N = it may take up to N additional bars. No re-entry in time = a real breakout, not a sweep.")
+int   pivL      = input.int(3, "MSS Pivot Left", minval = 1, maxval = 10, group = G_DET,
+     tooltip = "Bars to the left that a swing point must exceed. Part of the swing definition used for the market-structure level.")
+int   pivR      = input.int(2, "MSS Pivot Right", minval = 1, maxval = 10, group = G_DET,
+     tooltip = "Bars to the right that must close before a swing point is confirmed. This is also the confirmation delay: the swing is only usable AFTER these bars.")
+float fvgMin    = input.float(0.10, "FVG Min Size (x ATR)", minval = 0.0, step = 0.05, group = G_DET,
+     tooltip = "Minimum gap between candle 1 and candle 3 of the three-candle imbalance, in ATR units.")
+int   confWin   = input.int(12, "Max Confirmation Window (bars)", minval = 2, maxval = 60, group = G_DET,
+     tooltip = "After a confirmed sweep, both the MSS and the FVG must be confirmed within this many bars. Otherwise the setup expires.")
+float expMult   = input.float(1.0, "Expansion Threshold (x range height)", minval = 0.25, step = 0.25, group = G_DET,
+     tooltip = "Expansion = a close at least this many locked-range heights beyond the sequence-confirmation close, in the setup direction.")
+int   expExpiry = input.int(40, "Setup Expiration (bars)", minval = 5, maxval = 300, group = G_DET,
+     tooltip = "After the sequence is confirmed, expansion must be reached within this many bars or the setup is recorded as timed out.")
+
+string dirFilter  = input.string("Both", "Direction", options = ["Both", "Bullish only", "Bearish only"], group = G_FIL,
+     tooltip = "Restricts which sweep direction starts a setup. Bullish = sweep of the range LOW. Bearish = sweep of the range HIGH.")
+bool   useSess    = input.bool(false, "Session Filter", group = G_FIL,
+     tooltip = "When on, a sweep only counts if its confirming bar opens inside the session below.")
+string sessInp    = input.session("0700-1600", "Session", group = G_FIL,
+     tooltip = "Session window used when the Session Filter is on, read in the selected time zone.")
+string tzInp      = input.string("Exchange", "Session Time Zone", options = ["Exchange", "UTC", "America/New_York", "Europe/London", "Asia/Tokyo"], group = G_FIL,
+     tooltip = "Time zone used to read the session window. Exchange = the time zone of the symbol.")
+string htfInp     = input.timeframe("", "HTF Context Timeframe", group = G_FIL,
+     tooltip = "Higher timeframe for the context row. Empty = automatic (5m and below: 1H, up to 15m: 4H, up to 1H: 1D, otherwise 1W). Uses the last CLOSED HTF bar only.")
+int    htfEmaLen  = input.int(20, "HTF EMA Length", minval = 5, maxval = 100, group = G_FIL,
+     tooltip = "HTF bias: bullish when the last closed HTF close is above this EMA of HTF closes, bearish when below.")
+bool   htfAlign   = input.bool(false, "Require HTF Alignment", group = G_FIL,
+     tooltip = "When on, a bullish sweep needs a bullish HTF bias and a bearish sweep needs a bearish HTF bias. Neutral HTF blocks both.")
+bool   reqDisp    = input.bool(false, "Require Displacement on MSS", group = G_FIL,
+     tooltip = "When on, the candle that breaks structure must close in the setup direction with a body of at least the ATR multiple below.")
+float  dispAtr    = input.float(0.6, "Displacement Body (x ATR)", minval = 0.1, step = 0.1, group = G_FIL)
+
+string modeInp    = input.string("Standard", "Mode", options = ["Minimal", "Standard", "Detailed"], group = G_DSP,
+     tooltip = "Minimal: range, sweep, expansion. Standard: adds MSS, FVG and sequence label. Detailed: adds midpoint, sweep-extreme line, objective line, timeouts and unswept ranges.")
+int    histCnt    = input.int(4, "Historical Patterns", minval = 1, maxval = 30, group = G_DSP,
+     tooltip = "Number of most recent patterns kept on the chart. Older drawings are deleted to stay inside TradingView limits.")
+string labelSz    = input.string("Normal", "Label Size", options = ["Small", "Normal", "Large"], group = G_DSP,
+     tooltip = "Size of the phase labels (sweep, sequence, expansion). Use Large for phone screens.")
+bool   showPanel  = input.bool(true, "Status Panel", group = G_DSP)
+string panelMode  = input.string("Compact", "Panel Layout", options = ["Compact", "Full"], group = G_DSP,
+     tooltip = "Compact: phase, bias, sweep/MSS/FVG checklist, HTF, last outcome (plus one statistics line). Full: one row per item.")
+bool   showStats  = input.bool(true, "Statistics in Panel", group = G_DSP,
+     tooltip = "Counts of MODEL EVENTS on the loaded chart history. They are not trade results and not a win rate.")
+string panelPos   = input.string("Top Right", "Panel Position", options = ["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group = G_DSP)
+string panelSize  = input.string("Small", "Panel Text Size", options = ["Tiny", "Small", "Normal"], group = G_DSP)
+color  cRange     = input.color(#26C6DA, "Range", group = G_DSP)
+color  cMss       = input.color(#A78BFA, "MSS", group = G_DSP)
+color  cBull      = input.color(#19D3A2, "Bullish", group = G_DSP)
+color  cBear      = input.color(#FF5470, "Bearish", group = G_DSP)
+color  cFvgBear   = input.color(#FFB020, "Bearish FVG", group = G_DSP)
+color  cInval     = input.color(#FF3355, "Invalidated", group = G_DSP)
+
+bool   alSweep    = input.bool(true, "Combined alert(): sweep", group = G_ALT,
+     tooltip = "These switches only affect the single 'Any alert() function call' alert. The individual alertcondition() alerts are always available in the alert dialog. All alerts fire on confirmed bars only.")
+bool   alMss      = input.bool(true, "MSS", group = G_ALT)
+bool   alSeq      = input.bool(true, "Sequence", group = G_ALT)
+bool   alExp      = input.bool(true, "Expansion", group = G_ALT)
+bool   alEnd      = input.bool(true, "Invalidated / timeout", group = G_ALT)
+
+// ─── SOURCE SERIES (single swap point for the offline/synthetic test harness) ─
+// <<SRC>>
+float o_ = open
+float h_ = high
+float l_ = low
+float c_ = close
+// <</SRC>>
+
+// ─── CONSTANTS ────────────────────────────────────────────────────────────────
+const int S_IDLE = 0       // scanning for a qualifying range
+const int S_RANGE = 1      // range locked, waiting for a breach
+const int S_BREACH = 2     // boundary breached, waiting for re-entry
+const int S_SWEPT = 3      // sweep confirmed, waiting for MSS + FVG
+const int S_CONF = 4       // sequence confirmed, waiting for expansion
+const float TOUCH_ZONE = 0.15
+
+bool isDet = modeInp == "Detailed"
+bool isStd = modeInp != "Minimal"
+string keyLbl = labelSz == "Large" ? size.large : labelSz == "Small" ? size.small : size.normal
+string subLbl = labelSz == "Small" ? size.tiny : size.small
+
+// ─── SERIES (called every bar - no conditionals around ta.* state) ───────────
+float tr_   = na(c_[1]) ? h_ - l_ : math.max(h_ - l_, math.abs(h_ - c_[1]), math.abs(l_ - c_[1]))
+float atr_  = ta.rma(tr_, atrLen)
+float wHi   = ta.highest(h_, rngLen)
+float wLo   = ta.lowest(l_, rngLen)
+float path_ = math.sum(math.abs(c_ - nz(c_[1], c_)), rngLen - 1)
+float eff_  = path_ > 0 ? math.abs(c_ - nz(c_[rngLen - 1], c_)) / path_ : 1.0
+float plv   = ta.pivotlow(l_, pivL, pivR)
+float phv   = ta.pivothigh(h_, pivL, pivR)
+
+// HTF context: last CLOSED HTF bar only ([1] + lookahead_on is the documented safe form).
+string htfAuto = timeframe.in_seconds() <= 300 ? "60" : timeframe.in_seconds() <= 900 ? "240" : timeframe.in_seconds() <= 3600 ? "D" : "W"
+string htfTf   = htfInp == "" ? htfAuto : htfInp
+bool   htfOk   = timeframe.in_seconds(htfTf) > timeframe.in_seconds()
+string htfUse  = htfOk ? htfTf : timeframe.period
+[htfC, htfE] = request.security(syminfo.tickerid, htfUse, [close[1], ta.ema(close, htfEmaLen)[1]], lookahead = barmerge.lookahead_on)
+int htfBias = not htfOk or na(htfC) or na(htfE) ? 0 : htfC > htfE ? 1 : htfC < htfE ? -1 : 0
+
+string tzUse = tzInp == "Exchange" ? syminfo.timezone : tzInp
+bool inSess  = not useSess or not na(time(timeframe.period, sessInp, tzUse))
+
+// ─── STATE ────────────────────────────────────────────────────────────────────
+type Pat
+    int   dir
+    box   rng
+    box   fvg
+    line  mss
+    line  fvgMid
+    line  swLn
+    line  tgt
+    label lSweep
+    label lMss
+    label lSeq
+    label lExp
+    label lEnd
+
+var int   state    = S_IDLE
+var int   lastEnd  = -1
+var float rHi      = na
+var float rLo      = na
+var float rHt      = na
+var float rAtr     = na
+var int   rStart   = na
+var int   rLock    = na
+var int   brStart  = na
+var float brExt    = na
+var int   dir      = 0
+var int   swBar    = na
+var float swExt    = na
+var float mssLvl   = na
+var int   mssLvlBar = na
+var bool  mssDone  = false
+var int   mssBar   = na
+var bool  fvgDone  = false
+var float fvgTop   = na
+var float fvgBot   = na
+var bool  fvgMit   = false
+var int   fvgBar   = na
+var int   seqBar   = na
+var float seqRef   = na
+var float target   = na
+var string lastOutcome = "None yet"
+var int   lastOutcomeBar = na
+
+// counters - EVENTS OF THE MODEL, not trade results
+var int nRanges = 0
+var int nSweepBull = 0
+var int nSweepBear = 0
+var int nSeqBull = 0
+var int nSeqBear = 0
+var int nExpBull = 0
+var int nExpBear = 0
+var int nInval = 0
+var int nExpired = 0
+var int nTimeout = 0
+var int nRealBreak = 0
+var int nLapsed = 0
+var int nAmbig = 0
+var int nFiltered = 0
+
+var array<float> plP = array.new<float>()
+var array<int>   plB = array.new<int>()
+var array<float> phP = array.new<float>()
+var array<int>   phB = array.new<int>()
+var array<float> clB = array.new<float>()
+var array<Pat>   hist = array.new<Pat>()
+var Pat          cur  = na
+var box          provBox = na
+var table        pnl = na
+
+// per-bar event flags (reset every bar; only ever true on a confirmed bar)
+bool evSweepBull = false
+bool evSweepBear = false
+bool evMssBull = false
+bool evMssBear = false
+bool evSeqBull = false
+bool evSeqBear = false
+bool evExpBull = false
+bool evExpBear = false
+bool evInval = false
+bool evExpired = false
+bool evTimeout = false
+
+// ─── HELPERS ──────────────────────────────────────────────────────────────────
+f_delPat(Pat p) =>
+    if not na(p)
+        if not na(p.rng)
+            box.delete(p.rng)
+        if not na(p.fvg)
+            box.delete(p.fvg)
+        if not na(p.mss)
+            line.delete(p.mss)
+        if not na(p.fvgMid)
+            line.delete(p.fvgMid)
+        if not na(p.swLn)
+            line.delete(p.swLn)
+        if not na(p.tgt)
+            line.delete(p.tgt)
+        if not na(p.lSweep)
+            label.delete(p.lSweep)
+        if not na(p.lMss)
+            label.delete(p.lMss)
+        if not na(p.lSeq)
+            label.delete(p.lSeq)
+        if not na(p.lExp)
+            label.delete(p.lExp)
+        if not na(p.lEnd)
+            label.delete(p.lEnd)
+
+// Most recent CONFIRMED swing that is still unbroken (no close beyond it since it formed)
+// and lies on the correct side of the confirming close. Pivots are only in the arrays after
+// their right-side bars closed, so the level is always known before the bar that breaks it.
+f_pickLevel(array<float> pPrice, array<int> pBar, array<float> closes, int d, int minBar, float refClose) =>
+    float lvl = na
+    int lvlBar = na
+    int n = array.size(pPrice)
+    for j = 0 to n - 1
+        int k = n - 1 - j
+        float p = array.get(pPrice, k)
+        int b = array.get(pBar, k)
+        if na(lvl) and b >= minBar and (d == -1 ? p < refClose : p > refClose)
+            bool broken = false
+            int span = math.min(bar_index - b, array.size(closes) - 1)
+            for s = 0 to span - 1
+                float cv = array.get(closes, array.size(closes) - 1 - s)
+                if (d == -1 and cv < p) or (d == 1 and cv > p)
+                    broken := true
+            if not broken
+                lvl := p
+                lvlBar := b
+    [lvl, lvlBar]
+
+f_pos(string s) =>
+    s == "Top Right" ? position.top_right : s == "Top Left" ? position.top_left : s == "Bottom Right" ? position.bottom_right : position.bottom_left
+
+f_tsz(string s) =>
+    s == "Tiny" ? size.tiny : s == "Small" ? size.small : size.normal
+
+f_row(table t, int r, string k, string v, color vc) =>
+    table.cell(t, 0, r, k, text_color = NS_LBL, text_size = f_tsz(panelSize), text_halign = text.align_left, bgcolor = NS_ROW)
+    table.cell(t, 1, r, v, text_color = vc, text_size = f_tsz(panelSize), text_halign = text.align_left, bgcolor = NS_ROW)
+
+// ─── ENGINE (confirmed bars only) ─────────────────────────────────────────────
+// Per-bar step. One transition per bar per state; ranges and setups never overlap.
+if barstate.isconfirmed
+    int i = bar_index
+
+    // closes buffer for the 'swing still unbroken' check (bounded)
+    array.push(clB, c_)
+    if array.size(clB) > 300
+        array.shift(clB)
+
+    // 1. confirmed pivots (their right-side bars have all closed)
+    if not na(plv)
+        array.push(plP, plv)
+        array.push(plB, i - pivR)
+        if array.size(plP) > 10
+            array.shift(plP)
+            array.shift(plB)
+    if not na(phv)
+        array.push(phP, phv)
+        array.push(phB, i - pivR)
+        if array.size(phP) > 10
+            array.shift(phP)
+            array.shift(phB)
+
+    int  prevState = state
+    bool sweepNow = false
+    int  consume = 0      // 1 lapsed, 2 real breakout, 3 ambiguous, 4 filtered
+    int  outcome = 0      // 1 invalidated pre-seq, 2 expired, 3 invalidated post-seq, 4 expansion, 5 timeout
+    bool seqNow = false
+
+    // ── IDLE: qualify a completed-bar window ──
+    if prevState == S_IDLE
+        bool ready = not na(atr_) and i >= rngLen + atrLen and (i - rngLen + 1) > lastEnd
+        if ready
+            float ht = wHi - wLo
+            bool ok = ht >= minRngAtr * atr_ and ht <= maxRngAtr * atr_ and eff_ <= maxEff
+            if ok and minTouch > 0
+                int up = 0
+                int dn = 0
+                for k = 0 to rngLen - 1
+                    if h_[k] >= wHi - TOUCH_ZONE * ht
+                        up += 1
+                    if l_[k] <= wLo + TOUCH_ZONE * ht
+                        dn += 1
+                ok := up >= minTouch and dn >= minTouch
+            if ok
+                state := S_RANGE
+                rHi := wHi
+                rLo := wLo
+                rHt := ht
+                rAtr := atr_
+                rStart := i - rngLen + 1
+                rLock := i
+                dir := 0
+                nRanges += 1
+                cur := Pat.new()
+                cur.dir := 0
+                cur.rng := box.new(rStart, rHi, i, rLo, border_color = cRange, border_width = 1, bgcolor = color.new(cRange, 90), text = isStd ? "ACCUMULATION" : "", text_color = color.new(cRange, 25), text_size = size.tiny, text_halign = text.align_left, text_valign = text.align_top)
+                array.push(hist, cur)
+                if array.size(hist) > histCnt
+                    f_delPat(array.shift(hist))
+
+    // ── RANGE: locked boundaries; look for a breach ──
+    else if prevState == S_RANGE
+        box.set_right(cur.rng, i)
+        float thr = sweepAtr * rAtr
+        bool upB = h_ > rHi + thr
+        bool dnB = l_ < rLo - thr
+        if i - rLock > maxAge
+            consume := 1
+        else if upB and dnB
+            consume := 3
+        else if upB or dnB
+            dir := upB ? -1 : 1        // sweep of the HIGH = bearish candidate
+            brStart := i
+            brExt := upB ? h_ : l_
+            bool inside = c_ <= rHi and c_ >= rLo
+            bool beyondOpp = upB ? c_ < rLo : c_ > rHi
+            if beyondOpp
+                consume := 3
+            else if inside
+                sweepNow := true
+            else if reWin == 0
+                consume := 2
+            else
+                state := S_BREACH
+
+    // ── BREACH: waiting for the close back inside ──
+    else if prevState == S_BREACH
+        box.set_right(cur.rng, i)
+        brExt := dir == -1 ? math.max(brExt, h_) : math.min(brExt, l_)
+        bool inside = c_ <= rHi and c_ >= rLo
+        bool beyondOpp = dir == -1 ? c_ < rLo : c_ > rHi
+        if beyondOpp
+            consume := 3
+        else if inside
+            sweepNow := true
+        else if i - brStart >= reWin
+            consume := 2
+
+    // ── SWEPT: MSS + FVG after the sweep ──
+    else if prevState == S_SWEPT
+        line.set_x2(cur.swLn, i)
+        bool inval = dir == -1 ? c_ > swExt : c_ < swExt
+        if inval
+            outcome := 1
+        else
+            // MSS: close through the structure level that was fixed on an EARLIER bar
+            bool dispOk = not reqDisp or (math.abs(c_ - o_) >= dispAtr * atr_ and (dir == -1 ? c_ < o_ : c_ > o_))
+            if not mssDone and not na(mssLvl) and dispOk and (dir == -1 ? c_ < mssLvl : c_ > mssLvl)
+                mssDone := true
+                mssBar := i
+                if dir == 1
+                    evMssBull := true
+                else
+                    evMssBear := true
+                if isStd
+                    cur.mss := line.new(mssLvlBar, mssLvl, i, mssLvl, color = cMss, width = 1)
+                    cur.lMss := label.new(i, mssLvl, "MSS", style = dir == -1 ? label.style_label_up : label.style_label_down, color = color.new(cMss, 15), textcolor = NS_INK, size = subLbl)
+            // level not available at sweep time: adopt the first confirmed swing for use on LATER bars
+            if not mssDone and na(mssLvl)
+                [lv2, lvb2] = f_pickLevel(dir == -1 ? plP : phP, dir == -1 ? plB : phB, clB, dir, rStart, c_)
+                mssLvl := lv2
+                mssLvlBar := lvb2
+            // FVG: three-candle gap whose middle candle is the sweep bar or later
+            if not fvgDone and (i - 1) >= swBar and not na(h_[2])
+                float gap = dir == -1 ? l_[2] - h_ : l_ - h_[2]
+                if gap > 0 and gap >= fvgMin * atr_
+                    fvgDone := true
+                    fvgBar := i
+                    fvgTop := dir == -1 ? l_[2] : l_
+                    fvgBot := dir == -1 ? h_ : h_[2]
+                    color fc = dir == -1 ? cFvgBear : cBull
+                    if isStd
+                        cur.fvg := box.new(i - 2, fvgTop, i, fvgBot, border_color = color.new(fc, 35), border_width = 1, bgcolor = color.new(fc, 82), text = "FVG", text_color = color.new(fc, 10), text_size = subLbl, text_halign = text.align_right, text_valign = text.align_center)
+                    if isDet
+                        cur.fvgMid := line.new(i - 2, (fvgTop + fvgBot) / 2, i, (fvgTop + fvgBot) / 2, color = color.new(fc, 30), style = line.style_dotted)
+            if mssDone and fvgDone
+                seqNow := true
+            else if i >= swBar + confWin
+                outcome := 2
+
+    // ── CONFIRMED: waiting for expansion ──
+    else if prevState == S_CONF
+        line.set_x2(cur.swLn, i)
+        bool inval = dir == -1 ? c_ > swExt : c_ < swExt
+        bool hit = dir == -1 ? c_ <= target : c_ >= target
+        if inval
+            outcome := 3
+        else if hit
+            outcome := 4
+        else if i >= seqBar + expExpiry
+            outcome := 5
+
+    // ── common: FVG upkeep (display + mitigation state) ──
+    // Runs whether or not a zone box exists (Minimal mode draws none), so state never depends on the display mode.
+    if (prevState == S_SWEPT or prevState == S_CONF) and fvgDone and i > fvgBar and not fvgMit
+        if not na(cur.fvg)
+            box.set_right(cur.fvg, i)
+        if not na(cur.fvgMid)
+            line.set_x2(cur.fvgMid, i)
+        if (dir == -1 ? h_ >= (fvgTop + fvgBot) / 2 : l_ <= (fvgTop + fvgBot) / 2)
+            fvgMit := true
+            if not na(cur.fvg)
+                box.set_bgcolor(cur.fvg, color.new(NS_SEC, 90))
+                box.set_border_color(cur.fvg, color.new(NS_SEC, 60))
+
+    // ── common: sweep confirmed ──
+    if sweepNow
+        bool okDir = dirFilter == "Both" or (dir == 1 and dirFilter == "Bullish only") or (dir == -1 and dirFilter == "Bearish only")
+        bool okHtf = not htfAlign or htfBias == dir
+        if okDir and inSess and okHtf
+            state := S_SWEPT
+            swBar := i
+            swExt := brExt
+            mssDone := false
+            mssBar := na
+            fvgDone := false
+            fvgMit := false
+            fvgTop := na
+            fvgBot := na
+            [lv, lvb] = f_pickLevel(dir == -1 ? plP : phP, dir == -1 ? plB : phB, clB, dir, rStart, c_)
+            mssLvl := lv
+            mssLvlBar := lvb
+            if dir == 1
+                nSweepBull += 1
+                evSweepBull := true
+            else
+                nSweepBear += 1
+                evSweepBear := true
+            cur.dir := dir
+            box.set_right(cur.rng, i)
+            cur.lSweep := label.new(i, dir == -1 ? h_ : l_, dir == -1 ? "SWEEP ▼" : "SWEEP ▲", style = dir == -1 ? label.style_label_down : label.style_label_up, color = color.new(dir == -1 ? cBear : cBull, 10), textcolor = NS_INK, size = keyLbl)
+            if isDet
+                cur.swLn := line.new(brStart, swExt, i, swExt, color = color.new(cInval, 35), style = line.style_dotted)
+            else
+                cur.swLn := line.new(brStart, swExt, i, swExt, color = color.new(cInval, 100), style = line.style_dotted)
+        else
+            consume := 4
+
+    // ── common: sequence confirmed ──
+    if seqNow
+        state := S_CONF
+        seqBar := i
+        seqRef := c_
+        target := dir == -1 ? c_ - expMult * rHt : c_ + expMult * rHt
+        if dir == 1
+            nSeqBull += 1
+            evSeqBull := true
+        else
+            nSeqBear += 1
+            evSeqBear := true
+        if isStd
+            cur.lSeq := label.new(i, dir == -1 ? l_ : h_, dir == -1 ? "AMD ✓ ▼" : "AMD ✓ ▲", style = dir == -1 ? label.style_label_up : label.style_label_down, color = color.new(dir == -1 ? cBear : cBull, 10), textcolor = NS_INK, size = keyLbl, yloc = yloc.price)
+        if isDet
+            cur.tgt := line.new(i, target, i + 1, target, color = color.new(NS_WHITE, 55), style = line.style_dashed, extend = extend.none)
+
+    // ── common: range consumed without a valid sweep ──
+    if consume > 0
+        if consume == 1
+            nLapsed += 1
+        else if consume == 2
+            nRealBreak += 1
+        else if consume == 3
+            nAmbig += 1
+        else
+            nFiltered += 1
+        if isDet
+            box.set_right(cur.rng, i)
+            box.set_bgcolor(cur.rng, color.new(NS_SEC, 93))
+            box.set_border_color(cur.rng, color.new(NS_SEC, 40))
+            box.set_text(cur.rng, consume == 2 ? "BREAKOUT - NO RE-ENTRY" : consume == 1 ? "STALE" : consume == 3 ? "AMBIGUOUS" : "FILTERED")
+            box.set_text_color(cur.rng, NS_LBL)
+        else
+            f_delPat(cur)
+            array.pop(hist)
+        state := S_IDLE
+        lastEnd := i
+
+    // ── common: setup outcome ──
+    if outcome > 0
+        string lbl = ""
+        color lc = NS_SEC
+        if outcome == 4
+            lbl := dir == -1 ? "EXPANSION ▼" : "EXPANSION ▲"
+            lc := dir == -1 ? cBear : cBull
+            if dir == 1
+                nExpBull += 1
+                evExpBull := true
+            else
+                nExpBear += 1
+                evExpBear := true
+            lastOutcome := (dir == 1 ? "Bullish" : "Bearish") + " expansion reached"
+        else if outcome == 1 or outcome == 3
+            lbl := isDet ? "✕ INVALID" : "✕"
+            lc := cInval
+            nInval += 1
+            evInval := true
+            lastOutcome := "Invalidated (" + (dir == 1 ? "bullish" : "bearish") + ")"
+        else if outcome == 2
+            lbl := "TIMEOUT"
+            nExpired += 1
+            evExpired := true
+            lastOutcome := "Expired - MSS + FVG not both confirmed"
+        else
+            lbl := "TIMEOUT"
+            nTimeout += 1
+            evTimeout := true
+            lastOutcome := "Sequence confirmed, expansion timed out"
+        lastOutcomeBar := i
+        // Failed setups are folded into the sweep label (dimmed, "✕") instead of adding a second label next to it.
+        if outcome != 4 and not na(cur.lSweep)
+            label.set_color(cur.lSweep, color.new(outcome == 1 or outcome == 3 ? cInval : NS_SEC, 45))
+            if outcome == 1 or outcome == 3
+                label.set_text(cur.lSweep, (dir == -1 ? "SWEEP ▼" : "SWEEP ▲") + " ✕")
+        if outcome == 4 or (isDet and (outcome == 2 or outcome == 5))
+            cur.lExp := label.new(i, dir == -1 ? (outcome == 4 ? l_ : h_) : (outcome == 4 ? h_ : l_), lbl, style = (dir == -1) == (outcome == 4) ? label.style_label_up : label.style_label_down, color = color.new(lc, 10), textcolor = NS_INK, size = outcome == 4 ? keyLbl : subLbl)
+        // freeze open-ended drawings at the outcome bar
+        if not na(cur.fvg)
+            box.set_right(cur.fvg, i)
+        if not na(cur.swLn)
+            line.set_x2(cur.swLn, i)
+        if not na(cur.tgt)
+            line.set_x2(cur.tgt, i)
+        state := S_IDLE
+        lastEnd := i
+
+    // keep the objective line as long as the setup is alive
+    if state == S_CONF and not na(cur.tgt)
+        line.set_x2(cur.tgt, i + 1)
+
+// ─── FORMING RANGE (provisional, live bar only) ───────────────────────────────
+if barstate.islast
+    if not na(provBox)
+        box.delete(provBox)
+        provBox := na
+    float pht = wHi - wLo
+    bool provOk = state == S_IDLE and not na(atr_) and pht >= minRngAtr * atr_ and pht <= maxRngAtr * atr_ and (bar_index - rngLen + 1) > lastEnd
+    if provOk
+        provBox := box.new(bar_index - rngLen + 1, wHi, bar_index, wLo, border_color = color.new(cRange, 55), border_style = line.style_dashed, border_width = 1, bgcolor = color.new(cRange, 97))
+
+// ─── STATUS PANEL ─────────────────────────────────────────────────────────────
+if barstate.islast and showPanel
+    if not na(pnl)
+        table.delete(pnl)
+    pnl := table.new(f_pos(panelPos), 2, 15, bgcolor = NS_BG, border_width = 1, border_color = color.new(NS_SEC, 80), frame_width = 1, frame_color = color.new(NS_SEC, 70))
+    table.cell(pnl, 0, 0, "AMD CYCLE TRACKER", text_color = cRange, text_size = f_tsz(panelSize), text_halign = text.align_left, bgcolor = NS_BG)
+    table.cell(pnl, 1, 0, "[MQLSoftware]", text_color = NS_SEC, text_size = f_tsz(panelSize), text_halign = text.align_right, bgcolor = NS_BG)
+
+    string phase = state == S_IDLE ? "Scanning for range" : state == S_RANGE ? "A · Range locked" : state == S_BREACH ? "M · Breach, awaiting re-entry" :
+         state == S_SWEPT ? (mssDone ? "Awaiting FVG" : fvgDone ? "Awaiting MSS" : "Awaiting MSS + FVG") : "D · Watching expansion"
+    string biasT = dir == 0 or state <= S_RANGE ? "Neutral" : dir == -1 ? "Bearish candidate" : "Bullish candidate"
+    color  biasC = dir == 0 or state <= S_RANGE ? NS_LBL : dir == -1 ? cBear : cBull
+    bool   swept = state >= S_SWEPT
+    string sweepT = swept ? "Confirmed" : state == S_BREACH ? "Pending" : "-"
+    string mssT = not swept ? "-" : mssDone ? "Confirmed" : "Pending"
+    string fvgT = not swept ? "-" : fvgDone ? "Detected" : "Pending"
+    string statT = state == S_CONF ? "Sequence confirmed" : swept ? "Incomplete" : state == S_IDLE ? "No active setup" : "Developing"
+    int rr = 1
+    string mk = swept ? "✓" : state == S_BREACH ? "…" : "–"
+    string chk = "Sweep " + mk + "   MSS " + (not swept ? "–" : mssDone ? "✓" : "…") + "   FVG " + (not swept ? "–" : fvgDone ? "✓" : "…")
+    string htfT = htfOk ? htfTf + ": " + (htfBias == 1 ? "Bullish" : htfBias == -1 ? "Bearish" : "Neutral") : "n/a"
+    color  htfCol = htfBias == 1 ? cBull : htfBias == -1 ? cBear : NS_LBL
+    int nSw = nSweepBull + nSweepBear
+    int nSq = nSeqBull + nSeqBear
+    int nEx = nExpBull + nExpBear
+    if panelMode == "Compact"
+        f_row(pnl, rr, "Phase", phase, NS_WHITE)
+        rr += 1
+        f_row(pnl, rr, "Bias", biasT, biasC)
+        rr += 1
+        f_row(pnl, rr, "Checks", chk, swept ? NS_WHITE : NS_LBL)
+        rr += 1
+        f_row(pnl, rr, "HTF", htfT, htfCol)
+        rr += 1
+        f_row(pnl, rr, "Last", lastOutcome, NS_LBL)
+        rr += 1
+        if showStats and isStd
+            f_row(pnl, rr, "Seq/Sweep · Exp/Seq", str.tostring(nSq) + "/" + str.tostring(nSw) + " · " + str.tostring(nEx) + "/" + str.tostring(nSq), NS_WHITE)
+            rr += 1
+    else
+        f_row(pnl, rr, "Phase", phase, NS_WHITE)
+        rr += 1
+        f_row(pnl, rr, "Bias (model state)", biasT, biasC)
+        rr += 1
+        f_row(pnl, rr, "Sweep", sweepT, swept ? NS_WHITE : NS_LBL)
+        rr += 1
+        f_row(pnl, rr, "MSS", mssT, mssDone ? cMss : NS_LBL)
+        rr += 1
+        f_row(pnl, rr, "FVG", fvgT, fvgDone ? cBull : NS_LBL)
+        rr += 1
+        f_row(pnl, rr, "Status", statT, state == S_CONF ? cBull : NS_LBL)
+        rr += 1
+        f_row(pnl, rr, "Last outcome", lastOutcome, NS_LBL)
+        rr += 1
+        f_row(pnl, rr, "HTF context", htfT, htfCol)
+        rr += 1
+        if showStats and isStd
+            f_row(pnl, rr, "Ranges locked", str.tostring(nRanges), NS_WHITE)
+            rr += 1
+            f_row(pnl, rr, "Sweeps ▲/▼", str.tostring(nSw) + "  (" + str.tostring(nSweepBull) + " / " + str.tostring(nSweepBear) + ")", NS_WHITE)
+            rr += 1
+            f_row(pnl, rr, "Sequences / sweeps", str.tostring(nSq) + " / " + str.tostring(nSw), NS_WHITE)
+            rr += 1
+            f_row(pnl, rr, "Expansions / sequences", str.tostring(nEx) + " / " + str.tostring(nSq), NS_WHITE)
+            rr += 1
+            f_row(pnl, rr, "Invalidated · Expired", str.tostring(nInval) + " · " + str.tostring(nExpired + nTimeout), NS_WHITE)
+            rr += 1
+            f_row(pnl, rr, "Counts only", "model events, not results", NS_SEC)
+            rr += 1
+
+// ─── DATA WINDOW (for use as an external source) ─────────────────────────────
+plot(state, "AMD State (0 idle,1 range,2 breach,3 swept,4 confirmed)", display = display.data_window)
+plot(state >= S_RANGE ? rHi : na, "Locked Range High", display = display.data_window)
+plot(state >= S_RANGE ? rLo : na, "Locked Range Low", display = display.data_window)
+plot(state >= S_SWEPT ? dir : 0, "Setup Direction (1 bull, -1 bear)", display = display.data_window)
+
+// ─── ALERTS (confirmed events only; each flag is true on exactly one bar) ────
+alertcondition(evSweepBull, "Bullish Liquidity Sweep Confirmed", "AMD Cycle Tracker: bullish liquidity sweep of the locked range low confirmed - {{ticker}} {{interval}}. Model state, not a trade signal.")
+alertcondition(evSweepBear, "Bearish Liquidity Sweep Confirmed", "AMD Cycle Tracker: bearish liquidity sweep of the locked range high confirmed - {{ticker}} {{interval}}. Model state, not a trade signal.")
+alertcondition(evMssBull, "Bullish MSS Confirmed", "AMD Cycle Tracker: bullish market structure shift confirmed after sweep - {{ticker}} {{interval}}.")
+alertcondition(evMssBear, "Bearish MSS Confirmed", "AMD Cycle Tracker: bearish market structure shift confirmed after sweep - {{ticker}} {{interval}}.")
+alertcondition(evSeqBull, "Bullish AMD Sequence Confirmed", "AMD Cycle Tracker: bullish sequence confirmed (range, sweep, MSS and FVG) - {{ticker}} {{interval}}. Expansion not yet reached.")
+alertcondition(evSeqBear, "Bearish AMD Sequence Confirmed", "AMD Cycle Tracker: bearish sequence confirmed (range, sweep, MSS and FVG) - {{ticker}} {{interval}}. Expansion not yet reached.")
+alertcondition(evExpBull or evExpBear, "Directional Expansion Confirmed", "AMD Cycle Tracker: directional expansion reached - {{ticker}} {{interval}}.")
+alertcondition(evInval, "Setup Invalidated", "AMD Cycle Tracker: setup invalidated by a close beyond the sweep extreme - {{ticker}} {{interval}}.")
+alertcondition(evExpired or evTimeout, "Setup Expired", "AMD Cycle Tracker: setup expired without completing - {{ticker}} {{interval}}.")
+
+string evMsg = ""
+if (evSweepBull or evSweepBear) and alSweep
+    evMsg += evSweepBull ? "Bullish liquidity sweep confirmed" : "Bearish liquidity sweep confirmed"
+if (evMssBull or evMssBear) and alMss
+    evMsg += (evMsg == "" ? "" : " + ") + (evMssBull ? "Bullish MSS confirmed" : "Bearish MSS confirmed")
+if (evSeqBull or evSeqBear) and alSeq
+    evMsg += (evMsg == "" ? "" : " + ") + (evSeqBull ? "Bullish AMD sequence confirmed" : "Bearish AMD sequence confirmed")
+if (evExpBull or evExpBear) and alExp
+    evMsg += (evMsg == "" ? "" : " + ") + (evExpBull ? "Bullish expansion reached" : "Bearish expansion reached")
+if (evInval or evExpired or evTimeout) and alEnd
+    evMsg += (evMsg == "" ? "" : " + ") + (evInval ? "Setup invalidated" : "Setup expired")
+bool evEnabled = evMsg != ""
+if evEnabled and barstate.isconfirmed
+    alert("AMD Cycle Tracker: " + evMsg + " | " + syminfo.ticker + " " + timeframe.period + " | close " + str.tostring(c_, format.mintick) + ". Model state, not a trade signal.", alert.freq_once_per_bar_close)

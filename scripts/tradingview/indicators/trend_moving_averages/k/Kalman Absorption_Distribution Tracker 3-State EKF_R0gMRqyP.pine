@@ -1,0 +1,888 @@
+//@version=5
+//@jaydesaigu 
+indicator("Kalman Absorption/Distribution Tracker 3-State EKF", overlay=false, max_bars_back=5000)
+
+// ==================== INPUTS ====================
+string GRP1 = "══════ Core Settings ══════"
+intrabarTF = input.timeframe("1S", "Intrabar Timeframe", group=GRP1)
+flatTickMethod = input.string("50/50 Split", "Flat Tick Handling (Close=PrevClose)", options=["50/50 Split", "Previous Tick Direction", "High-Low Distribution"], group=GRP1, tooltip="When price doesn't change between ticks:\n• 50/50 Split: Divide volume equally between buy/sell\n• Previous Tick Direction: Assign all volume to the previous tick's direction\n• High-Low Distribution: Use (close-low)/(high-low) ratio")
+
+string GRPK = "══════ 3-State EKF Settings ══════"
+float vel_decay    = input.float(0.95, "Velocity Decay (α)", minval=0.8, maxval=0.99, step=0.01, group=GRPK, tooltip="How fast velocity reverts to zero. Higher = more trend persistence")
+float vol_persist  = input.float(0.94, "Volatility Persistence (ρ)", minval=0.8, maxval=0.99, step=0.01, group=GRPK, tooltip="How persistent volatility regimes are. Higher = slower vol changes")
+float vol_of_vol   = input.float(0.3, "Volatility of Volatility (σᵥ)", minval=0.05, maxval=1.0, step=0.05, group=GRPK, tooltip="How much volatility can change per bar")
+float q_price_mult = input.float(1.0, "Process Noise - Price", minval=0.1, maxval=5.0, step=0.1, group=GRPK)
+float q_vel_mult   = input.float(0.5, "Process Noise - Velocity", minval=0.1, maxval=2.0, step=0.1, group=GRPK)
+float r_mult       = input.float(1.0, "Measurement Noise", minval=0.1, maxval=5.0, step=0.1, group=GRPK)
+float velocityThreshold = input.float(0.0, "Velocity Neutral Zone", minval=0.0, maxval=100.0, step=1.0, group=GRPK)
+
+string GRPB = "══════ Benchmark Settings ══════"
+expDecay = input.float(0.85, "Exponential Decay", minval=0.5, maxval=0.99, step=0.01, group=GRPB)
+priceFollowThreshold = input.float(50.0, "Price Follow Threshold %", minval=20.0, maxval=80.0, step=5.0, group=GRPB)
+minCVDThreshold = input.float(500.0, "Min CVD for Event", minval=100, maxval=5000, step=100, group=GRPB)
+
+string GRPV = "══════ Display ══════"
+dashboardPosition = input.string("Top Right", "Dashboard Position", options=["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group=GRPV)
+showConfidenceBand = input.bool(true, "Show Confidence Band", group=GRPV)
+
+// ==================== INTRABAR DATA ====================
+[intraOpen, intraHigh, intraLow, intraClose, intraVolume] = request.security_lower_tf(syminfo.tickerid, intrabarTF, [open, high, low, close, volume])
+
+// ==================== HELPER FUNCTIONS ====================
+safe_cov(float x, float minimum = 1e-10) => math.max(x, minimum)
+clamp(float x, float lo, float hi) => math.min(math.max(x, lo), hi)
+
+// ==================== 3-STATE EKF TYPE ====================
+type EKFState
+    // State vector: [x1=CVD position, x2=velocity, x3=log_volatility]
+    float x1        // CVD position estimate
+    float x2        // Velocity estimate (CVD momentum)
+    float x3        // Log volatility estimate
+    
+    // Covariance matrix P (3x3 symmetric, store 6 unique elements)
+    float P11
+    float P12
+    float P13
+    float P22
+    float P23
+    float P33
+    
+    // Reference values
+    float vol_mean  // Long-term log volatility mean
+    float atr_base  // Base ATR for scaling
+    
+    // Cumulative CVD (raw, unfiltered)
+    float cumCVD
+
+// ==================== EKF INITIALIZATION ====================
+init_ekf_state(float initial_cvd, float atr) =>
+    EKFState state = EKFState.new()
+    state.x1 := initial_cvd
+    state.x2 := 0.0
+    state.vol_mean := math.log(math.max(atr, 100.0))  // Log of typical CVD volatility
+    state.x3 := state.vol_mean
+    state.atr_base := math.max(atr, 100.0)
+    state.cumCVD := initial_cvd
+    
+    // Initial covariance (high uncertainty)
+    state.P11 := math.pow(state.atr_base * 2, 2)
+    state.P12 := 0.0
+    state.P13 := 0.0
+    state.P22 := math.pow(state.atr_base * 0.5, 2)
+    state.P23 := 0.0
+    state.P33 := math.pow(vol_of_vol * 2, 2)
+    state
+
+// ==================== FULL 3-STATE EKF UPDATE ====================
+ekf_update_3state(EKFState state, float new_cvd, float _vel_decay, float _vol_persist, float _vol_of_vol, float _q_price_mult, float _q_vel_mult, float _r_mult) =>
+    // Current volatility scaling
+    float curr_vol = math.exp(nz(state.x3, state.vol_mean))
+    float vol_ratio = curr_vol / math.max(state.atr_base, 1e-10)
+    
+    // Process noise matrix Q (diagonal, scaled by volatility)
+    float q_price_base = math.pow(state.atr_base * 0.1 * _q_price_mult, 2)
+    float q_vel_base   = math.pow(state.atr_base * 0.05 * _q_vel_mult, 2)
+    float q_logvol     = math.pow(_vol_of_vol, 2)
+    float r_base       = math.pow(state.atr_base * 0.5 * _r_mult, 2)
+    
+    // ═══════════════════════════════════════════════════════════════
+    // PREDICT STEP
+    // ═══════════════════════════════════════════════════════════════
+    
+    // State prediction (non-linear dynamics)
+    // x1_pred = x1 + x2 (CVD position = position + velocity)
+    // x2_pred = α * x2 (velocity decays toward zero)
+    // x3_pred = μ + ρ*(x3 - μ) (log-vol mean reverts)
+    
+    float x1_pred = nz(state.x1, new_cvd) + nz(state.x2, 0.0)
+    float x2_pred = _vel_decay * nz(state.x2, 0.0)
+    float x3_pred = state.vol_mean + _vol_persist * (nz(state.x3, state.vol_mean) - state.vol_mean)
+    
+    // Jacobian F (State Transition Matrix)
+    // F = | 1   1   0 |
+    //     | 0   α   0 |
+    //     | 0   0   ρ |
+    float F11 = 1.0, F12 = 1.0, F13 = 0.0
+    float F21 = 0.0, F22 = _vel_decay, F23 = 0.0
+    float F31 = 0.0, F32 = 0.0, F33 = _vol_persist
+    
+    // Process noise Q (volatility-scaled)
+    float Q11 = q_price_base * vol_ratio * vol_ratio
+    float Q22 = q_vel_base * vol_ratio
+    float Q33 = q_logvol
+    
+    // Covariance prediction: P_pred = F * P * F' + Q
+    // First: temp = F * P
+    float t11 = F11*nz(state.P11,Q11) + F12*nz(state.P12,0) + F13*nz(state.P13,0)
+    float t12 = F11*nz(state.P12,0) + F12*nz(state.P22,Q22) + F13*nz(state.P23,0)
+    float t13 = F11*nz(state.P13,0) + F12*nz(state.P23,0) + F13*nz(state.P33,Q33)
+    float t21 = F21*nz(state.P11,Q11) + F22*nz(state.P12,0) + F23*nz(state.P13,0)
+    float t22 = F21*nz(state.P12,0) + F22*nz(state.P22,Q22) + F23*nz(state.P23,0)
+    float t23 = F21*nz(state.P13,0) + F22*nz(state.P23,0) + F23*nz(state.P33,Q33)
+    float t31 = F31*nz(state.P11,Q11) + F32*nz(state.P12,0) + F33*nz(state.P13,0)
+    float t32 = F31*nz(state.P12,0) + F32*nz(state.P22,Q22) + F33*nz(state.P23,0)
+    float t33 = F31*nz(state.P13,0) + F32*nz(state.P23,0) + F33*nz(state.P33,Q33)
+    
+    // Second: P_pred = temp * F' + Q
+    float P11_pred = t11*F11 + t12*F21 + t13*F31 + Q11
+    float P12_pred = t11*F12 + t12*F22 + t13*F32
+    float P13_pred = t11*F13 + t12*F23 + t13*F33
+    float P22_pred = t21*F12 + t22*F22 + t23*F32 + Q22
+    float P23_pred = t21*F13 + t22*F23 + t23*F33
+    float P33_pred = t31*F13 + t32*F23 + t33*F33 + Q33
+    
+    // ═══════════════════════════════════════════════════════════════
+    // UPDATE STEP
+    // ═══════════════════════════════════════════════════════════════
+    
+    // Innovation (measurement residual)
+    float z = new_cvd  // Observed cumulative CVD
+    float innov = z - x1_pred
+    
+    // Volatility-adapted measurement noise
+    float R_adapted = r_base * math.exp(x3_pred - state.vol_mean)
+    
+    // Innovation covariance: S = H * P_pred * H' + R
+    // H = [1, 0, 0] (we observe CVD position directly)
+    float S = math.max(P11_pred + R_adapted, 1e-10)
+    
+    // Kalman gain: K = P_pred * H' * inv(S)
+    float K1 = P11_pred / S
+    float K2 = P12_pred / S
+    float K3 = P13_pred / S
+    
+    // State update: x = x_pred + K * innov
+    state.x1 := x1_pred + K1 * innov
+    state.x2 := x2_pred + K2 * innov
+    state.x3 := x3_pred + K3 * innov
+    
+    // Bounds on log-volatility
+    float vol_min = state.vol_mean - 3.0
+    float vol_max = state.vol_mean + 3.0
+    state.x3 := clamp(state.x3, vol_min, vol_max)
+    
+    // Covariance update: P = (I - K*H) * P_pred
+    float IKH11 = 1.0 - K1, IKH12 = 0.0, IKH13 = 0.0
+    float IKH21 = -K2, IKH22 = 1.0, IKH23 = 0.0
+    float IKH31 = -K3, IKH32 = 0.0, IKH33 = 1.0
+    
+    state.P11 := safe_cov(IKH11*P11_pred + IKH12*P12_pred + IKH13*P13_pred, Q11*0.01)
+    state.P12 := IKH11*P12_pred + IKH12*P22_pred + IKH13*P23_pred
+    state.P13 := IKH11*P13_pred + IKH12*P23_pred + IKH13*P33_pred
+    state.P22 := safe_cov(IKH21*P12_pred + IKH22*P22_pred + IKH23*P23_pred, Q22*0.01)
+    state.P23 := IKH21*P13_pred + IKH22*P23_pred + IKH23*P33_pred
+    state.P33 := safe_cov(IKH31*P13_pred + IKH32*P23_pred + IKH33*P33_pred, Q33*0.01)
+    
+    // ═══════════════════════════════════════════════════════════════
+    // GARCH-LIKE VOLATILITY INNOVATION UPDATE
+    // ═══════════════════════════════════════════════════════════════
+    float innov_sq = innov * innov
+    float expected_innov_sq = S
+    float innov_ratio = innov_sq / math.max(expected_innov_sq, 1e-10)
+    float vol_innovation = 0.1 * math.log(math.max(innov_ratio, 0.01))
+    state.x3 := clamp(state.x3 + 0.05 * vol_innovation, vol_min, vol_max)
+    
+    // Update raw cumulative CVD
+    state.cumCVD := new_cvd
+    
+    state
+
+// ==================== PROCESSING FUNCTION WITH 3-STATE EKF ====================
+processIntrabarsWithEKF(
+     array<float> aOpen, array<float> aHigh, array<float> aLow, array<float> aClose, array<float> aVolume,
+     float _expDecay, float _priceFollowThreshold, float _minCVDThreshold,
+     float _vel_decay, float _vol_persist, float _vol_of_vol, 
+     float _q_price_mult, float _q_vel_mult, float _r_mult, float _velocityThreshold,
+     float _prevAvgPlusCVD, float _prevAvgMinusCVD,
+     float _lastKnownClose, int _lastKnownDirection, string _flatMethod,
+     // PERSISTENT EKF STATE
+     EKFState _ekfState,
+     int _persistPrevState, bool _persistInState,
+     float _persistStateStartCVD, float _persistStateStartPrice) =>
+    
+    int arrSize = array.size(aClose)
+    
+    // Copy EKF state for modification
+    EKFState ekf = _ekfState
+    
+    // Initialize state tracking FROM PERSISTENT VALUES
+    int prevState = _persistPrevState
+    bool inState = _persistInState
+    float stateStartCVD = _persistStateStartCVD
+    float stateStartPrice = _persistStateStartPrice
+    
+    // Benchmark tracking
+    float avgPricePerPlusCVD = _prevAvgPlusCVD
+    float avgPricePerMinusCVD = _prevAvgMinusCVD
+    int plusSamples = 0
+    int minusSamples = 0
+    
+    // Event counters FOR THIS BAR ONLY
+    int barConfirmedBullish = 0
+    int barConfirmedBearish = 0
+    int barAbsorption = 0
+    int barDistribution = 0
+    int barStateChanges = 0
+    
+    // Track the last close for returning
+    float lastClose = _lastKnownClose
+    int lastDirection = _lastKnownDirection
+    
+    // Running CVD for this processing batch
+    float runningCVD = ekf.cumCVD
+    
+    if arrSize > 0
+        float prevC = _lastKnownClose
+        
+        for i = 0 to arrSize - 1
+            float h = array.get(aHigh, i)
+            float l = array.get(aLow, i)
+            float c = array.get(aClose, i)
+            float o = array.get(aOpen, i)
+            float v = array.get(aVolume, i)
+            
+            // ========== VOLUME ATTRIBUTION ==========
+            float buyVol = 0.0
+            float sellVol = 0.0
+            float priceChange = 0.0
+            
+            if na(prevC)
+                // First bar ever - split 50/50
+                buyVol := v * 0.5
+                sellVol := v * 0.5
+                priceChange := 0.0
+            else if c > prevC
+                // Price went up
+                if _flatMethod == "High-Low Distribution" and (h - l) > 0
+                    float ratio = (c - l) / (h - l)
+                    buyVol := v * ratio
+                    sellVol := v * (1 - ratio)
+                else
+                    buyVol := v
+                    sellVol := 0.0
+                priceChange := c - prevC
+                lastDirection := 1
+            else if c < prevC
+                // Price went down
+                if _flatMethod == "High-Low Distribution" and (h - l) > 0
+                    float ratio = (c - l) / (h - l)
+                    buyVol := v * ratio
+                    sellVol := v * (1 - ratio)
+                else
+                    buyVol := 0.0
+                    sellVol := v
+                priceChange := c - prevC
+                lastDirection := -1
+            else
+                // Price unchanged (c == prevC)
+                priceChange := 0.0
+                
+                if _flatMethod == "High-Low Distribution" and (h - l) > 0
+                    float ratio = (c - l) / (h - l)
+                    buyVol := v * ratio
+                    sellVol := v * (1 - ratio)
+                else if _flatMethod == "Previous Tick Direction" and lastDirection != 0
+                    if lastDirection == 1
+                        buyVol := v
+                        sellVol := 0.0
+                    else
+                        buyVol := 0.0
+                        sellVol := v
+                else
+                    buyVol := v * 0.5
+                    sellVol := v * 0.5
+            
+            float barDelta = buyVol - sellVol
+            
+            prevC := c
+            lastClose := c
+            
+            // Update benchmark from individual intrabars
+            if barDelta > 0 and barDelta > 100
+                float thisPricePerCVD = (priceChange / barDelta) * 1000
+                if na(avgPricePerPlusCVD)
+                    avgPricePerPlusCVD := thisPricePerCVD
+                else
+                    avgPricePerPlusCVD := avgPricePerPlusCVD * _expDecay + thisPricePerCVD * (1 - _expDecay)
+                plusSamples += 1
+            else if barDelta < 0 and math.abs(barDelta) > 100
+                float thisPricePerCVD = (priceChange / barDelta) * 1000
+                if na(avgPricePerMinusCVD)
+                    avgPricePerMinusCVD := thisPricePerCVD
+                else
+                    avgPricePerMinusCVD := avgPricePerMinusCVD * _expDecay + thisPricePerCVD * (1 - _expDecay)
+                minusSamples += 1
+            
+            // Update running CVD
+            runningCVD += barDelta
+            
+            // ═══════════════════════════════════════════════════════════════
+            // 3-STATE EKF UPDATE
+            // ═══════════════════════════════════════════════════════════════
+            ekf := ekf_update_3state(ekf, runningCVD, _vel_decay, _vol_persist, _vol_of_vol, _q_price_mult, _q_vel_mult, _r_mult)
+            
+            // Get velocity from EKF
+            float velocity = ekf.x2
+            
+            // Determine current state based on EKF velocity
+            int currentState = velocity > _velocityThreshold ? 1 : velocity < -_velocityThreshold ? -1 : 0
+            
+            // Detect state changes
+            bool exitingBullish = prevState == 1 and currentState != 1
+            bool exitingBearish = prevState == -1 and currentState != -1
+            bool enteringBullish = currentState == 1 and prevState != 1
+            bool enteringBearish = currentState == -1 and prevState != -1
+            
+            // Process state exits
+            if exitingBullish and inState
+                float cvdChange = runningCVD - stateStartCVD
+                float statePriceChange = c - stateStartPrice
+                barStateChanges += 1
+                
+                if not na(avgPricePerPlusCVD) and cvdChange > _minCVDThreshold
+                    float expectedPrice = (cvdChange / 1000) * avgPricePerPlusCVD
+                    float followRatio = math.abs(expectedPrice) > 0.001 ? (statePriceChange / expectedPrice) * 100 : 100
+                    
+                    if followRatio >= _priceFollowThreshold
+                        barConfirmedBullish += 1
+                    else
+                        barDistribution += 1
+                else if cvdChange <= 0
+                    barDistribution += 1
+                
+                inState := false
+            
+            if exitingBearish and inState
+                float cvdChange = runningCVD - stateStartCVD
+                float statePriceChange = c - stateStartPrice
+                barStateChanges += 1
+                
+                if not na(avgPricePerMinusCVD) and cvdChange < -_minCVDThreshold
+                    float expectedPrice = (cvdChange / 1000) * avgPricePerMinusCVD
+                    float followRatio = math.abs(expectedPrice) > 0.001 ? (statePriceChange / expectedPrice) * 100 : 100
+                    
+                    if followRatio >= _priceFollowThreshold
+                        barConfirmedBearish += 1
+                    else
+                        barAbsorption += 1
+                else if cvdChange >= 0
+                    barAbsorption += 1
+                
+                inState := false
+            
+            // Process state entries
+            if (enteringBullish or enteringBearish) and not inState
+                stateStartCVD := runningCVD
+                stateStartPrice := c
+                inState := true
+            
+            prevState := currentState
+    
+    // Return all values
+    [ekf, prevState, inState, stateStartCVD, stateStartPrice,
+     barConfirmedBullish, barConfirmedBearish, barAbsorption, barDistribution, barStateChanges,
+     avgPricePerPlusCVD, avgPricePerMinusCVD, plusSamples, minusSamples,
+     lastClose, lastDirection]
+
+// ==================== PERSISTENT STATE VARIABLES ====================
+
+// ===== 3-STATE EKF (Must persist across session!) =====
+var EKFState persistEKF = na
+
+// ===== STATE TRACKING (Must persist!) =====
+var int persistKalmanState = 0
+var bool persistInState = false
+var float persistStateStartCVD = 0.0
+var float persistStateStartPrice = 0.0
+
+// ===== BENCHMARK STATE =====
+var float persistAvgPlusCVD = na
+var float persistAvgMinusCVD = na
+var int totalPlusSamples = 0
+var int totalMinusSamples = 0
+
+// ===== CLOSE-TO-CLOSE TRACKING =====
+var float persistLastClose = na
+var int persistLastDirection = 0
+
+// ===== SESSION EVENT COUNTERS =====
+var int confirmedSessionBullish = 0
+var int confirmedSessionBearish = 0
+var int confirmedSessionAbsorption = 0
+var int confirmedSessionDistribution = 0
+var int confirmedSessionStateChanges = 0
+
+// ===== HISTORICAL COUNTERS =====
+var int ydayConfirmedBullish = 0
+var int ydayConfirmedBearish = 0
+var int ydayAbsorption = 0
+var int ydayDistribution = 0
+
+var int dbConfirmedBullish = 0
+var int dbConfirmedBearish = 0
+var int dbAbsorption = 0
+var int dbDistribution = 0
+
+var int currentDay = 0
+
+// ==================== DAY CHANGE DETECTION ====================
+int today = dayofweek + dayofmonth * 10 + month * 1000 + year * 100000
+bool isNewDay = today != currentDay and currentDay != 0
+
+if isNewDay
+    // Shift history
+    dbConfirmedBullish := ydayConfirmedBullish
+    dbConfirmedBearish := ydayConfirmedBearish
+    dbAbsorption := ydayAbsorption
+    dbDistribution := ydayDistribution
+    
+    ydayConfirmedBullish := confirmedSessionBullish
+    ydayConfirmedBearish := confirmedSessionBearish
+    ydayAbsorption := confirmedSessionAbsorption
+    ydayDistribution := confirmedSessionDistribution
+    
+    // Reset session counters
+    confirmedSessionBullish := 0
+    confirmedSessionBearish := 0
+    confirmedSessionAbsorption := 0
+    confirmedSessionDistribution := 0
+    confirmedSessionStateChanges := 0
+    
+    // Reset EKF state for new session
+    persistEKF := na
+    persistKalmanState := 0
+    persistInState := false
+    persistStateStartCVD := 0.0
+    persistStateStartPrice := 0.0
+    
+    persistLastClose := na
+    persistLastDirection := 0
+
+if today != currentDay
+    currentDay := today
+
+// ==================== INITIALIZE EKF IF NEEDED ====================
+float baseATR = ta.atr(20)
+float cvdVolatility = nz(baseATR * 1000, 10000.0)  // Scale ATR to CVD magnitude
+
+if na(persistEKF)
+    persistEKF := init_ekf_state(0.0, cvdVolatility)
+
+// ==================== PROCESS TODAY'S INTRABARS ====================
+[newEKF, newKalmanState, newInState, newStateStartCVD, newStateStartPrice, 
+ barConfBull, barConfBear, barAbsorp, barDistrib, barStateChg,
+ newAvgPlus, newAvgMinus, newPlusSamples, newMinusSamples,
+ newLastClose, newLastDirection] = processIntrabarsWithEKF(
+     intraOpen, intraHigh, intraLow, intraClose, intraVolume,
+     expDecay, priceFollowThreshold, minCVDThreshold,
+     vel_decay, vol_persist, vol_of_vol, q_price_mult, q_vel_mult, r_mult, velocityThreshold,
+     persistAvgPlusCVD, persistAvgMinusCVD,
+     persistLastClose, persistLastDirection, flatTickMethod,
+     persistEKF,
+     persistKalmanState, persistInState, persistStateStartCVD, persistStateStartPrice)
+
+// ==================== UPDATE PERSISTENT STATE ====================
+persistEKF := newEKF
+persistKalmanState := newKalmanState
+persistInState := newInState
+persistStateStartCVD := newStateStartCVD
+persistStateStartPrice := newStateStartPrice
+
+persistAvgPlusCVD := newAvgPlus
+persistAvgMinusCVD := newAvgMinus
+totalPlusSamples += newPlusSamples
+totalMinusSamples += newMinusSamples
+
+if not na(newLastClose)
+    persistLastClose := newLastClose
+if newLastDirection != 0
+    persistLastDirection := newLastDirection
+
+// ==================== EVENT ACCUMULATION ====================
+int todayConfirmedBullish = confirmedSessionBullish + barConfBull
+int todayConfirmedBearish = confirmedSessionBearish + barConfBear
+int todayAbsorption = confirmedSessionAbsorption + barAbsorp
+int todayDistribution = confirmedSessionDistribution + barDistrib
+int todayStateChanges = confirmedSessionStateChanges + barStateChg
+
+if barstate.isconfirmed
+    confirmedSessionBullish += barConfBull
+    confirmedSessionBearish += barConfBear
+    confirmedSessionAbsorption += barAbsorp
+    confirmedSessionDistribution += barDistrib
+    confirmedSessionStateChanges += barStateChg
+
+// ==================== EXTRACT EKF VALUES ====================
+float ekfPosition = not na(newEKF) ? newEKF.x1 : 0.0
+float ekfVelocity = not na(newEKF) ? newEKF.x2 : 0.0
+float ekfLogVol = not na(newEKF) ? newEKF.x3 : 0.0
+float ekfVolatility = not na(newEKF) ? math.exp(newEKF.x3) : 0.0
+float ekfCumCVD = not na(newEKF) ? newEKF.cumCVD : 0.0
+
+// Confidence from covariance (sqrt of position variance)
+float ekfConfidence = not na(newEKF) ? math.sqrt(math.max(newEKF.P11, 0)) : 0.0
+
+// Volatility regime
+float volMean = not na(newEKF) ? newEKF.vol_mean : 0.0
+float volRatio = ekfVolatility / math.exp(volMean)
+bool highVolRegime = volRatio > 1.2
+
+// ==================== CURRENT STATE CALCULATIONS ====================
+float currentCVDChange = ekfCumCVD - newStateStartCVD
+float currentPriceChange = close - newStateStartPrice
+
+float currentExpected = 0.0
+string currentProjection = "N/A"
+
+if newKalmanState == 1 and not na(persistAvgPlusCVD) and newInState
+    if currentCVDChange > 0
+        currentExpected := (currentCVDChange / 1000) * persistAvgPlusCVD
+        float ratio = math.abs(currentExpected) > 0.001 ? (currentPriceChange / currentExpected) * 100 : 100
+        currentProjection := ratio >= priceFollowThreshold ? "→ Confirmed ↑" : "→ Distribution Risk"
+    else
+        currentProjection := "→ CVD Diverging ↓"
+else if newKalmanState == -1 and not na(persistAvgMinusCVD) and newInState
+    if currentCVDChange < 0
+        currentExpected := (currentCVDChange / 1000) * persistAvgMinusCVD
+        float ratio = math.abs(currentExpected) > 0.001 ? (currentPriceChange / currentExpected) * 100 : 100
+        currentProjection := ratio >= priceFollowThreshold ? "→ Confirmed ↓" : "→ Absorption Forming"
+    else
+        currentProjection := "→ CVD Diverging ↑"
+else if newKalmanState == 0
+    currentProjection := "Neutral State"
+else
+    currentProjection := "Building..."
+
+// ==================== AGGREGATIONS ====================
+int totalConfBullish = todayConfirmedBullish + ydayConfirmedBullish + dbConfirmedBullish
+int totalConfBearish = todayConfirmedBearish + ydayConfirmedBearish + dbConfirmedBearish
+int totalAbsorption = todayAbsorption + ydayAbsorption + dbAbsorption
+int totalDistribution = todayDistribution + ydayDistribution + dbDistribution
+
+int todayConfirmedNet = todayConfirmedBullish - todayConfirmedBearish
+int todayHiddenNet = todayAbsorption - todayDistribution
+
+int ydayConfirmedNet = ydayConfirmedBullish - ydayConfirmedBearish
+int ydayHiddenNet = ydayAbsorption - ydayDistribution
+
+int dbConfirmedNet = dbConfirmedBullish - dbConfirmedBearish
+int dbHiddenNet = dbAbsorption - dbDistribution
+
+int totalConfirmedNet = totalConfBullish - totalConfBearish
+int totalHiddenNet = totalAbsorption - totalDistribution
+
+float easeRatio = (not na(persistAvgPlusCVD) and not na(persistAvgMinusCVD) and math.abs(persistAvgMinusCVD) > 0.0001) ? persistAvgPlusCVD / persistAvgMinusCVD : na
+
+// ==================== DASHBOARD ====================
+color buyColor = color.new(#00E676, 0)
+color sellColor = color.new(#FF5252, 0)
+color neutralColor = color.new(#787B86, 50)
+color absorptionColor = color.new(#00BCD4, 0)
+color distributionColor = color.new(#FF9800, 0)
+color headerColor = color.new(#58a6ff, 0)
+color volColor = color.new(#9c27b0, 0)
+
+var string tablePos = switch dashboardPosition
+    "Top Right" => position.top_right
+    "Top Left" => position.top_left
+    "Bottom Right" => position.bottom_right
+    "Bottom Left" => position.bottom_left
+    => position.top_right
+
+var table dash = table.new(tablePos, 7, 32, bgcolor=color.new(#0d1117, 5), border_width=1, border_color=color.new(#30363d, 0), frame_width=2, frame_color=color.new(#58a6ff, 50))
+
+if barstate.islast
+    int row = 0
+    
+    // === HEADER ===
+    table.cell(dash, 0, row, "📊 3-STATE EKF ABS/DIST TRACKER", text_color=headerColor, text_size=size.normal, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 0, row, 6, row)
+    row += 1
+    
+    // === EKF STATE INDICATOR ===
+    string ekfStatus = "✓ 3-State EKF: Price + Velocity + Volatility"
+    table.cell(dash, 0, row, ekfStatus, text_color=color.new(#3fb950, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 0, row, 6, row)
+    row += 1
+    
+    // === FLAT TICK METHOD ===
+    string flatMethod = flatTickMethod == "Previous Tick Direction" ? "Flat: Prev Dir" : flatTickMethod == "High-Low Distribution" ? "Flat: H-L Dist" : "Flat: 50/50"
+    string lastDirText = persistLastDirection == 1 ? "↑" : persistLastDirection == -1 ? "↓" : "-"
+    color lastDirColor = persistLastDirection == 1 ? buyColor : persistLastDirection == -1 ? sellColor : neutralColor
+    table.cell(dash, 0, row, flatMethod, text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 0, row, 3, row)
+    table.cell(dash, 4, row, "Last Dir: " + lastDirText, text_color=lastDirColor, text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 4, row, 6, row)
+    row += 1
+    
+    // === 3-STATE EKF DETAILS ===
+    table.cell(dash, 0, row, "🔬 EKF STATE VECTOR", text_color=headerColor, text_size=size.small, bgcolor=color.new(#21262d, 0))
+    table.merge_cells(dash, 0, row, 6, row)
+    row += 1
+    
+    // Position (x1)
+    table.cell(dash, 0, row, "Position (x₁):", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 0, row, 2, row)
+    string posText = str.tostring(ekfPosition/1000, "#.##") + "K"
+    color posColor = ekfPosition > 0 ? buyColor : ekfPosition < 0 ? sellColor : neutralColor
+    table.cell(dash, 3, row, posText, text_color=posColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 3, row, 4, row)
+    table.cell(dash, 5, row, "±" + str.tostring(ekfConfidence/1000, "#.#") + "K", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 5, row, 6, row)
+    row += 1
+    
+    // Velocity (x2)
+    table.cell(dash, 0, row, "Velocity (x₂):", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 0, row, 2, row)
+    string velText = str.tostring(ekfVelocity, "#.##")
+    color velColor = ekfVelocity > velocityThreshold ? buyColor : ekfVelocity < -velocityThreshold ? sellColor : neutralColor
+    table.cell(dash, 3, row, velText, text_color=velColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 3, row, 4, row)
+    string velState = ekfVelocity > velocityThreshold ? "BULLISH" : ekfVelocity < -velocityThreshold ? "BEARISH" : "NEUTRAL"
+    table.cell(dash, 5, row, velState, text_color=velColor, text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 5, row, 6, row)
+    row += 1
+    
+    // Volatility (x3)
+    table.cell(dash, 0, row, "Volatility (x₃):", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 0, row, 2, row)
+    string volText = str.tostring(ekfVolatility, "#.#")
+    color volDisplayColor = highVolRegime ? color.new(#ff9800, 0) : volColor
+    table.cell(dash, 3, row, volText, text_color=volDisplayColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 3, row, 4, row)
+    string volState = highVolRegime ? "HIGH VOL" : "NORMAL"
+    table.cell(dash, 5, row, volState, text_color=volDisplayColor, text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 5, row, 6, row)
+    row += 1
+    
+    // Separator
+    table.cell(dash, 0, row, "", bgcolor=color.new(#30363d, 50))
+    table.merge_cells(dash, 0, row, 6, row)
+    row += 1
+    
+    // === EASE OF MOVEMENT ===
+    table.cell(dash, 0, row, "📐 EASE OF MOVEMENT (Wyckoff)", text_color=headerColor, text_size=size.small, bgcolor=color.new(#21262d, 0))
+    table.merge_cells(dash, 0, row, 6, row)
+    row += 1
+    
+    table.cell(dash, 0, row, "↑ Price / +1K CVD:", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 0, row, 2, row)
+    string plusCVDText = na(persistAvgPlusCVD) ? "Building..." : str.tostring(persistAvgPlusCVD, "#.####") + " pts"
+    color plusCVDColor = na(persistAvgPlusCVD) ? neutralColor : (persistAvgPlusCVD >= 0 ? buyColor : sellColor)
+    table.cell(dash, 3, row, plusCVDText, text_color=plusCVDColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 3, row, 4, row)
+    table.cell(dash, 5, row, "n=" + str.tostring(totalPlusSamples), text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 5, row, 6, row)
+    row += 1
+    
+    table.cell(dash, 0, row, "↓ Price / -1K CVD:", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 0, row, 2, row)
+    string minusCVDText = na(persistAvgMinusCVD) ? "Building..." : str.tostring(persistAvgMinusCVD, "#.####") + " pts"
+    color minusCVDColor = na(persistAvgMinusCVD) ? neutralColor : sellColor
+    table.cell(dash, 3, row, minusCVDText, text_color=minusCVDColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 3, row, 4, row)
+    table.cell(dash, 5, row, "n=" + str.tostring(totalMinusSamples), text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 5, row, 6, row)
+    row += 1
+    
+    table.cell(dash, 0, row, "Ease Ratio:", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 0, row, 2, row)
+    string easeText = na(easeRatio) ? "N/A" : str.tostring(easeRatio, "#.##")
+    string easeDirection = na(easeRatio) ? "" : (easeRatio > 1.1 ? " → Easier UP" : easeRatio < 0.9 ? " → Easier DOWN" : " → Balanced")
+    color easeColor = na(easeRatio) ? neutralColor : (easeRatio > 1.1 ? buyColor : easeRatio < 0.9 ? sellColor : neutralColor)
+    table.cell(dash, 3, row, easeText + easeDirection, text_color=easeColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 3, row, 6, row)
+    row += 1
+    
+    // Separator
+    table.cell(dash, 0, row, "", bgcolor=color.new(#30363d, 50))
+    table.merge_cells(dash, 0, row, 6, row)
+    row += 1
+    
+    // === SESSION CVD STATE ===
+    table.cell(dash, 0, row, "📈 SESSION CVD STATE", text_color=headerColor, text_size=size.small, bgcolor=color.new(#21262d, 0))
+    table.merge_cells(dash, 0, row, 6, row)
+    row += 1
+    
+    int intrabarCount = array.size(intraClose)
+    string sessionCVDText = str.tostring(ekfCumCVD/1000, "#.##") + "K"
+    color sessionCVDColor = ekfCumCVD > 0 ? buyColor : ekfCumCVD < 0 ? sellColor : neutralColor
+    
+    table.cell(dash, 0, row, "Raw CVD:", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.cell(dash, 1, row, sessionCVDText, text_color=sessionCVDColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 1, row, 2, row)
+    table.cell(dash, 3, row, "Filtered: " + str.tostring(ekfPosition/1000, "#.#") + "K", text_color=ekfPosition > 0 ? buyColor : sellColor, text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 3, row, 4, row)
+    table.cell(dash, 5, row, str.tostring(intrabarCount) + " bars", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 5, row, 6, row)
+    row += 1
+    
+    table.cell(dash, 0, row, "This Bar:", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.cell(dash, 1, row, "Events: +" + str.tostring(barConfBull) + "/-" + str.tostring(barConfBear), text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 1, row, 3, row)
+    table.cell(dash, 4, row, "Abs/Dist: " + str.tostring(barAbsorp) + "/" + str.tostring(barDistrib), text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 4, row, 6, row)
+    row += 1
+    
+    // Separator
+    table.cell(dash, 0, row, "", bgcolor=color.new(#30363d, 50))
+    table.merge_cells(dash, 0, row, 6, row)
+    row += 1
+    
+    // === EVENT TABLE HEADER ===
+    table.cell(dash, 0, row, "DAY", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#21262d, 0))
+    table.cell(dash, 1, row, "CONF↑", text_color=buyColor, text_size=size.tiny, bgcolor=color.new(#21262d, 0))
+    table.cell(dash, 2, row, "CONF↓", text_color=sellColor, text_size=size.tiny, bgcolor=color.new(#21262d, 0))
+    table.cell(dash, 3, row, "ABSORB", text_color=absorptionColor, text_size=size.tiny, bgcolor=color.new(#21262d, 0))
+    table.cell(dash, 4, row, "DISTRIB", text_color=distributionColor, text_size=size.tiny, bgcolor=color.new(#21262d, 0))
+    table.cell(dash, 5, row, "C.NET", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#21262d, 0))
+    table.cell(dash, 6, row, "H.NET", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#21262d, 0))
+    row += 1
+    
+    // TODAY
+    color todayCNetColor = todayConfirmedNet > 0 ? buyColor : todayConfirmedNet < 0 ? sellColor : neutralColor
+    color todayHNetColor = todayHiddenNet > 0 ? absorptionColor : todayHiddenNet < 0 ? distributionColor : neutralColor
+    
+    table.cell(dash, 0, row, "TODAY", text_color=color.new(#f0f6fc, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.cell(dash, 1, row, str.tostring(todayConfirmedBullish), text_color=buyColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.cell(dash, 2, row, str.tostring(todayConfirmedBearish), text_color=sellColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.cell(dash, 3, row, str.tostring(todayAbsorption), text_color=absorptionColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.cell(dash, 4, row, str.tostring(todayDistribution), text_color=distributionColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.cell(dash, 5, row, (todayConfirmedNet >= 0 ? "+" : "") + str.tostring(todayConfirmedNet), text_color=todayCNetColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.cell(dash, 6, row, (todayHiddenNet >= 0 ? "+" : "") + str.tostring(todayHiddenNet), text_color=todayHNetColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    row += 1
+    
+    // YESTERDAY
+    color ydayCNetColor = ydayConfirmedNet > 0 ? buyColor : ydayConfirmedNet < 0 ? sellColor : neutralColor
+    color ydayHNetColor = ydayHiddenNet > 0 ? absorptionColor : ydayHiddenNet < 0 ? distributionColor : neutralColor
+    
+    table.cell(dash, 0, row, "YDAY", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#0d1117, 0))
+    table.cell(dash, 1, row, str.tostring(ydayConfirmedBullish), text_color=buyColor, text_size=size.small, bgcolor=color.new(#0d1117, 0))
+    table.cell(dash, 2, row, str.tostring(ydayConfirmedBearish), text_color=sellColor, text_size=size.small, bgcolor=color.new(#0d1117, 0))
+    table.cell(dash, 3, row, str.tostring(ydayAbsorption), text_color=absorptionColor, text_size=size.small, bgcolor=color.new(#0d1117, 0))
+    table.cell(dash, 4, row, str.tostring(ydayDistribution), text_color=distributionColor, text_size=size.small, bgcolor=color.new(#0d1117, 0))
+    table.cell(dash, 5, row, (ydayConfirmedNet >= 0 ? "+" : "") + str.tostring(ydayConfirmedNet), text_color=ydayCNetColor, text_size=size.small, bgcolor=color.new(#0d1117, 0))
+    table.cell(dash, 6, row, (ydayHiddenNet >= 0 ? "+" : "") + str.tostring(ydayHiddenNet), text_color=ydayHNetColor, text_size=size.small, bgcolor=color.new(#0d1117, 0))
+    row += 1
+    
+    // DAY BEFORE
+    color dbCNetColor = dbConfirmedNet > 0 ? buyColor : dbConfirmedNet < 0 ? sellColor : neutralColor
+    color dbHNetColor = dbHiddenNet > 0 ? absorptionColor : dbHiddenNet < 0 ? distributionColor : neutralColor
+    
+    table.cell(dash, 0, row, "D-2", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.cell(dash, 1, row, str.tostring(dbConfirmedBullish), text_color=buyColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.cell(dash, 2, row, str.tostring(dbConfirmedBearish), text_color=sellColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.cell(dash, 3, row, str.tostring(dbAbsorption), text_color=absorptionColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.cell(dash, 4, row, str.tostring(dbDistribution), text_color=distributionColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.cell(dash, 5, row, (dbConfirmedNet >= 0 ? "+" : "") + str.tostring(dbConfirmedNet), text_color=dbCNetColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.cell(dash, 6, row, (dbHiddenNet >= 0 ? "+" : "") + str.tostring(dbHiddenNet), text_color=dbHNetColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    row += 1
+    
+    // 3-DAY TOTAL
+    color totalCNetColor = totalConfirmedNet > 0 ? buyColor : totalConfirmedNet < 0 ? sellColor : neutralColor
+    color totalHNetColor = totalHiddenNet > 0 ? absorptionColor : totalHiddenNet < 0 ? distributionColor : neutralColor
+    
+    table.cell(dash, 0, row, "3-DAY", text_color=color.new(#f0f6fc, 0), text_size=size.tiny, bgcolor=color.new(#21262d, 0))
+    table.cell(dash, 1, row, str.tostring(totalConfBullish), text_color=buyColor, text_size=size.small, bgcolor=color.new(#21262d, 0))
+    table.cell(dash, 2, row, str.tostring(totalConfBearish), text_color=sellColor, text_size=size.small, bgcolor=color.new(#21262d, 0))
+    table.cell(dash, 3, row, str.tostring(totalAbsorption), text_color=absorptionColor, text_size=size.small, bgcolor=color.new(#21262d, 0))
+    table.cell(dash, 4, row, str.tostring(totalDistribution), text_color=distributionColor, text_size=size.small, bgcolor=color.new(#21262d, 0))
+    table.cell(dash, 5, row, (totalConfirmedNet >= 0 ? "+" : "") + str.tostring(totalConfirmedNet), text_color=totalCNetColor, text_size=size.small, bgcolor=color.new(#21262d, 0))
+    table.cell(dash, 6, row, (totalHiddenNet >= 0 ? "+" : "") + str.tostring(totalHiddenNet), text_color=totalHNetColor, text_size=size.small, bgcolor=color.new(#21262d, 0))
+    row += 1
+    
+    // Separator
+    table.cell(dash, 0, row, "", bgcolor=color.new(#30363d, 50))
+    table.merge_cells(dash, 0, row, 6, row)
+    row += 1
+    
+    // === BIAS SUMMARY ===
+    table.cell(dash, 0, row, "📊 BIAS SUMMARY", text_color=headerColor, text_size=size.small, bgcolor=color.new(#21262d, 0))
+    table.merge_cells(dash, 0, row, 6, row)
+    row += 1
+    
+    string confTrendText = totalConfirmedNet > 3 ? "BULLISH (+" + str.tostring(totalConfirmedNet) + ")" : totalConfirmedNet < -3 ? "BEARISH (" + str.tostring(totalConfirmedNet) + ")" : totalConfirmedNet > 0 ? "LEAN BULLISH (+" + str.tostring(totalConfirmedNet) + ")" : totalConfirmedNet < 0 ? "LEAN BEARISH (" + str.tostring(totalConfirmedNet) + ")" : "NEUTRAL"
+    color confTrendColor = totalConfirmedNet > 0 ? buyColor : totalConfirmedNet < 0 ? sellColor : neutralColor
+    
+    table.cell(dash, 0, row, "Confirmed:", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 0, row, 1, row)
+    table.cell(dash, 2, row, confTrendText, text_color=confTrendColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 2, row, 6, row)
+    row += 1
+    
+    string hiddenText = totalHiddenNet > 3 ? "ACCUMULATING (+" + str.tostring(totalHiddenNet) + ")" : totalHiddenNet < -3 ? "DISTRIBUTING (" + str.tostring(totalHiddenNet) + ")" : totalHiddenNet > 0 ? "LEAN ACCUM (+" + str.tostring(totalHiddenNet) + ")" : totalHiddenNet < 0 ? "LEAN DISTRIB (" + str.tostring(totalHiddenNet) + ")" : "NEUTRAL"
+    color hiddenColor = totalHiddenNet > 0 ? absorptionColor : totalHiddenNet < 0 ? distributionColor : neutralColor
+    
+    table.cell(dash, 0, row, "Smart Money:", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 0, row, 1, row)
+    table.cell(dash, 2, row, hiddenText, text_color=hiddenColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 2, row, 6, row)
+    row += 1
+    
+    // Separator
+    table.cell(dash, 0, row, "", bgcolor=color.new(#30363d, 50))
+    table.merge_cells(dash, 0, row, 6, row)
+    row += 1
+    
+    // === CURRENT STATE ===
+    table.cell(dash, 0, row, "⚡ CURRENT STATE", text_color=headerColor, text_size=size.small, bgcolor=color.new(#21262d, 0))
+    table.merge_cells(dash, 0, row, 6, row)
+    row += 1
+    
+    string kalmanStateText = newKalmanState == 1 ? "BULLISH" : newKalmanState == -1 ? "BEARISH" : "NEUTRAL"
+    color kalmanStateColor = newKalmanState == 1 ? buyColor : newKalmanState == -1 ? sellColor : neutralColor
+    
+    table.cell(dash, 0, row, "EKF State:", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.cell(dash, 1, row, kalmanStateText, text_color=kalmanStateColor, text_size=size.small, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 1, row, 2, row)
+    table.cell(dash, 3, row, "Vel: " + str.tostring(ekfVelocity, "#.##"), text_color=kalmanStateColor, text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 3, row, 4, row)
+    string volRegimeText = highVolRegime ? "⚠ HIGH VOL" : "Normal Vol"
+    table.cell(dash, 5, row, volRegimeText, text_color=highVolRegime ? color.new(#ff9800, 0) : color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+    table.merge_cells(dash, 5, row, 6, row)
+    row += 1
+    
+    if newInState
+        table.cell(dash, 0, row, "Since:", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+        string cvdChangeText = "CVD " + (currentCVDChange >= 0 ? "+" : "") + str.tostring(currentCVDChange/1000, "#.##") + "K"
+        string priceChangeText = "Price " + (currentPriceChange >= 0 ? "+" : "") + str.tostring(currentPriceChange, "#.##")
+        table.cell(dash, 1, row, cvdChangeText, text_color=currentCVDChange > 0 ? buyColor : currentCVDChange < 0 ? sellColor : neutralColor, text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+        table.merge_cells(dash, 1, row, 3, row)
+        table.cell(dash, 4, row, priceChangeText, text_color=currentPriceChange > 0 ? buyColor : currentPriceChange < 0 ? sellColor : neutralColor, text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+        table.merge_cells(dash, 4, row, 6, row)
+        row += 1
+        
+        table.cell(dash, 0, row, "Expect:", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+        table.cell(dash, 1, row, str.tostring(currentExpected, "#.##") + " pts", text_color=color.new(#8b949e, 0), text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+        table.merge_cells(dash, 1, row, 3, row)
+        
+        color projColor = currentProjection == "→ Confirmed ↑" ? buyColor : currentProjection == "→ Confirmed ↓" ? sellColor : currentProjection == "→ Distribution Risk" ? distributionColor : currentProjection == "→ Absorption Forming" ? absorptionColor : neutralColor
+        table.cell(dash, 4, row, currentProjection, text_color=projColor, text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+        table.merge_cells(dash, 4, row, 6, row)
+    else
+        table.cell(dash, 0, row, "Waiting for state entry...", text_color=neutralColor, text_size=size.tiny, bgcolor=color.new(#161b22, 0))
+        table.merge_cells(dash, 0, row, 6, row)
+
+// ==================== PLOTS FOR VISUALIZATION ====================
+
+// Raw CVD
+plot(ekfCumCVD / 1000, "Raw CVD (K)", color=ekfCumCVD > 0 ? buyColor : sellColor, linewidth=1, style=plot.style_line)
+
+// EKF Filtered Position
+plot(ekfPosition / 1000, "EKF Position (K)", color=color.new(#9c27b0, 0), linewidth=2)
+
+// Confidence bands
+float upperBand = (ekfPosition + ekfConfidence * 2) / 1000
+float lowerBand = (ekfPosition - ekfConfidence * 2) / 1000
+p1 = plot(showConfidenceBand ? upperBand : na, "Upper Confidence", color=color.new(#9c27b0, 70))
+p2 = plot(showConfidenceBand ? lowerBand : na, "Lower Confidence", color=color.new(#9c27b0, 70))
+fill(p1, p2, color=color.new(#9c27b0, 90), title="Confidence Band")
+
+// Zero line
+hline(0, "Zero", color=color.new(#30363d, 50))
+
+// Velocity histogram
+plot(ekfVelocity, "EKF Velocity", color=ekfVelocity > velocityThreshold ? buyColor : ekfVelocity < -velocityThreshold ? sellColor : neutralColor, style=plot.style_histogram, linewidth=3)
+
+// Volatility regime background
+bgcolor(highVolRegime ? color.new(#ff9800, 95) : na, title="High Vol Regime")

@@ -1,0 +1,486 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+//@version=6
+indicator(
+    title           = "Inverse Fair Value Gaps (iFVG)",
+    shorttitle      = "iFVG",
+    overlay         = true,
+    max_boxes_count = 500,
+    max_lines_count = 500
+)
+
+// ============================================================================
+// CONSTANTS & SAFETY LIMITS
+// ============================================================================
+// Cap internal queues and lookback distance so drawings never exceed
+// TradingView's 500-object limit or xloc.bar_index historical buffer limit.
+const int MAX_PENDING_FVGS  = 200
+const int MAX_LOOKBACK_BARS = 4900
+
+const string GRP_DETECT    = "Detection Settings"
+const string GRP_LIFECYCLE = "Lifecycle & Retention"
+const string GRP_DISPLAY   = "Display Settings"
+const string GRP_COLORS    = "Colors"
+
+// ============================================================================
+// USER INPUTS
+// ============================================================================
+// 1. Detection Settings
+bool  useAtrFilter       = input.bool(true,  "Enable ATR Noise Filter",          group = GRP_DETECT, tooltip = "Filters out insignificant micro-gaps smaller than ATR * Multiplier.")
+int   atrLength          = input.int(14,     "ATR Length",                       group = GRP_DETECT, minval = 1)
+float atrMultiplier      = input.float(0.15, "ATR Multiplier",                   group = GRP_DETECT, minval = 0.0, step = 0.05)
+bool  ignoreRespectedFVG = input.bool(true,  "Ignore Meaningfully Respected FVGs", group = GRP_DETECT, tooltip = "Discards a standard FVG ONLY if price taps into it and meaningfully respects it (breaks the pre-touch swing high/low by close, or displaces away by >= ATR * Respect Multiple). Weak bounces / lower highs still allow iFVG formation.")
+float respectAtrMult     = input.float(1.5,  "Meaningful Respect ATR Multiple",   group = GRP_DETECT, minval = 0.5, step = 0.25, tooltip = "Minimum displacement distance (in ATR multiples beyond the gap) to count as a meaningful bounce when the prior swing high/low is far away.")
+int   maxFvgAgeBars      = input.int(35,     "Max FVG Age to Invert (Bars)",      group = GRP_DETECT, minval = 2, maxval = 1000, tooltip = "Maximum number of bars after a standard FVG forms during which it can trigger into an iFVG. Older un-inverted FVGs expire automatically so stale old gaps never trigger.")
+
+// 2. Lifecycle & Retention
+string invalidationMode = input.string("Body Close", "Invalidation Trigger", options = ["Body Close", "Wick"], group = GRP_LIFECYCLE, tooltip = "Body Close: invalidates an iFVG when a candle closes beyond the far side of the zone. Wick: invalidates as soon as price pierces through the far side of the zone.")
+bool   showInvalidated  = input.bool(false, "Show Invalidated iFVGs",              group = GRP_LIFECYCLE, tooltip = "When off (default), any iFVG that price breaks back through is immediately deleted so proven-wrong zones never stay on screen.")
+int    persistBars      = input.int(15,     "Post-Invalidation Retention Bars",    group = GRP_LIFECYCLE, minval = 0, maxval = 500, tooltip = "Only used when 'Show Invalidated iFVGs' is enabled: number of bars a broken iFVG stays visible before cleanup.")
+int    maxVisibleIFVGs  = input.int(20,     "Max Visible iFVGs",                   group = GRP_LIFECYCLE, minval = 1, maxval = 200, tooltip = "Maximum number of active iFVG zones displayed simultaneously.")
+
+// 3. Display Settings
+bool showUninverted = input.bool(false, "Show Un-Inverted FVGs",    group = GRP_DISPLAY, tooltip = "Displays standard FVGs with dotted borders before they invert into iFVGs.")
+bool showEqLine     = input.bool(true,  "Show 50% Equilibrium Line", group = GRP_DISPLAY, tooltip = "Draws a dashed midpoint (50% equilibrium) line inside active iFVG zones.")
+bool extendRight    = input.bool(true,  "Extend Active Zones Right", group = GRP_DISPLAY, tooltip = "Projects active zones rightward across the chart margin until invalidated.")
+bool showZoneText   = input.bool(true,  "Show Zone Text (iFVG)",     group = GRP_DISPLAY, tooltip = "Displays 'iFVG' text directly inside the zone rectangle.")
+
+// 4. Colors
+color bullIfvgColor    = input.color(color.new(#089981, 80), "Bullish iFVG",              group = GRP_COLORS)
+color bearIfvgColor    = input.color(color.new(#f23645, 80), "Bearish iFVG",              group = GRP_COLORS)
+color invalidZoneColor = input.color(color.new(#787b86, 88), "Invalidated / Expired Zone", group = GRP_COLORS)
+color eqLineColor      = input.color(color.new(#9598a1, 35), "50% Equilibrium Line",      group = GRP_COLORS)
+
+// ============================================================================
+// USER-DEFINED TYPE (UDT) & METHODS
+// ============================================================================
+// Represents a Fair Value Gap through its full lifecycle:
+// Standard (un-inverted) FVG -> Active iFVG -> Invalidated (retained) iFVG.
+type Zone
+    bool  isBullish         = true   // Prior to inversion: FVG polarity. After inversion: iFVG polarity.
+    float top               = 0.0    // Upper price boundary of the zone
+    float bottom            = 0.0    // Lower price boundary of the zone
+    float mid               = 0.0    // 50% equilibrium price ((top + bottom) * 0.5)
+    int   leftBar           = 0      // Anchor bar_index of candle [2] of the 3-candle FVG
+    int   createdBar        = 0      // Bar index where the 3-candle FVG completed
+    float extremePrice      = 0.0    // Pre-touch swing high (Bullish FVG) or swing low (Bearish FVG)
+    bool  separatedFromZone = false  // True once price has closed strictly outside the FVG creation edge
+    bool  hasEnteredFVG     = false  // True once a subsequent candle enters/touches the standard FVG
+    bool  isInverted        = false  // True once a full-body close strictly crosses the FVG
+    int   invertedBar       = -1     // Bar index where inversion occurred
+    bool  isInvalidated     = false  // True once an active iFVG suffers a full-body close across it
+    int   invalidatedBar    = -1     // Bar index where invalidation occurred
+    bool  priceOutside      = false  // Tracks whether price closed outside the active iFVG prior to a retest
+    box   zoneBox           = na     // Associated box drawing (if currently rendered)
+    line  midLine           = na     // Associated 50% equilibrium line (if currently rendered)
+
+// Safely deletes all chart drawings owned by a Zone instance.
+method destroy(Zone this) =>
+    if not na(this.zoneBox)
+        box.delete(this.zoneBox)
+        this.zoneBox := box(na)
+    if not na(this.midLine)
+        line.delete(this.midLine)
+        this.midLine := line(na)
+
+// Renders a subtle dotted box for an un-inverted standard FVG when enabled.
+method renderUninverted(Zone this, color baseColor, bool doExtend, bool showTxt) =>
+    int   safeLeft  = math.max(this.leftBar, bar_index - MAX_LOOKBACK_BARS)
+    color fillCol   = color.new(baseColor, 90)
+    color borderCol = color.new(baseColor, 60)
+    this.zoneBox := box.new(
+        left         = safeLeft,
+        top          = this.top,
+        right        = bar_index,
+        bottom       = this.bottom,
+        border_color = borderCol,
+        border_width = 1,
+        border_style = line.style_dotted,
+        extend       = doExtend ? extend.right : extend.none,
+        xloc         = xloc.bar_index,
+        bgcolor      = fillCol,
+        text         = showTxt ? "FVG" : "",
+        text_size    = size.tiny,
+        text_color   = borderCol,
+        text_halign  = text.align_center,
+        text_valign  = text.align_center
+    )
+
+// Keeps box and midpoint line horizontal coordinates aligned to the current bar
+// while respecting TradingView's historical bar_index lookback limit.
+method syncCoordinates(Zone this, bool doExtend) =>
+    int safeLeft = math.max(this.leftBar, bar_index - MAX_LOOKBACK_BARS)
+    if not na(this.zoneBox)
+        box.set_left(this.zoneBox, safeLeft)
+        box.set_right(this.zoneBox, bar_index)
+        box.set_extend(this.zoneBox, doExtend ? extend.right : extend.none)
+    if not na(this.midLine)
+        line.set_x1(this.midLine, safeLeft)
+        line.set_x2(this.midLine, bar_index)
+        line.set_extend(this.midLine, doExtend ? extend.right : extend.none)
+
+// Transitions an un-inverted FVG into an Active iFVG (flipping polarity) and creates/updates visuals.
+method invert(Zone this, bool newBullishPolarity, color activeColor, color midColor, bool drawMid, bool doExtend, bool showTxt) =>
+    this.isBullish    := newBullishPolarity
+    this.isInverted   := true
+    this.invertedBar  := bar_index
+    this.priceOutside := true
+
+    int    safeLeft  = math.max(this.leftBar, bar_index - MAX_LOOKBACK_BARS)
+    color  borderCol = color.new(activeColor, 20)
+    color  txtCol    = color.new(activeColor, 10)
+    string boxLabel  = showTxt ? "iFVG" : ""
+
+    if na(this.zoneBox)
+        this.zoneBox := box.new(
+            left         = safeLeft,
+            top          = this.top,
+            right        = bar_index,
+            bottom       = this.bottom,
+            border_color = borderCol,
+            border_width = 1,
+            border_style = line.style_solid,
+            extend       = doExtend ? extend.right : extend.none,
+            xloc         = xloc.bar_index,
+            bgcolor      = activeColor,
+            text         = boxLabel,
+            text_size    = size.tiny,
+            text_color   = txtCol,
+            text_halign  = text.align_center,
+            text_valign  = text.align_center
+        )
+    else
+        box.set_left(this.zoneBox, safeLeft)
+        box.set_right(this.zoneBox, bar_index)
+        box.set_bgcolor(this.zoneBox, activeColor)
+        box.set_border_color(this.zoneBox, borderCol)
+        box.set_border_width(this.zoneBox, 1)
+        box.set_border_style(this.zoneBox, line.style_solid)
+        box.set_extend(this.zoneBox, doExtend ? extend.right : extend.none)
+        box.set_text(this.zoneBox, boxLabel)
+        box.set_text_size(this.zoneBox, size.tiny)
+        box.set_text_color(this.zoneBox, txtCol)
+        box.set_text_halign(this.zoneBox, text.align_center)
+        box.set_text_valign(this.zoneBox, text.align_center)
+
+    if drawMid
+        if not na(this.midLine)
+            line.delete(this.midLine)
+        this.midLine := line.new(
+            x1     = safeLeft,
+            y1     = this.mid,
+            x2     = bar_index,
+            y2     = this.mid,
+            xloc   = xloc.bar_index,
+            extend = doExtend ? extend.right : extend.none,
+            color  = midColor,
+            style  = line.style_dashed,
+            width  = 1
+        )
+
+// Transitions an Active iFVG into its post-invalidation retention state:
+// stops right-margin extension, removes the live equilibrium line, and dims the box with dashed borders.
+method invalidate(Zone this, color invColor) =>
+    this.isInvalidated  := true
+    this.invalidatedBar := bar_index
+
+    if not na(this.midLine)
+        line.delete(this.midLine)
+        this.midLine := line(na)
+
+    if not na(this.zoneBox)
+        int   safeLeft  = math.max(this.leftBar, bar_index - MAX_LOOKBACK_BARS)
+        color borderCol = color.new(invColor, 45)
+        color txtCol    = color.new(invColor, 35)
+        box.set_left(this.zoneBox, safeLeft)
+        box.set_right(this.zoneBox, bar_index)
+        box.set_bgcolor(this.zoneBox, invColor)
+        box.set_border_color(this.zoneBox, borderCol)
+        box.set_border_style(this.zoneBox, line.style_dashed)
+        box.set_extend(this.zoneBox, extend.none)
+        box.set_text_color(this.zoneBox, txtCol)
+
+// ============================================================================
+// PERSISTENT STATE ARRAYS & GLOBAL CALCULATIONS
+// ============================================================================
+var array<Zone> pendingFVGs  = array.new<Zone>()
+var array<Zone> trackedIFVGs = array.new<Zone>()
+
+// Compute ATR unconditionally on every bar to preserve RMA smoothing consistency.
+float atrValue = ta.atr(atrLength)
+
+// Per-bar strict boolean alert flags (evaluated only on confirmed bar closes).
+bool alertNewBullIFVG    = false
+bool alertNewBearIFVG    = false
+bool alertRetestBullIFVG = false
+bool alertRetestBearIFVG = false
+bool alertBullBroken     = false
+bool alertBearBroken     = false
+
+// ============================================================================
+// CORE NON-REPAINTING STATE MACHINE (CONFIRMED BAR CLOSES ONLY)
+// ============================================================================
+if barstate.isconfirmed
+    // ------------------------------------------------------------------------
+    // STEP 1: Manage existing iFVGs (Invalidation, Retests & Retention Expiry)
+    // Processed BEFORE Step 2 so newly inverted iFVGs are only tested on
+    // subsequent confirmed candles.
+    // ------------------------------------------------------------------------
+    bool useWickInvalidation = invalidationMode == "Wick"
+
+    int i = 0
+    while i < trackedIFVGs.size()
+        Zone z = trackedIFVGs.get(i)
+        bool removed = false
+
+        if not z.isInvalidated
+            if z.isBullish
+                // Active Bullish iFVG (Support): proven wrong when price goes back below bottom
+                bool bullBroken = useWickInvalidation ? (low < z.bottom) : (close < z.bottom)
+                if bullBroken
+                    alertBullBroken := true
+                    if not showInvalidated or persistBars <= 0
+                        z.destroy()
+                        trackedIFVGs.remove(i)
+                        removed := true
+                    else
+                        z.invalidate(invalidZoneColor)
+                else
+                    // Check if price entered the active Bullish iFVG from outside
+                    bool touchedZone = low <= z.top and high >= z.bottom
+                    if touchedZone and z.priceOutside
+                        alertRetestBullIFVG := true
+                    z.priceOutside := close > z.top
+                    z.syncCoordinates(extendRight)
+            else
+                // Active Bearish iFVG (Resistance): proven wrong when price goes back above top
+                bool bearBroken = useWickInvalidation ? (high > z.top) : (close > z.top)
+                if bearBroken
+                    alertBearBroken := true
+                    if not showInvalidated or persistBars <= 0
+                        z.destroy()
+                        trackedIFVGs.remove(i)
+                        removed := true
+                    else
+                        z.invalidate(invalidZoneColor)
+                else
+                    // Check if price entered the active Bearish iFVG from outside
+                    bool touchedZone = high >= z.bottom and low <= z.top
+                    if touchedZone and z.priceOutside
+                        alertRetestBearIFVG := true
+                    z.priceOutside := close < z.bottom
+                    z.syncCoordinates(extendRight)
+        else
+            // Post-Invalidation Retention Period (only active when showInvalidated is enabled)
+            int barsAfterInvalidation = bar_index - z.invalidatedBar
+            if not showInvalidated or barsAfterInvalidation > persistBars
+                z.destroy()
+                trackedIFVGs.remove(i)
+                removed := true
+            else
+                z.syncCoordinates(false)
+
+        if not removed
+            i += 1
+
+    // ------------------------------------------------------------------------
+    // STEP 2: Evaluate Un-Inverted Standard FVGs for Strict Full-Body Inversion
+    // Processed BEFORE Step 3 so newly detected FVGs can only invert on
+    // subsequent confirmed candles.
+    // ------------------------------------------------------------------------
+    int pendingCount = pendingFVGs.size()
+    if pendingCount > 0
+        // Iterate forward while collecting indices or backwards cleanly; iterating
+        // forward via manual index preserves chronological order when multiple FVGs
+        // invert on the same displacement candle.
+        int idx = 0
+        while idx < pendingFVGs.size()
+            Zone fvg = pendingFVGs.get(idx)
+
+            // Expire old un-inverted FVGs beyond maxFvgAgeBars so stale historical gaps never trigger
+            if (bar_index - fvg.createdBar) > maxFvgAgeBars or (bar_index - fvg.leftBar) > MAX_LOOKBACK_BARS
+                fvg.destroy()
+                pendingFVGs.remove(idx)
+            else if fvg.isBullish
+                // Standard Bullish FVG -> inverts into Bearish iFVG ONLY when close < bottom
+                // (and only if it was NOT previously meaningfully respected)
+                if close < fvg.bottom
+                    pendingFVGs.remove(idx)
+                    fvg.invert(false, bearIfvgColor, eqLineColor, showEqLine, extendRight, showZoneText)
+                    trackedIFVGs.push(fvg)
+                    alertNewBearIFVG := true
+                else
+                    // Track highest swing peak achieved prior to the pullback into the Bullish FVG
+                    if not fvg.hasEnteredFVG
+                        fvg.extremePrice := math.max(fvg.extremePrice, high)
+
+                    bool enteredBull = fvg.separatedFromZone ? (low <= fvg.top) : (low < fvg.top)
+                    if enteredBull and (close <= open or bar_index > fvg.createdBar + 1)
+                        fvg.hasEnteredFVG := true
+
+                    // Meaningfully respected ONLY if, after tapping the Bullish FVG, a bullish bounce either:
+                    // (a) closes above the pre-touch swing high (structural continuation), OR
+                    // (b) displaces strongly above the gap by >= ATR * respectAtrMult.
+                    // Weak lower-high bounces inside the range do NOT retire the FVG.
+                    bool brokeSwingHigh = close > fvg.extremePrice
+                    bool strongBullDisp = not na(atrValue) and close >= fvg.top + atrValue * respectAtrMult
+                    bool bullRespected  = fvg.hasEnteredFVG and close > open and (brokeSwingHigh or strongBullDisp)
+
+                    if ignoreRespectedFVG and bullRespected
+                        fvg.destroy()
+                        pendingFVGs.remove(idx)
+                    else
+                        if close > fvg.top
+                            fvg.separatedFromZone := true
+                        if showUninverted
+                            fvg.syncCoordinates(extendRight)
+                        idx += 1
+            else
+                // Standard Bearish FVG -> inverts into Bullish iFVG ONLY when close > top
+                // (and only if it was NOT previously meaningfully respected)
+                if close > fvg.top
+                    pendingFVGs.remove(idx)
+                    fvg.invert(true, bullIfvgColor, eqLineColor, showEqLine, extendRight, showZoneText)
+                    trackedIFVGs.push(fvg)
+                    alertNewBullIFVG := true
+                else
+                    // Track lowest swing trough achieved prior to the pullback into the Bearish FVG
+                    if not fvg.hasEnteredFVG
+                        fvg.extremePrice := math.min(fvg.extremePrice, low)
+
+                    bool enteredBear = fvg.separatedFromZone ? (high >= fvg.bottom) : (high > fvg.bottom)
+                    if enteredBear and (close >= open or bar_index > fvg.createdBar + 1)
+                        fvg.hasEnteredFVG := true
+
+                    // Meaningfully respected ONLY if, after tapping the Bearish FVG, a bearish rejection either:
+                    // (a) closes below the pre-touch swing low (structural continuation), OR
+                    // (b) displaces strongly below the gap by >= ATR * respectAtrMult.
+                    // Weak higher-low reactions inside the range do NOT retire the FVG.
+                    bool brokeSwingLow  = close < fvg.extremePrice
+                    bool strongBearDisp = not na(atrValue) and close <= fvg.bottom - atrValue * respectAtrMult
+                    bool bearRespected  = fvg.hasEnteredFVG and close < open and (brokeSwingLow or strongBearDisp)
+
+                    if ignoreRespectedFVG and bearRespected
+                        fvg.destroy()
+                        pendingFVGs.remove(idx)
+                    else
+                        if close < fvg.bottom
+                            fvg.separatedFromZone := true
+                        if showUninverted
+                            fvg.syncCoordinates(extendRight)
+                        idx += 1
+
+    // Enforce user-configured Max Visible iFVGs limit.
+    // Prefer evicting the oldest already-invalidated zone first so live active iFVGs are preserved.
+    while trackedIFVGs.size() > maxVisibleIFVGs
+        int evictIdx = 0
+        int j = 0
+        while j < trackedIFVGs.size()
+            if trackedIFVGs.get(j).isInvalidated
+                evictIdx := j
+                break
+            j += 1
+        Zone evictedIFVG = trackedIFVGs.remove(evictIdx)
+        evictedIFVG.destroy()
+
+    // ------------------------------------------------------------------------
+    // STEP 3: Detect New Standard 3-Candle FVGs (Filtered by ATR)
+    // ------------------------------------------------------------------------
+    if bar_index >= 2 and not na(high[2]) and not na(low[2])
+        bool  atrReady     = not useAtrFilter or not na(atrValue)
+        float minGapHeight = (useAtrFilter and not na(atrValue)) ? atrValue * atrMultiplier : 0.0
+
+        // Bullish FVG: any 3-candle price gap where low[0] > high[2] (irrespective of candle colors), zone = [high[2], low[0]]
+        bool isBullFvgPattern = low > high[2]
+        if isBullFvgPattern and atrReady
+            float bullBottom = high[2]
+            float bullTop    = low
+            if (bullTop - bullBottom) >= minGapHeight
+                Zone newBullFVG = Zone.new(
+                    isBullish         = true,
+                    top               = bullTop,
+                    bottom            = bullBottom,
+                    mid               = (bullTop + bullBottom) * 0.5,
+                    leftBar           = bar_index - 2,
+                    createdBar        = bar_index,
+                    extremePrice      = high,
+                    separatedFromZone = close > bullTop,
+                    hasEnteredFVG     = false,
+                    isInverted        = false,
+                    invertedBar       = -1,
+                    isInvalidated     = false,
+                    invalidatedBar    = -1,
+                    priceOutside      = false
+                )
+                if showUninverted
+                    newBullFVG.renderUninverted(bullIfvgColor, extendRight, showZoneText)
+                pendingFVGs.push(newBullFVG)
+
+        // Bearish FVG: any 3-candle price gap where high[0] < low[2] (irrespective of candle colors), zone = [high[0], low[2]]
+        bool isBearFvgPattern = high < low[2]
+        if isBearFvgPattern and atrReady
+            float bearBottom = high
+            float bearTop    = low[2]
+            if (bearTop - bearBottom) >= minGapHeight
+                Zone newBearFVG = Zone.new(
+                    isBullish         = false,
+                    top               = bearTop,
+                    bottom            = bearBottom,
+                    mid               = (bearTop + bearBottom) * 0.5,
+                    leftBar           = bar_index - 2,
+                    createdBar        = bar_index,
+                    extremePrice      = low,
+                    separatedFromZone = close < bearBottom,
+                    hasEnteredFVG     = false,
+                    isInverted        = false,
+                    invertedBar       = -1,
+                    isInvalidated     = false,
+                    invalidatedBar    = -1,
+                    priceOutside      = false
+                )
+                if showUninverted
+                    newBearFVG.renderUninverted(bearIfvgColor, extendRight, showZoneText)
+                pendingFVGs.push(newBearFVG)
+
+        // Cap pending un-inverted FVGs queue to prevent unbounded memory/box growth
+        while pendingFVGs.size() > MAX_PENDING_FVGS
+            Zone oldestPending = pendingFVGs.shift()
+            oldestPending.destroy()
+
+// ============================================================================
+// ALERTS (CONFIRMED BAR CLOSES ONLY)
+// ============================================================================
+alertcondition(
+    condition = alertNewBullIFVG,
+    title     = "1. New Bullish iFVG Formed",
+    message   = "{{ticker}} ({{interval}}): New Bullish iFVG confirmed — full candle body closed above Bearish FVG at {{close}}."
+)
+
+alertcondition(
+    condition = alertNewBearIFVG,
+    title     = "2. New Bearish iFVG Formed",
+    message   = "{{ticker}} ({{interval}}): New Bearish iFVG confirmed — full candle body closed below Bullish FVG at {{close}}."
+)
+
+alertcondition(
+    condition = alertRetestBullIFVG,
+    title     = "3. Price Retesting Active Bullish iFVG",
+    message   = "{{ticker}} ({{interval}}): Price entered and retested an active Bullish iFVG support zone (Close: {{close}}, Low: {{low}})."
+)
+
+alertcondition(
+    condition = alertRetestBearIFVG,
+    title     = "4. Price Retesting Active Bearish iFVG",
+    message   = "{{ticker}} ({{interval}}): Price entered and retested an active Bearish iFVG resistance zone (Close: {{close}}, High: {{high}})."
+)
+
+alertcondition(
+    condition = alertBullBroken,
+    title     = "5. Bullish iFVG Invalidated / Broken",
+    message   = "{{ticker}} ({{interval}}): Active Bullish iFVG invalidated — full candle body closed below the zone at {{close}}."
+)
+
+alertcondition(
+    condition = alertBearBroken,
+    title     = "6. Bearish iFVG Invalidated / Broken",
+    message   = "{{ticker}} ({{interval}}): Active Bearish iFVG invalidated — full candle body closed above the zone at {{close}}."
+)

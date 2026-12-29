@@ -1,0 +1,418 @@
+//@version=6
+// ============================================================================
+//              [] ##          PyneSys
+//           [] [] ## ##
+//        [] [] [] ## ## ##
+//     [] [] [] [] ## ## ## ##
+//  [] [] [] [] [] ## ## ## ## ##
+//              || ||
+// ============================================================================
+// FVG + CHoCH Entry Model
+// © 2026 PyneSys LLC. Licensed under MPL-2.0: https://mozilla.org/MPL/2.0/
+//
+// A fair value gap entry model for a 1-minute chart with a 15-minute guide.
+// When price reaches an untouched 15-minute fair value gap, we wait for a
+// change of character on the 1-minute chart in the gap's direction. Then we
+// look for a 1-minute gap left behind by that move, in the discount half of
+// the move, and place a limit order at the middle of the gap. The stop goes
+// below the order block, the last candle against the move. At the first
+// break of structure the stop moves to the entry, and the target is four
+// times the risk. The idea comes from Craig Percoco's video; this code is our
+// own.
+//
+// How we read the rules
+// - Swing points need 2 candles on their right side; a break is a close
+//   beyond the latest unbroken swing point. A break against the trend is a
+//   change of character (CHoCH), a break with it a break of structure (BOS).
+// - A 15-minute gap is a point of interest the first time price touches it.
+//   The CHoCH has to come within 60 one-minute candles of that touch. A gap
+//   is gone once a 15-minute candle closes beyond its far edge.
+// - The move runs from the sweep, the extreme before the CHoCH, to the
+//   furthest price since. The entry gap must sit at or below its 50% level
+//   (longs) and must not have been touched since it formed.
+// - The order block is the last candle that closed against the move, from
+//   10 candles before the sweep up to the gap. The stop is one tick beyond
+//   it, or beyond the sweep when there is no such candle.
+// - An unfilled order is cancelled after 60 candles, or when price reaches
+//   the target without filling it.
+//
+// Our additions (off by default)
+// - Switches that remove one confirmation at a time (the 15-minute gap, the
+//   CHoCH, the discount rule), a stop at the sweep, a target at the next
+//   15-minute gap, and a coin flip mode that gives each order a random
+//   direction at the same price for comparison.
+// - A fee filter: drop a setup when the fees of a losing trade, known from
+//   the entry and the stop before the order goes out, would cost more than
+//   a set part of the risk.
+//
+// Before you test it
+// Use a 1-minute chart; the script builds the 15-minute guide candles
+// from the chart's own candles. Commission and slippage are zero, so markets can be compared
+// before costs. Set your own in Properties before you judge the results; on
+// a 1-minute stop, fees can take a large part of the risk.
+// ============================================================================
+
+// Reading guide: section 1 holds the settings, 2 the 15-minute gaps, 3 the
+// 1-minute structure, 4 the fills and the setups, 5 the orders, 6 the
+// break-even, 7 the chart.
+strategy("FVG + CHoCH Entry Model [PyneSys]", shorttitle="FVGCHoCH", overlay=true,
+     initial_capital=1000000, default_qty_type=strategy.fixed, default_qty_value=1,
+     commission_value=0, slippage=0, pyramiding=0, max_bars_back=1000)
+
+import PyneSys/FVGStructure/1 as fs
+
+// ---------------------------------------------------------------------------
+// 1. Inputs
+// ---------------------------------------------------------------------------
+int pivotLen = input.int(2, "Swing length", minval=1, group="Structure", tooltip="Candles a swing point needs on its right side before it counts.")
+string htf = input.timeframe("15", "Guide timeframe", group="Structure", tooltip="The higher timeframe whose fair value gaps are the points of interest.")
+bool useHtfGap = input.bool(true, "Require a 15-minute gap", group="Confirmations", tooltip="Off: any CHoCH can start a setup, wherever price is.")
+bool useChoch = input.bool(true, "Require a CHoCH", group="Confirmations", tooltip="Off: the touch of a 15-minute gap starts the setup, and the move is measured from the lowest (highest) price since that touch.")
+string discountMode = input.string("Below 50%", "Entry gap position", options=["Below 50%", "61.8% inside the gap", "Anywhere"], group="Confirmations", tooltip="Where the entry gap must sit in the move: in the discount half, at the 61.8% level, or anywhere.")
+int poiBars = input.int(60, "POI window (candles)", minval=1, group="Timing", tooltip="How long after touching a 15-minute gap a CHoCH can still start a setup.")
+int setupBars = input.int(60, "Order window (candles)", minval=1, group="Timing", tooltip="How long a setup may wait for its entry gap and fill.")
+string stopMode = input.string("Order block", "Stop", options=["Order block", "Sweep"], group="Risk", tooltip="Order block: one tick beyond the last candle against the move. Sweep: one tick beyond the extreme before the CHoCH.")
+string targetMode = input.string("1:4", "Target", options=["1:4", "Next 15-minute gap"], group="Risk", tooltip="Next 15-minute gap: the nearest untouched opposite 15-minute gap beyond 4R, or 4R when there is none.")
+float rr = input.float(4.0, "Reward to risk", minval=0.5, step=0.5, group="Risk")
+bool useBreakEven = input.bool(true, "Break-even at the first BOS", group="Risk", tooltip="After the fill, the first close beyond a swing point in the trade's direction moves the stop to the entry.")
+float maxFeeR = input.float(0.0, "Skip if fees exceed (R, 0 = off)", minval=0, step=0.05, group="Fees", tooltip="Before an order goes out, the fees of a losing trade (a maker entry and a taker stop) are known in R. Above 0, setups whose fees would cost more than this part of the risk are skipped.")
+float makerFee = input.float(0.02, "Maker fee (%)", minval=0, step=0.005, group="Fees", tooltip="Used only by the fee filter. Bybit's base rate for perpetuals.")
+float takerFee = input.float(0.055, "Taker fee (%)", minval=0, step=0.005, group="Fees", tooltip="Used only by the fee filter. Bybit's base rate for perpetuals.")
+int coinSeed = input.int(0, "Coin flip seed (0 = off)", minval=0, group="Research", tooltip="Above 0, each order keeps its price, stop and target distance but gets a random direction. Each seed gives a different, repeatable sequence.")
+
+if timeframe.in_seconds() >= timeframe.in_seconds(htf)
+    runtime.error("The guide timeframe must be higher than the chart's.")
+
+// ---------------------------------------------------------------------------
+// 2. The 15-minute gaps
+// ---------------------------------------------------------------------------
+// The 15-minute candles are built here from the chart's own candles: the
+// first candle of a new 15-minute period closes the previous one. Only
+// closed 15-minute candles are used, the last three of them: candle 1 of a
+// gap is the oldest (a), candle 3 the newest (c).
+var float pH = na
+var float pL = na
+var float pC = na
+var float aH = na
+var float aL = na
+var float bH = na
+var float bL = na
+var float cH = na
+var float cL = na
+var float cC = na
+bool htfClosed = false
+if timeframe.change(htf) and not na(pH)
+    aH := bH
+    aL := bL
+    bH := cH
+    bL := cL
+    cH := pH
+    cL := pL
+    cC := pC
+    pH := high
+    pL := low
+    htfClosed := not na(aH)
+else
+    pH := na(pH) ? high : math.max(pH, high)
+    pL := na(pL) ? low : math.min(pL, low)
+pC := close
+
+// A zone is an untouched 15-minute gap: dir 1 for bullish, -1 for bearish.
+type Zone
+    float top
+    float bottom
+    int dir
+
+var array<Zone> zones = array.new<Zone>()
+var int longPoiUntil = -1
+var int shortPoiUntil = -1
+var Zone longPoi = na
+var Zone shortPoi = na
+
+if htfClosed
+    // A gap is gone once a 15-minute candle closes beyond its far edge.
+    if array.size(zones) > 0
+        for i = array.size(zones) - 1 to 0
+            Zone z = array.get(zones, i)
+            if (z.dir == 1 and cC < z.bottom) or (z.dir == -1 and cC > z.top)
+                array.remove(zones, i)
+    if cL > aH
+        array.push(zones, Zone.new(cL, aH, 1))
+    if cH < aL
+        array.push(zones, Zone.new(aL, cH, -1))
+    if array.size(zones) > 100
+        array.shift(zones)
+
+// The first touch turns a gap into a point of interest for poiBars candles,
+// and the gap is used up.
+if array.size(zones) > 0
+    for i = array.size(zones) - 1 to 0
+        Zone z = array.get(zones, i)
+        if z.dir == 1 and low <= z.top
+            longPoiUntil := bar_index + poiBars
+            longPoi := z
+            array.remove(zones, i)
+        else if z.dir == -1 and high >= z.bottom
+            shortPoiUntil := bar_index + poiBars
+            shortPoi := z
+            array.remove(zones, i)
+
+bool longPoiActive = bar_index <= longPoiUntil
+bool shortPoiActive = bar_index <= shortPoiUntil
+bool longPoiStart = longPoiActive and not longPoiActive[1]
+bool shortPoiStart = shortPoiActive and not shortPoiActive[1]
+
+// ---------------------------------------------------------------------------
+// 3. The 1-minute structure
+// ---------------------------------------------------------------------------
+[upBreak, dnBreak, isChoch, brokeLevel, brokePivot, trend] = fs.structure(pivotLen)
+[gBull, gBear, gTop, gBottom] = fs.gap()
+
+// ---------------------------------------------------------------------------
+// 4. Setups
+// ---------------------------------------------------------------------------
+// A setup is a move waiting for its entry gap. dir 1 is a long setup after
+// a bullish CHoCH, -1 a short setup after a bearish one. The sweep is the
+// extreme the move started from, far the furthest price since; together
+// they give the move's 50% and 61.8% levels.
+type Setup
+    int dir
+    float sweep
+    int sweepBar
+    float far
+    int until
+    float gapTop
+    float gapBottom
+    int gapBar
+    bool placed
+    float entry
+    float stop
+    float target
+    float risk
+
+var Setup longSetup = na
+var Setup shortSetup = na
+
+// A fill shows up as one more trade, even when the trade opened and closed
+// inside the same candle. It is handled first: the setup that filled is
+// done, and the other one was cancelled by the one-cancels-all group.
+var float stopPx = na
+var float targetPx = na
+var float plannedRisk = na
+var int fillBar = na
+var bool atBreakEven = false
+int tradeCount = strategy.closedtrades + strategy.opentrades
+int newTrades = tradeCount - nz(tradeCount[1])
+float riskNow = na
+if newTrades > 0
+    string id = strategy.opentrades > 0 ? strategy.opentrades.entry_id(0) : strategy.closedtrades.entry_id(strategy.closedtrades - 1)
+    Setup s = id == "Bull" ? longSetup : shortSetup
+    if not na(s)
+        float d = strategy.position_size != 0 ? math.sign(strategy.position_size) : s.dir
+        stopPx := s.entry - d * s.risk
+        targetPx := d == s.dir ? s.target : s.entry + d * rr * s.risk
+        plannedRisk := s.risk
+        riskNow := s.risk
+    fillBar := bar_index
+    atBreakEven := false
+    longSetup := na
+    shortSetup := na
+
+bool flat = strategy.position_size == 0
+
+// The setup starts on the CHoCH candle (or, without the CHoCH rule, on the
+// touch of the 15-minute gap). The search for the sweep stays within 500
+// candles.
+newSetup(int dir) =>
+    Setup s = na
+    if useChoch
+        int fromBar = math.max(brokePivot, bar_index - 500)
+        [sw, swBar] = fs.extreme(dir == 1, fromBar, bar_index)
+        [fr, frBar] = fs.extreme(dir != 1, swBar, bar_index)
+        s := Setup.new(dir, sw, swBar, fr, bar_index + setupBars, na, na, na, false, na, na, na, na)
+    else
+        float sw = dir == 1 ? low : high
+        float fr = dir == 1 ? high : low
+        s := Setup.new(dir, sw, bar_index, fr, (dir == 1 ? longPoiUntil : shortPoiUntil) + setupBars, na, na, na, false, na, na, na, na)
+    s
+
+if flat
+    bool longStart = useChoch ? upBreak and isChoch and (not useHtfGap or longPoiActive) : longPoiStart
+    bool shortStart = useChoch ? dnBreak and isChoch and (not useHtfGap or shortPoiActive) : shortPoiStart
+    if longStart and (na(longSetup) or not longSetup.placed)
+        longSetup := newSetup(1)
+    if shortStart and (na(shortSetup) or not shortSetup.placed)
+        shortSetup := newSetup(-1)
+
+// Each candle moves an unplaced setup forward: a new extreme past the sweep
+// ends a CHoCH setup (without the CHoCH rule it restarts the move), the far
+// end follows price, a touched gap is dropped, and a new gap left behind by
+// the move becomes the entry gap.
+advance(Setup s) =>
+    bool alive = true
+    if not s.placed
+        bool beyond = s.dir == 1 ? low < s.sweep : high > s.sweep
+        if beyond and useChoch
+            alive := false
+        else if beyond
+            s.sweep := s.dir == 1 ? low : high
+            s.sweepBar := bar_index
+            s.far := s.dir == 1 ? high : low
+            s.gapBar := na
+        else
+            s.far := s.dir == 1 ? math.max(s.far, high) : math.min(s.far, low)
+        if alive and not na(s.gapBar)
+            float ce = (s.gapTop + s.gapBottom) / 2
+            if s.dir == 1 ? low <= ce : high >= ce
+                s.gapBar := na
+        bool newGap = s.dir == 1 ? gBull : gBear
+        if alive and newGap and bar_index - 2 >= s.sweepBar
+            s.gapTop := gTop
+            s.gapBottom := gBottom
+            s.gapBar := bar_index
+    alive
+
+if not na(longSetup) and not advance(longSetup)
+    longSetup := na
+if not na(shortSetup) and not advance(shortSetup)
+    shortSetup := na
+
+// ---------------------------------------------------------------------------
+// 5. Orders
+// ---------------------------------------------------------------------------
+// Coin flip: a repeatable pseudo-random bit from the seed, the candle's
+// minute and the side. All products stay below 2^53, so they are exact in
+// every engine.
+coinKeeps(int salt) =>
+    int m = int(math.floor(time / 60000)) % 1000003
+    int v = (m * 7919 + coinSeed * 104729 + salt * 15485863) % 1000003
+    v := (v * v + 12345) % 1000003
+    v := (v * v + 54321) % 1000003
+    v % 2 == 0
+
+// The entry gap qualifies when its middle sits in the discount half of the
+// move (longs) or the premium half (shorts), or when the move's 61.8% level
+// falls inside the gap. Then the entry, stop and target are fixed and the
+// orders go out. Without the order block, or when it is not beyond the
+// entry, the stop goes beyond the sweep. place() returns true when the fee
+// filter rejects the setup, so the caller can drop it.
+qualifies(Setup s) =>
+    bool ok = not na(s.gapBar)
+    if ok and discountMode != "Anywhere"
+        float ce = (s.gapTop + s.gapBottom) / 2
+        float half = (s.sweep + s.far) / 2
+        float golden = s.far - 0.618 * (s.far - s.sweep)
+        if discountMode == "Below 50%"
+            ok := s.dir == 1 ? ce <= half : ce >= half
+        else
+            ok := golden >= s.gapBottom and golden <= s.gapTop
+    ok
+
+nextGapBeyond(int dir, float price) =>
+    float best = na
+    for z in zones
+        if dir == 1 and z.dir == -1 and z.bottom > price
+            best := na(best) ? z.bottom : math.min(best, z.bottom)
+        if dir == -1 and z.dir == 1 and z.top < price
+            best := na(best) ? z.top : math.max(best, z.top)
+    best
+
+place(Setup s, string id) =>
+    float entry = math.round_to_mintick((s.gapTop + s.gapBottom) / 2)
+    float stop = na
+    if stopMode == "Order block"
+        [ob, obBar] = fs.orderBlock(s.dir == 1, math.max(s.sweepBar - 10, bar_index - 500), s.gapBar - 2)
+        stop := ob
+    if na(stop) or (s.dir == 1 ? stop >= entry : stop <= entry)
+        stop := s.sweep
+    stop := stop - s.dir * syminfo.mintick
+    float risk = math.abs(entry - stop)
+    // The fee filter: a losing trade pays the maker fee on the entry and the
+    // taker fee on the stop. Both prices are known now, so the cost in R is
+    // too.
+    float feeR = risk > 0 ? (makerFee * entry + takerFee * stop) / 100 / risk : na
+    bool feeSkip = risk > 0 and maxFeeR > 0 and feeR > maxFeeR
+    bool ok = risk > 0 and not feeSkip
+    if ok
+        float target = entry + s.dir * rr * risk
+        if targetMode == "Next 15-minute gap"
+            float gapTarget = nextGapBeyond(s.dir, target)
+            if not na(gapTarget)
+                target := gapTarget
+        s.placed := true
+        s.entry := entry
+        s.stop := stop
+        s.target := target
+        s.risk := risk
+        // In coin flip mode an order against the setup is a stop order at
+        // the same price, so it fills on the same touch with the same stop
+        // and target distances.
+        bool keep = coinSeed > 0 ? coinKeeps(s.dir == 1 ? 1 : 2) : true
+        if keep
+            strategy.entry(id, s.dir == 1 ? strategy.long : strategy.short, limit=entry, oca_name="Entry", oca_type=strategy.oca.cancel)
+            strategy.exit(id + " exit", id, stop=stop, limit=target)
+        else
+            float d = -s.dir
+            strategy.entry(id, d == 1 ? strategy.long : strategy.short, stop=entry, oca_name="Entry", oca_type=strategy.oca.cancel)
+            strategy.exit(id + " exit", id, stop=entry - d * risk, limit=entry + d * rr * risk)
+    feeSkip
+
+// A placed order waits until it fills, until the order window ends, or
+// until price reaches the target without it.
+expired(Setup s) =>
+    bool away = s.dir == 1 ? high >= s.entry + rr * s.risk : low <= s.entry - rr * s.risk
+    bar_index > s.until or away
+
+if flat and not na(longSetup)
+    if longSetup.placed and expired(longSetup)
+        strategy.cancel("Bull")
+        longSetup := na
+    else if not longSetup.placed and bar_index > longSetup.until
+        longSetup := na
+    else if not longSetup.placed and qualifies(longSetup)
+        // A setup the fee filter skips is dropped.
+        if place(longSetup, "Bull")
+            longSetup := na
+
+if flat and not na(shortSetup)
+    if shortSetup.placed and expired(shortSetup)
+        strategy.cancel("Bear")
+        shortSetup := na
+    else if not shortSetup.placed and bar_index > shortSetup.until
+        shortSetup := na
+    else if not shortSetup.placed and qualifies(shortSetup)
+        if place(shortSetup, "Bear")
+            shortSetup := na
+
+// ---------------------------------------------------------------------------
+// 6. Break-even
+// ---------------------------------------------------------------------------
+// Break-even: the first close beyond a swing point in the trade's direction
+// after the fill candle moves the stop to the entry price.
+if strategy.position_size != 0 and useBreakEven and not atBreakEven and bar_index > fillBar
+    float d = math.sign(strategy.position_size)
+    if d == 1 ? upBreak : dnBreak
+        string id = strategy.opentrades.entry_id(0)
+        stopPx := strategy.position_avg_price
+        atBreakEven := true
+        strategy.exit(id + " exit", id, stop=stopPx, limit=targetPx)
+
+// ---------------------------------------------------------------------------
+// 7. Chart
+// ---------------------------------------------------------------------------
+color bullColor = color.new(color.teal, 0)
+color bearColor = color.new(color.orange, 0)
+pTop = plot(longPoiActive ? longPoi.top : shortPoiActive ? shortPoi.top : na, "POI top", color=color.new(color.gray, 60), style=plot.style_linebr)
+pBottom = plot(longPoiActive ? longPoi.bottom : shortPoiActive ? shortPoi.bottom : na, "POI bottom", color=color.new(color.gray, 60), style=plot.style_linebr)
+fill(pTop, pBottom, color=color.new(color.gray, 85), title="15-minute gap")
+plotshape(upBreak and isChoch, "Bullish CHoCH", shape.labelup, location.belowbar, bullColor, text="CHoCH", textcolor=color.white, size=size.tiny)
+plotshape(dnBreak and isChoch, "Bearish CHoCH", shape.labeldown, location.abovebar, bearColor, text="CHoCH", textcolor=color.white, size=size.tiny)
+plotshape(upBreak and not isChoch, "Bullish BOS", shape.triangleup, location.belowbar, color.new(color.teal, 60), size=size.tiny)
+plotshape(dnBreak and not isChoch, "Bearish BOS", shape.triangledown, location.abovebar, color.new(color.orange, 60), size=size.tiny)
+Setup shown = not na(longSetup) and longSetup.placed ? longSetup : not na(shortSetup) and shortSetup.placed ? shortSetup : na
+plot(not na(shown) ? shown.entry : strategy.position_size != 0 ? strategy.position_avg_price : na, "Entry", color=color.new(color.blue, 0), style=plot.style_linebr)
+plot(not na(shown) ? shown.stop : strategy.position_size != 0 ? stopPx : na, "Stop", color=color.new(color.red, 0), style=plot.style_linebr)
+plot(not na(shown) ? shown.target : strategy.position_size != 0 ? targetPx : na, "Target", color=color.new(color.green, 0), style=plot.style_linebr)
+// Research value for the Data Window: the planned risk of a trade on its
+// fill candle.
+plot(riskNow, "Planned risk", display=display.data_window)

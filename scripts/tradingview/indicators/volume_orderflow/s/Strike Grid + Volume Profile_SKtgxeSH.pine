@@ -1,0 +1,392 @@
+//@version=6
+
+// Description:
+// Plots a price grid anchored to options strike intervals for major futures contracts,
+// and builds a volume-at-strike profile over a configurable lookback. Grid spacing
+// auto-detects the instrument (US/EU rates, equity indices, energy, metals, FX) and can
+// be overridden in price or ticks. Designed for options strike analysis on futures —
+// particularly US and EU fixed income (STIR & bonds).
+//
+// v6.4 — v6-safe volume engine:
+//   * Switched from "recompute on last bar" (which needed dynamic history-indexing of
+//     request.security_lower_tf() arrays — impossible to size with max_bars_back) to an
+//     INCREMENTAL accumulator. Each confirmed bar inside the lookback window adds its
+//     contribution to persistent maps, reading only the CURRENT bar's intrabar arrays.
+//     No history buffer issues; the currently-forming bar is included once it closes.
+//   * Lower-timeframe AUTO selection scaled to chart TF & lookback (under the ~100k cap),
+//     with a guard that falls back to chart-bar distribution if LTF isn't strictly lower.
+//   * Info table: active volume source, POC strike, total volume, bars used.
+// v6.2 — Range-distributed volume-at-price, Up/Down/Delta per strike, POC + Value Area.
+// v6.1 — STIR grid fix: SR3/SR1/ZQ use a PRICE-based grid step (0.0625) instead of
+//   ticks×mintick, because SOFR/FF report an unstable mintick on TradingView.
+
+indicator("Strike Grid + Volume Profile", overlay=true, behind_chart=true, max_lines_count=500, max_boxes_count=500)
+
+// ── Auto ticks per instrument (used when no price-step is defined) ────
+// Matched on syminfo.root so the grid is identical for the continuous
+// contract (e.g. SR31!) AND every outright month (e.g. SR3U2026).
+get_ticks() =>
+    switch syminfo.root
+        "UB"   => 16
+        "ZB"   => 16
+        "TN"   => 16
+        "ZN"   => 16
+        "ZF"   => 16
+        "ZT"   => 16
+        "ZQ"   => 20
+        "SR3"  => 25
+        "FGBX" => 25
+        "FGBL" => 50
+        "FGBM" => 25
+        "FGBS" => 20
+        "FBTP" => 50
+        "FBTM" => 50
+        "FBTS" => 20
+        "FOAT" => 50
+        "FOAM" => 50
+        "ES"   => 20
+        "NQ"   => 40
+        "YM"   => 100
+        "RTY"  => 50
+        "VX"   => 20
+        "FESX" => 50
+        "FDAX" => 100
+        "FVS"  => 20
+        "CL"   => 50
+        "BRN"  => 50
+        "NG"   => 50
+        "GC"   => 50
+        "SI"   => 50
+        "HG"   => 50
+        "PL"   => 50
+        "PA"   => 50
+        "6E"   => 25
+        "6B"   => 25
+        "6J"   => 25
+        "6S"   => 25
+        "6A"   => 25
+        "6C"   => 25
+        "6N"   => 25
+        "6M"   => 25
+        "6H"   => 25
+        "NKD"  => 50
+        => 16
+
+// ── Auto strike interval in PRICE (overrides ticks for STIR) ──────────
+// STIR contracts report an unstable mintick, so spacing is pinned in price.
+// Matched on syminfo.root → works on continuous and all outright months.
+get_grid_step_price() =>
+    switch syminfo.root
+        "SR3" => 0.0625   // SOFR 3M — strikes every 6.25 bp
+        "SR1" => 0.0625   // SOFR 1M — strikes every 6.25 bp
+        "ZQ"  => 0.0625   // 30-day Fed Funds — strikes every 6.25 bp
+        => na
+
+// ── Inputs: grid ─────────────────────────────────────────────────────
+float grid_step_in  = input.float(0.0, "Strike interval in price (0 = auto)", minval=0.0, group="Grid")
+int  ticks_per_line = input.int(0,   "Ticks per strike (0 = auto)", minval=0, group="Grid")
+int  n_above        = input.int(20,  "Strikes above",               minval=1, maxval=100, group="Grid")
+int  n_below        = input.int(20,  "Strikes below",               minval=1, maxval=100, group="Grid")
+int  label_offset   = input.int(20,  "Label offset (future bars)",  minval=1,  maxval=200, group="Grid")
+
+// ── Inputs: volume engine ────────────────────────────────────────────
+int  lookback       = input.int(500, "Lookback bars (volume)",      minval=50, maxval=5000, group="Volume")
+bool distribute     = input.bool(true, "Distribute volume across bar range", group="Volume")
+bool use_ltf        = input.bool(false, "Intrabar precision (lower TF)", group="Volume")
+bool ltf_auto       = input.bool(true,  "  Auto-select lower TF", group="Volume")
+string ltf_manual   = input.timeframe("1", "  Manual lower TF (if not auto)", group="Volume")
+string display_mode = input.string("Total", "Show", options=["Up","Down","Delta","Total"], group="Volume")
+
+// ── Inputs: display ──────────────────────────────────────────────────
+string color_mode = input.string("Total intensity", "Color by", options=["Delta sign","Total intensity","Up intensity"], group="Display")
+bool show_poc     = input.bool(true,  "Highlight POC", group="Display")
+bool show_va      = input.bool(true,  "Highlight Value Area", group="Display")
+float va_pct      = input.float(70.0, "Value Area %", minval=10.0, maxval=100.0, group="Display")
+int  line_transp_min = input.int(10, "Line transp – high vol (%)", minval=0, maxval=95, group="Display")
+int  line_transp_max = input.int(50, "Line transp – low vol (%)",  minval=0, maxval=95, group="Display")
+int  fill_transp_min = input.int(30, "Fill transp – high vol (%)", minval=0, maxval=95, group="Display")
+int  fill_transp_max = input.int(70, "Fill transp – low vol (%)",  minval=0, maxval=95, group="Display")
+bool dark_mode    = input.bool(true,  "Dark mode (grey gradient)", group="Display")
+bool band_fill    = input.bool(true,  "Fill bands", group="Display")
+bool show_zero    = input.bool(false, "Show empty bands", group="Display")
+// ── Inputs: info table ───────────────────────────────────────────────
+bool   show_info  = input.bool(true, "Show info table", group="Info table")
+string info_pos   = input.string("Top Right", "Position", options=["Top Left","Top Center","Top Right","Middle Left","Middle Right","Bottom Left","Bottom Center","Bottom Right"], group="Info table")
+string info_size  = input.string("Small", "Text size", options=["Tiny","Small","Normal","Large"], group="Info table")
+color  info_bg    = input.color(color.new(color.black, 20), "Background", group="Info table")
+color  info_text  = input.color(color.white, "Values text", group="Info table")
+color  info_label = input.color(color.gray,  "Labels text", group="Info table")
+
+// ── Grid step resolution ──────────────────────────────────────────────
+float mt        = syminfo.mintick
+float auto_step = na(get_grid_step_price()) ? get_ticks() * mt : get_grid_step_price()
+float gstep     = grid_step_in > 0 ? grid_step_in : (ticks_per_line > 0 ? ticks_per_line * mt : auto_step)
+
+price_to_band(float p) => int(math.floor(p / gstep))
+band_to_price(int   b) => b * gstep
+
+mget(map<int, float> m, int k) => map.contains(m, k) ? map.get(m, k) : 0.0
+
+fmt_vol(float v) =>
+    string sgn = v < 0 ? "-" : ""
+    float  a   = math.abs(v)
+    string r   = sgn + str.tostring(math.round(a))
+    if a >= 1e6
+        r := sgn + str.tostring(math.round(a / 1e5) / 10, "#.#") + "M"
+    else if a >= 1e3
+        r := sgn + str.tostring(math.round(a / 100) / 10, "#.#") + "K"
+    r
+
+// Distribute one bar's volume into up/down maps across the bands it spans.
+add_vol(map<int, float> mu, map<int, float> md, float o, float h, float l, float c, float v) =>
+    if v > 0 and not na(o) and not na(c) and not na(h) and not na(l)
+        int blo = distribute ? price_to_band(l) : price_to_band(c)
+        int bhi = distribute ? price_to_band(h) : price_to_band(c)
+        int nb  = math.max(1, bhi - blo + 1)
+        if nb <= 500
+            float share = v / nb
+            // c > o -> up, c < o -> down, c == o (flat) -> neutral (split 50/50).
+            // Counting flat bars as "up" would systematically bias delta positive,
+            // especially on low-volatility instruments and fine intrabars.
+            float upShare = c > o ? share : c < o ? 0.0 : share * 0.5
+            float dnShare = c < o ? share : c > o ? 0.0 : share * 0.5
+            for bb = blo to bhi
+                if upShare > 0
+                    map.put(mu, bb, mget(mu, bb) + upShare)
+                if dnShare > 0
+                    map.put(md, bb, mget(md, bb) + dnShare)
+
+// ── Lower timeframe selection ─────────────────────────────────────────
+// Map a desired interval (seconds) to the nearest standard TF string.
+ltf_from_sec(int s) =>
+    string r = "1D"
+    if s <= 1
+        r := "1S"
+    else if s <= 5
+        r := "5S"
+    else if s <= 15
+        r := "15S"
+    else if s <= 30
+        r := "30S"
+    else if s <= 60
+        r := "1"
+    else if s <= 300
+        r := "5"
+    else if s <= 900
+        r := "15"
+    else if s <= 1800
+        r := "30"
+    else if s <= 3600
+        r := "60"
+    else if s <= 14400
+        r := "240"
+    r
+
+// Auto LTF: fine enough for detail, coarse enough to stay under the intrabar cap.
+choose_ltf() =>
+    int   cs     = timeframe.in_seconds()
+    float minSec = lookback * cs / 90000.0      // keep total intrabars < ~90k
+    float want   = math.max(cs / 40.0, minSec)  // target ~40 intrabars per chart bar
+    want := math.min(want, cs / 2.0)            // must be strictly below chart TF
+    want := math.max(want, 1.0)
+    ltf_from_sec(int(math.ceil(want)))
+
+string LTF    = not use_ltf ? ltf_manual : (ltf_auto ? choose_ltf() : ltf_manual)
+int    ltfSec = timeframe.in_seconds(LTF)
+bool   ltf_ok = use_ltf and ltfSec > 0 and ltfSec < timeframe.in_seconds()
+
+// ── Lower-timeframe intrabars (current bar only — no history indexing) ──
+array<float> ltfO = request.security_lower_tf(syminfo.tickerid, LTF, open)
+array<float> ltfH = request.security_lower_tf(syminfo.tickerid, LTF, high)
+array<float> ltfL = request.security_lower_tf(syminfo.tickerid, LTF, low)
+array<float> ltfC = request.security_lower_tf(syminfo.tickerid, LTF, close)
+array<float> ltfV = request.security_lower_tf(syminfo.tickerid, LTF, volume)
+
+// ── Persistent volume profiles (built incrementally) ──────────────────
+var map<int, float> vol_up = map.new<int, float>()
+var map<int, float> vol_dn = map.new<int, float>()
+
+// Accumulate each confirmed bar that falls inside the lookback window.
+bool inWindow = bar_index > last_bar_index - lookback
+if inWindow and barstate.isconfirmed
+    if ltf_ok
+        if not na(ltfO) and array.size(ltfO) > 0
+            for j = 0 to array.size(ltfO) - 1
+                add_vol(vol_up, vol_dn, array.get(ltfO, j), array.get(ltfH, j), array.get(ltfL, j), array.get(ltfC, j), array.get(ltfV, j))
+    else
+        add_vol(vol_up, vol_dn, open, high, low, close, volume)
+
+// ── Drawing objects ───────────────────────────────────────────────────
+var array<line>  grid_lines  = array.new<line>()
+var array<label> grid_labels = array.new<label>()
+var array<box>   grid_boxes  = array.new<box>()
+get_table_pos(string s) =>
+    switch s
+        "Top Left"      => position.top_left
+        "Top Center"    => position.top_center
+        "Top Right"     => position.top_right
+        "Middle Left"   => position.middle_left
+        "Middle Right"  => position.middle_right
+        "Bottom Left"   => position.bottom_left
+        "Bottom Center" => position.bottom_center
+        "Bottom Right"  => position.bottom_right
+        => position.top_right
+
+get_text_size(string s) =>
+    switch s
+        "Tiny"   => size.tiny
+        "Normal" => size.normal
+        "Large"  => size.large
+        => size.small
+
+string info_tsize = get_text_size(info_size)
+var table info    = table.new(get_table_pos(info_pos), 2, 8, bgcolor=info_bg, border_width=1, border_color=color.new(color.gray, 50))
+
+if barstate.islast
+    for l in grid_lines
+        line.delete(l)
+    for lb in grid_labels
+        label.delete(lb)
+    for bx in grid_boxes
+        box.delete(bx)
+    array.clear(grid_lines)
+    array.clear(grid_labels)
+    array.clear(grid_boxes)
+
+    // ── Window stats: max for normalisation, POC, grand total ─────────
+    int   base_band   = price_to_band(close)
+    float maxTotal    = 0.0
+    float maxUp       = 0.0
+    float maxAbsDelta = 0.0
+    float grand       = 0.0
+    float grandDelta  = 0.0
+    int   pocBand     = base_band
+    for i = -n_below to n_above
+        int   b   = base_band + i
+        float up  = mget(vol_up, b)
+        float dn  = mget(vol_dn, b)
+        float tot = up + dn
+        grand      += tot
+        grandDelta += up - dn
+        if tot > maxTotal
+            maxTotal := tot
+            pocBand  := b
+        maxUp       := math.max(maxUp, up)
+        maxAbsDelta := math.max(maxAbsDelta, math.abs(up - dn))
+
+    // ── Value Area: greedy accumulation of highest-volume strikes ─────
+    map<int, bool> vaSet = map.new<int, bool>()
+    int vaHighBand = na
+    int vaLowBand  = na
+    if show_va and grand > 0
+        float target = grand * va_pct / 100.0
+        float acc    = 0.0
+        for _n = 0 to (n_above + n_below)
+            float best  = -1.0
+            int   bestB = na
+            for i = -n_below to n_above
+                int b = base_band + i
+                if not map.contains(vaSet, b)
+                    float t = mget(vol_up, b) + mget(vol_dn, b)
+                    if t > best
+                        best  := t
+                        bestB := b
+            if na(bestB) or best <= 0
+                break
+            map.put(vaSet, bestB, true)
+            vaHighBand := na(vaHighBand) ? bestB : math.max(vaHighBand, bestB)
+            vaLowBand  := na(vaLowBand)  ? bestB : math.min(vaLowBand, bestB)
+            acc += best
+            if acc >= target
+                break
+
+    // ── Label x: future timestamp near price scale ────────────────────
+    int label_x = int(timenow) + timeframe.in_seconds() * 1000 * label_offset
+
+    // ── Draw ─────────────────────────────────────────────────────────
+    for i = -n_below to n_above
+        int   b        = base_band + i
+        float lvl      = band_to_price(b)
+        float lvl_top  = lvl + gstep
+        float up       = mget(vol_up, b)
+        float dn       = mget(vol_dn, b)
+        float tot      = up + dn
+        float delta    = up - dn
+
+        if tot > 0 or show_zero
+            float shown = display_mode == "Up" ? up : display_mode == "Down" ? dn : display_mode == "Total" ? tot : delta
+
+            // ── Base hue + intensity (shared by line and fill) ────────
+            color baseCol = na
+            float ratio   = 0.0
+            if color_mode == "Delta sign"
+                ratio   := maxAbsDelta > 0 ? math.abs(delta) / maxAbsDelta : 0.0
+                baseCol := delta >= 0 ? color.green : color.red
+            else
+                ratio   := color_mode == "Up intensity" ? (maxUp > 0 ? up / maxUp : 0.0) : (maxTotal > 0 ? tot / maxTotal : 0.0)
+                int gray = int(math.round(dark_mode ? 120 + ratio * 120 : 180 - ratio * 160))
+                baseCol := color.rgb(gray, gray, gray)
+
+            // Lines and fill have independent transparency ramps (decoupled).
+            int   lineTp    = int(math.round(line_transp_max - ratio * (line_transp_max - line_transp_min)))
+            int   fillTp    = int(math.round(fill_transp_max - ratio * (fill_transp_max - fill_transp_min)))
+            color lineColor = color.new(baseCol, lineTp)
+            color fillColor = color.new(baseCol, fillTp)
+
+            bool isPOC = show_poc and b == pocBand
+            bool isVA  = map.contains(vaSet, b)
+
+            color  lineCol = isPOC ? color.new(color.orange, 0) : lineColor
+            int    lwidth  = isPOC ? 2 : 1
+            string lstyle  = (isPOC or isVA) ? line.style_solid : line.style_dotted
+
+            // Line is always drawn (visible even with fill on).
+            line l = line.new(bar_index, lvl, bar_index + 1, lvl,
+                              xloc   = xloc.bar_index,
+                              extend = extend.both,
+                              color  = lineCol,
+                              width  = lwidth,
+                              style  = lstyle)
+            array.push(grid_lines, l)
+
+            if band_fill
+                box bx = box.new(bar_index, lvl_top, bar_index + 1, lvl,
+                                border_color = color.new(color.white, 100),
+                                bgcolor      = fillColor,
+                                extend       = extend.both)
+                array.push(grid_boxes, bx)
+
+            color text_col = isPOC ? color.orange : band_fill ? (dark_mode ? color.white : color.rgb(30, 30, 30)) : lineColor
+
+            string tag = (shown != 0 or tot > 0) ? fmt_vol(shown) : "·"
+            label lb = label.new(label_x, lvl + gstep * 0.4,
+                                 text      = isPOC ? tag + "  ◄POC" : tag,
+                                 xloc      = xloc.bar_time,
+                                 style     = label.style_label_left,
+                                 color     = color.new(color.white, 100),
+                                 textcolor = text_col,
+                                 size      = size.small)
+            array.push(grid_labels, lb)
+
+    // ── Info table ────────────────────────────────────────────────────
+    if show_info
+        string src    = ltf_ok ? "intrabar " + LTF : (use_ltf ? "chart bars (LTF n/a)" : "chart bars")
+        string vahStr = na(vaHighBand) ? "—" : str.tostring(band_to_price(vaHighBand), "#.####")
+        string valStr = na(vaLowBand)  ? "—" : str.tostring(band_to_price(vaLowBand),  "#.####")
+        color  dCol   = grandDelta >= 0 ? color.green : color.red
+        table.cell(info, 0, 0, "Volume source",   text_color=info_label, text_size=info_tsize, text_halign=text.align_left)
+        table.cell(info, 1, 0, src,               text_color=info_text,  text_size=info_tsize, text_halign=text.align_right)
+        table.cell(info, 0, 1, "Strike step",     text_color=info_label, text_size=info_tsize, text_halign=text.align_left)
+        table.cell(info, 1, 1, str.tostring(gstep, "#.####"), text_color=info_text, text_size=info_tsize, text_halign=text.align_right)
+        table.cell(info, 0, 2, "POC strike",      text_color=info_label, text_size=info_tsize, text_halign=text.align_left)
+        table.cell(info, 1, 2, str.tostring(band_to_price(pocBand), "#.####"), text_color=color.orange, text_size=info_tsize, text_halign=text.align_right)
+        table.cell(info, 0, 3, "Value Area High", text_color=info_label, text_size=info_tsize, text_halign=text.align_left)
+        table.cell(info, 1, 3, vahStr,            text_color=info_text,  text_size=info_tsize, text_halign=text.align_right)
+        table.cell(info, 0, 4, "Value Area Low",  text_color=info_label, text_size=info_tsize, text_halign=text.align_left)
+        table.cell(info, 1, 4, valStr,            text_color=info_text,  text_size=info_tsize, text_halign=text.align_right)
+        table.cell(info, 0, 5, "Total vol",       text_color=info_label, text_size=info_tsize, text_halign=text.align_left)
+        table.cell(info, 1, 5, fmt_vol(grand),    text_color=info_text,  text_size=info_tsize, text_halign=text.align_right)
+        table.cell(info, 0, 6, "Net delta",       text_color=info_label, text_size=info_tsize, text_halign=text.align_left)
+        table.cell(info, 1, 6, fmt_vol(grandDelta), text_color=dCol,     text_size=info_tsize, text_halign=text.align_right)
+        table.cell(info, 0, 7, "Bars used",       text_color=info_label, text_size=info_tsize, text_halign=text.align_left)
+        table.cell(info, 1, 7, str.tostring(math.min(lookback, bar_index + 1)), text_color=info_text, text_size=info_tsize, text_halign=text.align_right)

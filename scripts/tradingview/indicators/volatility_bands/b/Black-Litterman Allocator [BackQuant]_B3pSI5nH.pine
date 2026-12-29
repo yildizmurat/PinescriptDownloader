@@ -1,0 +1,941 @@
+///////////////////////////////////////////////////////////////////////// © BackQuant /////////////////////////////////////////////////////////////////////////
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © BackQuant
+
+// Black-Litterman Allocator
+// 1) Estimate an annualized covariance matrix from the 15-asset universe, with shrinkage toward the diagonal
+// 2) Reverse-optimize the prior (market) weights into implied equilibrium excess returns:  Pi = delta * Sigma * w_mkt
+// 3) Blend Pi with up to 5 investor views (absolute or relative) weighted by confidence
+// 4) Solve the posterior for optimal weights:  w* = (delta * Sigma_post)^-1 * Pi_post
+// 5) Constrain, vol-target, and build an equity curve versus benchmark buy & hold
+
+// Execution note: every piece of persistent state is written only on confirmed bars. Pine rolls back
+// scalar variables on each realtime tick but does NOT roll back mutations to arrays and matrices,
+// so unguarded collection writes would accumulate intraday and make live behaviour diverge from the
+// backtest. Gating on barstate.isconfirmed makes realtime and historical execution identical.
+
+//@version=6
+indicator(
+ "Black-Litterman Allocator [BackQuant]",
+ overlay=false,
+ max_boxes_count=500,
+ max_labels_count=500,
+ max_lines_count=500
+ )
+
+// Groups
+const string settings    = "Portfolio Settings"
+const string blengine    = "Black-Litterman Engine"
+const string priorgrp    = "Prior / Equilibrium Weights"
+const string manualgrp   = "Prior Weights (Manual Entry)"
+const string viewsgrp    = "Investor Views"
+const string backtesting = "Backtesting and Metrics"
+const string assetsel    = "Asset Selection"
+const string pv          = "Plotting and Visualizations"
+const string blchart     = "Prior vs Posterior Chart"
+
+// Portfolio Settings
+int initial_cap    = input.int(10000, "Initial Capital ($)", group = settings, inline = "capital", tooltip = "Starting portfolio value in dollars. Only scales the equity curve, it does not affect weights or ratio-based metrics.")
+int tradingdays    = input.int(252, "Trading Days/Year", options = [252, 365], group = settings, inline = "capital", tooltip = "Used to annualize volatility, covariance and returns.\n252 for traditional markets (stocks, indices, commodities)\n365 for crypto-only universes that trade 24/7.\nThe default universe is mixed and should be run on a weekday-session chart, so leave this at 252.")
+float targetVol    = input.float(15, "Target Volatility (%)", group = settings, inline = "risk", tooltip = "Annualized volatility target for the whole book.\nPortfolio vol is measured properly as sqrt(w' * Sigma * w), which accounts for correlation between holdings, rather than scaling each asset in isolation.\n10-15% suits a macro portfolio. 40%+ suits crypto.") / 100
+float fee_rate     = input.float(0.001, "Transaction Fees", group = settings, inline = "risk", step = 0.001, tooltip = "Fee per unit of turnover as a decimal (0.001 = 0.1%).\nCharged on the sum of absolute weight changes at each rebalance, so completely rotating the book costs roughly 2x this number.")
+int rebal_bars     = input.int(21, "Rebalance Every N Bars", minval = 1, group = settings, inline = "timing", tooltip = "How often the full Black-Litterman solve runs.\n21 = roughly monthly on daily bars, which is the realistic use case for this model.\nLOWER VALUES ARE SLOWER. The covariance rebuild and matrix inversion only run on rebalance bars, so this is the main lever on execution time.")
+bool allow_shorts  = input.bool(false, "Allow Short Weights", group = settings, inline = "constraints", tooltip = "Unchecked = long-only, negative posterior weights are clipped to zero before normalizing.\nChecked = the optimizer can short assets its views dislike, and the weight chart re-centers to show both sides.")
+float max_weight   = input.float(30.0, "Max Weight per Asset (%)", minval = 5, maxval = 100, group = settings, inline = "constraints", tooltip = "Hard cap on any single position, enforced AFTER volatility targeting so the number you type is the number you get.\nUnconstrained mean-variance optimizers famously dump everything into one or two names, so this keeps the book diversified.") / 100
+float gross_target = input.float(100.0, "Gross Exposure (%)", minval = 10, maxval = 300, group = settings, inline = "constraints", tooltip = "Target sum of absolute weights before volatility targeting is applied.\n100 = fully invested.\n200 = 2x gross, e.g. 150% long against 50% short. Only meaningful above 100 when shorts are enabled.") / 100
+float max_gross    = input.float(150.0, "Max Gross After Vol Target (%)", minval = 10, maxval = 400, group = settings, inline = "caps", tooltip = "Absolute ceiling on total gross exposure, enforced AFTER volatility targeting.\nWithout this, a low-vol book gets levered by the vol scaler and blows straight through the Gross Exposure setting above. 150 means the book can never exceed 1.5x notional no matter what the vol target asks for.") / 100
+float max_leverage = input.float(3.0, "Max Vol-Target Leverage", minval = 1.0, maxval = 5.0, step = 0.25, group = settings, inline = "caps", tooltip = "Ceiling on the volatility-targeting multiplier.\nIf realized portfolio vol comes in far below target, the engine levers up to reach it. This caps how far. Lower it if you see Vol Scale running hot in the Current Book table.")
+
+// Black-Litterman Engine
+int covLookback     = input.int(90, "Covariance Lookback", minval = 20, maxval = 500, group = blengine, inline = "cov", tooltip = "Bars used to estimate the covariance matrix.\nMUST comfortably exceed the number of assets (15) or the matrix is rank-deficient and the inverse becomes garbage.\nThis value also sets how much real history an asset needs before the allocator will trade it at all.\nCapped at 500 to stay inside the historical buffer and execution budget.")
+float shrinkage     = input.float(0.20, "Covariance Shrinkage", minval = 0.0, maxval = 1.0, step = 0.05, group = blengine, inline = "cov", tooltip = "Ledoit-Wolf style shrinkage of the off-diagonal terms toward a diagonal target.\n0 = raw sample covariance, noisy and close to singular on short lookbacks\n1 = ignore all correlations entirely\n0.15-0.35 is the usual sweet spot. Raise it if weights look unstable between rebalances.")
+float tau           = input.float(0.05, "Tau (Prior Uncertainty)", minval = 0.005, maxval = 1.0, step = 0.005, group = blengine, inline = "tau", tooltip = "Scales how uncertain the model is about the equilibrium prior.\nSmaller tau = more confidence in the market prior, so your views move the weights less.\nHe & Litterman use 0.025-0.05. This is the single biggest lever on how much your views matter.")
+bool use_post_cov   = input.bool(true, "Use Posterior Covariance", group = blengine, inline = "tau", tooltip = "Adds the Black-Litterman posterior covariance term to Sigma before optimizing.\nThis accounts for the extra estimation error your views introduce, which slightly shrinks position sizes. Turn it off to optimize against the raw sample covariance instead.")
+string delta_mode   = input.string("Auto (Implied)", "Risk Aversion", options = ["Auto (Implied)", "Manual"], group = blengine, inline = "delta", tooltip = "Auto: delta is reverse-engineered each rebalance as (prior excess return) / (prior variance), then clamped to a sane range.\nManual: pin delta yourself. Higher delta = more risk averse = smaller raw positions before normalization.")
+float delta_manual  = input.float(2.5, "Manual Delta", minval = 0.1, maxval = 20.0, step = 0.1, group = blengine, inline = "delta", tooltip = "Only used when Risk Aversion is set to Manual. 2.0-3.0 is the range most of the literature uses for broad market portfolios.")
+
+// Prior / Equilibrium Weights
+string prior_scheme = input.string("Inverse Volatility", "Prior Weight Scheme", options = ["Equal Weight", "Inverse Volatility", "Manual Weights"], group = priorgrp, tooltip = "The 'market portfolio' that gets reverse-optimized into equilibrium returns. This is your starting point before any views are applied.\n\nEqual Weight: naive 1/N, simple and unopinionated\nInverse Volatility: risk-based proxy, quieter assets get more weight. Be aware this hands the largest prior weight to the calmest asset in the universe, which on a macro book is usually the dollar or bonds.\nManual Weights: enter real market cap weights yourself if you have them\n\nAssets without enough price history are excluded from every scheme automatically.")
+
+float mw1  = input.float(6.67, "1",  minval = 0, group = manualgrp, inline = "mw1")
+float mw2  = input.float(6.67, "2",  minval = 0, group = manualgrp, inline = "mw1")
+float mw3  = input.float(6.67, "3",  minval = 0, group = manualgrp, inline = "mw1")
+float mw4  = input.float(6.67, "4",  minval = 0, group = manualgrp, inline = "mw1")
+float mw5  = input.float(6.67, "5",  minval = 0, group = manualgrp, inline = "mw1")
+float mw6  = input.float(6.67, "6",  minval = 0, group = manualgrp, inline = "mw2")
+float mw7  = input.float(6.67, "7",  minval = 0, group = manualgrp, inline = "mw2")
+float mw8  = input.float(6.67, "8",  minval = 0, group = manualgrp, inline = "mw2")
+float mw9  = input.float(6.67, "9",  minval = 0, group = manualgrp, inline = "mw2")
+float mw10 = input.float(6.67, "10", minval = 0, group = manualgrp, inline = "mw2")
+float mw11 = input.float(6.67, "11", minval = 0, group = manualgrp, inline = "mw3")
+float mw12 = input.float(6.67, "12", minval = 0, group = manualgrp, inline = "mw3")
+float mw13 = input.float(6.67, "13", minval = 0, group = manualgrp, inline = "mw3")
+float mw14 = input.float(6.67, "14", minval = 0, group = manualgrp, inline = "mw3")
+float mw15 = input.float(6.67, "15", minval = 0, group = manualgrp, inline = "mw3", tooltip = "Raw prior weights matching Assets 1-15 in order. They are normalized to sum to 100% automatically, so you can enter market caps in billions or any other unit and it still works.\nOnly used when Prior Weight Scheme is set to 'Manual Weights'.")
+
+// Investor Views
+string vh = input.string("", "Views are ANNUALIZED expected returns", group = viewsgrp, tooltip = "ABSOLUTE: 'Asset A will return X% per year'\nRELATIVE: 'Asset A will outperform Asset B by X% per year'\n\nConfidence drives Omega (view uncertainty) via the Idzorek method:\nomega = ((1-c)/c) * p * tau*Sigma * p'\n\nAt 99% confidence the view nearly pins the posterior. At 1% it barely tilts it. This is how you express conviction without hard-coding weights.\n\nAsset numbers 1-15 map to the Asset Selection list in order. For an Absolute view only A is used and B is ignored.\nA view is skipped automatically if it references an asset that has no price history yet.\n\nNote the posterior return adjustment propagates through the covariance structure, so high-variance assets absorb larger revisions than low-variance ones even when your view names the quiet assets directly. That is the model working, not a bug.")
+
+string v1_type = input.string("Relative", "V1", options = ["Off", "Absolute", "Relative"], group = viewsgrp, inline = "v1", tooltip = "View 1. Off disables it entirely and removes its row from the P matrix.")
+int    v1_a    = input.int(1, "A", minval = 1, maxval = 15, group = viewsgrp, inline = "v1")
+int    v1_b    = input.int(5, "B", minval = 1, maxval = 15, group = viewsgrp, inline = "v1")
+float  v1_q    = input.float(15.0, "E[R]%", group = viewsgrp, inline = "v1")
+float  v1_c    = input.float(50.0, "Conf%", minval = 1, maxval = 99, group = viewsgrp, inline = "v1")
+
+string v2_type = input.string("Off", "V2", options = ["Off", "Absolute", "Relative"], group = viewsgrp, inline = "v2")
+int    v2_a    = input.int(11, "A", minval = 1, maxval = 15, group = viewsgrp, inline = "v2")
+int    v2_b    = input.int(14, "B", minval = 1, maxval = 15, group = viewsgrp, inline = "v2")
+float  v2_q    = input.float(8.0, "E[R]%", group = viewsgrp, inline = "v2")
+float  v2_c    = input.float(40.0, "Conf%", minval = 1, maxval = 99, group = viewsgrp, inline = "v2")
+
+string v3_type = input.string("Off", "V3", options = ["Off", "Absolute", "Relative"], group = viewsgrp, inline = "v3")
+int    v3_a    = input.int(6, "A", minval = 1, maxval = 15, group = viewsgrp, inline = "v3")
+int    v3_b    = input.int(5, "B", minval = 1, maxval = 15, group = viewsgrp, inline = "v3")
+float  v3_q    = input.float(4.0, "E[R]%", group = viewsgrp, inline = "v3")
+float  v3_c    = input.float(30.0, "Conf%", minval = 1, maxval = 99, group = viewsgrp, inline = "v3")
+
+string v4_type = input.string("Off", "V4", options = ["Off", "Absolute", "Relative"], group = viewsgrp, inline = "v4")
+int    v4_a    = input.int(15, "A", minval = 1, maxval = 15, group = viewsgrp, inline = "v4")
+int    v4_b    = input.int(14, "B", minval = 1, maxval = 15, group = viewsgrp, inline = "v4")
+float  v4_q    = input.float(-3.0, "E[R]%", group = viewsgrp, inline = "v4")
+float  v4_c    = input.float(25.0, "Conf%", minval = 1, maxval = 99, group = viewsgrp, inline = "v4")
+
+string v5_type = input.string("Off", "V5", options = ["Off", "Absolute", "Relative"], group = viewsgrp, inline = "v5")
+int    v5_a    = input.int(12, "A", minval = 1, maxval = 15, group = viewsgrp, inline = "v5")
+int    v5_b    = input.int(11, "B", minval = 1, maxval = 15, group = viewsgrp, inline = "v5")
+float  v5_q    = input.float(6.0, "E[R]%", group = viewsgrp, inline = "v5")
+float  v5_c    = input.float(20.0, "Conf%", minval = 1, maxval = 99, group = viewsgrp, inline = "v5")
+
+// Backtesting
+int startDate      = input.time(timestamp("1 Jan 2020"), "Start Date", group = backtesting, tooltip = "Portfolio backtest start date.\nThe engine still needs 'Covariance Lookback' bars of history BEFORE this date to warm up, so the first weights are set slightly after this point.")
+bool show_metrics  = input.bool(true, "Metrics Table", group = backtesting, inline = "display1", tooltip = "Full performance statistics, drawn top right.")
+bool show_alloc    = input.bool(true, "Allocation Table", group = backtesting, inline = "display1", tooltip = "Per-asset breakdown drawn bottom right: prior weight, posterior weight, the change between them, the equilibrium return and the posterior return.\nAssets still waiting on price history are marked 'NO DATA'.")
+bool show_views_tb = input.bool(true, "Views Table", group = backtesting, inline = "display1", tooltip = "Drawn bottom left. Shows each active view, its confidence, its implied Omega, and how far it disagrees with equilibrium.")
+bool show_book     = input.bool(true, "Current Book", group = backtesting, inline = "display2", tooltip = "Compact summary drawn bottom center: gross and net exposure, how many assets have usable data, turnover, and the live engine parameters.")
+
+bool show_eq       = input.bool(true, "Portfolio Equity", group = backtesting, inline = "curves", tooltip = "Main equity curve. Set the chart to LOG scale for better visualization over long backtests.")
+bool showbh        = input.bool(true, "Benchmark Buy & Hold", group = backtesting, inline = "curves", tooltip = "Buy and hold performance of the benchmark symbol below, started from the same capital on the same date.")
+bool showLbl       = input.bool(true, "Curve Labels", group = backtesting, inline = "curves", tooltip = "Floating labels pinned to the right edge of each curve.")
+
+bool show_pnl      = input.bool(false, "Daily Returns", group = backtesting, inline = "additional", tooltip = "Plots per-bar portfolio return as a percentage. This shares the pane with equity, so enable it on its own for readability.")
+bool showrdd       = input.bool(false, "Rolling Drawdown", group = backtesting, inline = "additional", tooltip = "Shows portfolio drawdown from peak as a filled area, shaded darker as the drawdown deepens.")
+
+float rfr          = input.float(4.0, "Risk-Free Rate (%)", group = backtesting, inline = "benchmark", tooltip = "Annual risk-free rate used for Sharpe, alpha, and the implied risk aversion calculation.") / 100
+string bench       = input.symbol("TVC:SPX", "Benchmark", group = backtesting, inline = "benchmark", tooltip = "Index used for alpha and beta calculations and for the buy & hold comparison curve.")
+
+bool use_regime    = input.bool(true, "Use Regime Filter", group = backtesting, inline = "regime", tooltip = "When the fast regime EMA falls below the slow one, the book flattens to CASH and stops compounding. The allocator immediately re-solves the moment the regime flips back to ACTIVE, so capital is never left idle waiting for the next scheduled rebalance.\nNote this filter reads the CHART symbol, not the universe.")
+int fast_reg_len   = input.int(50, "Fast EMA (Regime)", group = backtesting, inline = "regime", tooltip = "Medium-term EMA of the chart symbol. Above the slow EMA = ACTIVE regime.")
+int slow_reg_len   = input.int(200, "Slow EMA (Regime)", group = backtesting, inline = "regime", tooltip = "Long-term EMA of the chart symbol. Below this from the fast EMA = CASH regime.")
+
+// Asset Selection
+string asset_note = input.string("", "Universe notes", group = assetsel, tooltip = "Default universe is a cross-asset macro book: crypto majors, equity indices, commodities, the dollar and long bonds. Black-Litterman was built for exactly this kind of global allocation problem.\n\nUSE PROPER PRICE SYMBOLS. Do not use CRYPTOCAP: symbols here, those are market capitalization in dollars, not tradable prices, and their returns will corrupt the covariance matrix.\n\nRUN THIS ON A WEEKDAY-SESSION CHART such as SPX or QQQ. On a 24/7 crypto chart, request.security forward-fills the index and ETF symbols across weekends, which books them zero returns on Saturday and Sunday. That understates their volatility by roughly 15% and dilutes their correlation with the crypto names, and an inverse-volatility prior will then overweight them.\n\nAssets with less history than the Covariance Lookback are detected and excluded automatically until they have enough data, so newer listings will not distort the prior.")
+
+string t1  = input.symbol("INDEX:BTCUSD", "Asset 1", group = assetsel, inline = "row1", tooltip = "Cross-exchange BTC index (Bitstamp, Coinbase, Bitfinex, Kraken). History back to 2010, which makes it far better for long backtests than any single venue.")
+string t2  = input.symbol("INDEX:ETHUSD", "Asset 2", group = assetsel, inline = "row1")
+string t3  = input.symbol("CRYPTO:SOLUSD", "Asset 3", group = assetsel, inline = "row1")
+string t4  = input.symbol("BINANCE:ADAUSDT", "Asset 4", group = assetsel, inline = "row1", tooltip = "Cardano against Tether on Binance. If you swap in a recently listed token here, the allocator will show it as NO DATA and exclude it from the prior until it has a full Covariance Lookback window of real history.")
+string t5  = input.symbol("TVC:SPX", "Asset 5", group = assetsel, inline = "row1")
+string t6  = input.symbol("NASDAQ:QQQ", "Asset 6", group = assetsel, inline = "row2")
+string t7  = input.symbol("TVC:DJI", "Asset 7", group = assetsel, inline = "row2")
+string t8  = input.symbol("TVC:RUT", "Asset 8", group = assetsel, inline = "row2")
+string t9  = input.symbol("TVC:DAX", "Asset 9", group = assetsel, inline = "row2")
+string t10 = input.symbol("TVC:NI225", "Asset 10", group = assetsel, inline = "row2")
+string t11 = input.symbol("TVC:GOLD", "Asset 11", group = assetsel, inline = "row3")
+string t12 = input.symbol("TVC:SILVER", "Asset 12", group = assetsel, inline = "row3")
+string t13 = input.symbol("TVC:USOIL", "Asset 13", group = assetsel, inline = "row3")
+string t14 = input.symbol("TVC:DXY", "Asset 14", group = assetsel, inline = "row3")
+string t15 = input.symbol("NASDAQ:TLT", "Asset 15", group = assetsel, inline = "row3", tooltip = "iShares 20+ Year Treasury Bond ETF. Listed on Nasdaq, so the prefix is NASDAQ and not AMEX.")
+
+// Plotting and Visualizations
+color longcol   = input.color(#00ff00, "Bullish Color", group = pv, inline = "colors", tooltip = "Color of the equity line when equity is rising.")
+color shortcol  = input.color(#ff0000, "Bearish Color", group = pv, inline = "colors", tooltip = "Color of the equity line when equity is falling. Also used for negative weights and negative changes in the tables.")
+color dd_col    = input.color(#ff0000, "Drawdown Color", group = pv, inline = "colors", tooltip = "Fill color of the rolling drawdown area.")
+color prior_col = input.color(#3742fa, "Prior Weight Color", group = pv, inline = "blcolors", tooltip = "Color of the equilibrium (prior) weight bars and the prior column in the allocation table.")
+color post_col  = input.color(#2ed573, "Posterior Weight Color", group = pv, inline = "blcolors", tooltip = "Color of the post-views (posterior) weight bars and positive changes in the tables.")
+
+float allow_dd  = input.float(-50, "Max DD for Scaling (%)", group = pv, inline = "scaling", tooltip = "Drawdown level at which the rolling drawdown fill reaches full intensity. -50% means the shading is fully saturated once the portfolio is 50% below its peak.")
+
+// Prior vs Posterior Chart
+bool show_bl_chart  = input.bool(true, "Show Prior vs Posterior Chart", group = blchart, inline = "bl_main", tooltip = "The signature visual. Paired horizontal bars, one row per asset: the top bar is the equilibrium prior, the bottom bar is the posterior after your views are blended in. The gap between them IS the view impact.")
+bool show_bl_labels = input.bool(true, "Asset & Weight Labels", group = blchart, inline = "bl_main", tooltip = "Adds the asset name on the left and the posterior weight plus its change versus prior on the right of each bar pair.")
+int chart_offset    = input.int(60, "Chart Right Offset (bars)", minval = 10, maxval = 200, group = blchart, inline = "bl_pos", tooltip = "How far left of the most recent bar the chart is drawn. Increase it if the chart collides with the equity curve labels.")
+int chart_width_in  = input.int(320, "Chart Width (bars)", minval = 100, maxval = 480, group = blchart, inline = "bl_pos", tooltip = "Horizontal size of the chart measured in bars.")
+float chart_hgt_pct = input.float(0.45, "Chart Height (% of equity)", minval = 0.1, maxval = 2.0, step = 0.05, group = blchart, inline = "bl_pos", tooltip = "The chart is anchored to the current equity value so it stays visible on the pane regardless of how large equity has grown.\nIncrease if the 15 rows look cramped, decrease if the chart overflows the pane.")
+
+///////////////////////////////////////////////////////////////////////// © BackQuant /////////////////////////////////////////////////////////////////////////
+// Define Helper Functions
+const int N = 15
+
+logrets   = array.new_float()
+simrets   = array.new_float()
+moms      = array.new_float()
+vols      = array.new_float()
+avail     = array.new_float()
+ticks_arr = array.new_string()
+
+clean(t) =>
+    parts = str.split(t, ":")
+    parts.size() > 1 ? parts.get(1) : t
+
+// `avail` flags whether the symbol actually returned data on this bar. Without this, a symbol that
+// has not listed yet returns na, nz() turns it into a zero return, and the asset ends up with
+// near-zero variance. An inverse-vol prior would then hand the largest weight in the book to an
+// asset that does not exist yet.
+get_metrics(sym, tradingdays) =>
+    price = request.security(sym, timeframe.period, close)
+    lr = math.log(price / price[1])
+    sr = price / price[1] - 1
+    cr = price / price[covLookback] - 1
+    vo = ta.stdev(lr, covLookback) * math.sqrt(tradingdays)
+    logrets.push(nz(lr))
+    simrets.push(nz(sr))
+    moms.push(nz(cr))
+    vols.push(na(vo) or vo <= 0 ? 0.0001 : vo)
+    avail.push(na(price) or na(price[1]) or price <= 0 ? 0.0 : 1.0)
+
+get_metrics(t1,  tradingdays), ticks_arr.push(clean(t1))
+get_metrics(t2,  tradingdays), ticks_arr.push(clean(t2))
+get_metrics(t3,  tradingdays), ticks_arr.push(clean(t3))
+get_metrics(t4,  tradingdays), ticks_arr.push(clean(t4))
+get_metrics(t5,  tradingdays), ticks_arr.push(clean(t5))
+get_metrics(t6,  tradingdays), ticks_arr.push(clean(t6))
+get_metrics(t7,  tradingdays), ticks_arr.push(clean(t7))
+get_metrics(t8,  tradingdays), ticks_arr.push(clean(t8))
+get_metrics(t9,  tradingdays), ticks_arr.push(clean(t9))
+get_metrics(t10, tradingdays), ticks_arr.push(clean(t10))
+get_metrics(t11, tradingdays), ticks_arr.push(clean(t11))
+get_metrics(t12, tradingdays), ticks_arr.push(clean(t12))
+get_metrics(t13, tradingdays), ticks_arr.push(clean(t13))
+get_metrics(t14, tradingdays), ticks_arr.push(clean(t14))
+get_metrics(t15, tradingdays), ticks_arr.push(clean(t15))
+
+// Count how many bars of genuine data each asset has delivered. An asset is only tradable once it
+// has at least a full covariance window, otherwise its column of the matrix is mostly padding.
+// The increment is gated on barstate.isconfirmed: array mutations are NOT rolled back on realtime
+// ticks, so an unguarded counter would gain hundreds of phantom bars per real bar.
+var array<float> validCount = array.new<float>(N, 0.0)
+activeMask = array.new<float>(N, 0.0)
+
+for i = 0 to N - 1
+    if avail.get(i) > 0.5 and barstate.isconfirmed
+        validCount.set(i, validCount.get(i) + 1)
+    activeMask.set(i, validCount.get(i) >= covLookback ? 1.0 : 0.0)
+
+int liveAssets = math.round(activeMask.sum())
+
+// Rolling return history as a ring buffer, one column per asset. Written only on confirmed bars so
+// the covariance window holds closing returns, never partial intrabar values.
+var matrix<float> retHist = matrix.new<float>(covLookback, N, 0.0)
+var int histCount = 0
+
+if bar_index > 0 and barstate.isconfirmed
+    int rowIdx = histCount % covLookback
+    for i = 0 to N - 1
+        matrix.set(retHist, rowIdx, i, logrets.get(i))
+    histCount += 1
+
+bool histReady = histCount >= covLookback and liveAssets >= 2
+
+// Annualized covariance matrix with shrinkage toward the diagonal target
+// Sigma = (D' * D) / (T-1) * tradingdays, then off-diagonals scaled by (1 - shrinkage)
+build_cov(matrix<float> hist, int n, int T, float shrink, int td) =>
+    array<float> means = array.new<float>()
+    for j = 0 to n - 1
+        means.push(matrix.col(hist, j).avg())
+
+    matrix<float> D = matrix.new<float>(T, n, 0.0)
+    for t = 0 to T - 1
+        for j = 0 to n - 1
+            matrix.set(D, t, j, matrix.get(hist, t, j) - means.get(j))
+
+    matrix<float> S = matrix.mult(matrix.transpose(D), D)
+    S := matrix.mult(S, td / (T - 1.0))
+
+    for a = 0 to n - 1
+        for b = 0 to n - 1
+            float v = matrix.get(S, a, b)
+            if a != b
+                matrix.set(S, a, b, v * (1.0 - shrink))
+            else
+                matrix.set(S, a, b, v + 0.000001)
+    S
+
+// Docs-prescribed inversion guard: use inv() only for square, non-singular matrices, else pinv()
+safe_inv(matrix<float> m) =>
+    float dtm = matrix.det(m)
+    matrix<float> result = (matrix.is_square(m) and not na(dtm) and math.abs(dtm) > 1e-30) ? matrix.inv(m) : matrix.pinv(m)
+    result
+
+// Prior (equilibrium) weights, distributed only across assets that actually have data
+manual_raw = array.from(mw1, mw2, mw3, mw4, mw5, mw6, mw7, mw8, mw9, mw10, mw11, mw12, mw13, mw14, mw15)
+
+build_prior(string scheme, array<float> volArr, array<float> manArr, array<float> mask, int n) =>
+    array<float> w = array.new<float>(n, 0.0)
+    float liveN = mask.sum()
+    if liveN >= 1
+        if scheme == "Equal Weight"
+            for i = 0 to n - 1
+                w.set(i, mask.get(i) > 0.5 ? 1.0 / liveN : 0.0)
+        else if scheme == "Inverse Volatility"
+            float invSum = 0.0
+            for i = 0 to n - 1
+                if mask.get(i) > 0.5
+                    invSum += 1.0 / volArr.get(i)
+            for i = 0 to n - 1
+                w.set(i, mask.get(i) > 0.5 and invSum > 0 ? (1.0 / volArr.get(i)) / invSum : 0.0)
+        else
+            float manSum = 0.0
+            for i = 0 to n - 1
+                if mask.get(i) > 0.5
+                    manSum += manArr.get(i)
+            for i = 0 to n - 1
+                w.set(i, mask.get(i) > 0.5 ? (manSum > 0 ? manArr.get(i) / manSum : 1.0 / liveN) : 0.0)
+    w
+
+// View definitions collected into arrays for iteration
+vTypes = array.from(v1_type, v2_type, v3_type, v4_type, v5_type)
+vAs    = array.from(v1_a, v2_a, v3_a, v4_a, v5_a)
+vBs    = array.from(v1_b, v2_b, v3_b, v4_b, v5_b)
+vQs    = array.from(v1_q / 100, v2_q / 100, v3_q / 100, v4_q / 100, v5_q / 100)
+vCs    = array.from(v1_c / 100, v2_c / 100, v3_c / 100, v4_c / 100, v5_c / 100)
+
+// A view is only usable if every asset it references has real data behind it
+viewLive = array.new<bool>(5, false)
+int activeViews = 0
+for i = 0 to 4
+    string vt = vTypes.get(i)
+    if vt != "Off"
+        bool okA = activeMask.get(vAs.get(i) - 1) > 0.5
+        bool okB = vt == "Absolute" ? true : activeMask.get(vBs.get(i) - 1) > 0.5
+        if okA and okB
+            viewLive.set(i, true)
+            activeViews += 1
+
+///////////////////////////////////////////////////////////////////////// © BackQuant /////////////////////////////////////////////////////////////////////////
+// Regime Filter
+var bool regime_filter = true
+
+fast_regime = ta.ema(close, fast_reg_len)
+slow_regime = ta.ema(close, slow_reg_len)
+
+if not use_regime
+    regime_filter := true
+else if fast_regime > slow_regime
+    regime_filter := true
+else
+    regime_filter := false
+
+///////////////////////////////////////////////////////////////////////// © BackQuant /////////////////////////////////////////////////////////////////////////
+// Black-Litterman Solve
+// Persistent state carried between rebalances
+var array<float> w_active   = array.new<float>(N, 0.0)   // live traded weights
+var array<float> w_priorD   = array.new<float>(N, 0.0)   // prior weights, for display
+var array<float> piD        = array.new<float>(N, 0.0)   // equilibrium excess returns, for display
+var array<float> piPostD    = array.new<float>(N, 0.0)   // posterior excess returns, for display
+var array<float> maskD      = array.new<float>(N, 0.0)   // data availability, for display
+var array<float> omegaD     = array.new<float>(5, 0.0)   // per-view Omega, for display
+var array<float> viewGapD   = array.new<float>(5, 0.0)   // Q - P*Pi per view, for display
+var float deltaD            = 0.0
+var float portVolD          = 0.0
+var float volScaleD         = 1.0
+var float turnoverD         = 0.0
+var int   rebalCount        = 0
+
+// Portfolio return uses the weights as they stood at the end of the previous bar.
+// Computed BEFORE the rebalance block so there is no lookahead.
+float port_ret = 0.0
+for i = 0 to N - 1
+    port_ret += w_active.get(i) * simrets.get(i)
+
+// Equity curve construction
+var float equity = na
+
+if time >= startDate
+    if na(equity)
+        equity := initial_cap
+    else
+        if regime_filter[1]
+            float netRet = port_ret
+            equity := equity * (1 + netRet)
+        else
+            equity := equity
+
+// Rebalance: run the full solve only every N bars to stay inside the execution budget.
+// Also force a solve the moment the regime flips back to ACTIVE, otherwise the book would sit
+// flat for up to `rebal_bars` bars after re-entry, and whenever a new asset comes online.
+//
+// barstate.isconfirmed is essential here, not cosmetic. Without it the solve reruns on every
+// realtime tick: tick 1 charges the turnover fee and overwrites w_active, then tick 2 measures
+// turnover against the already-updated weights, gets ~0, and charges nothing. Since `equity` is a
+// scalar that DOES roll back, the committed bar would end up fee-free while every historical bar
+// paid in full. Gating on confirmation makes live execution match the backtest exactly.
+bool regimeFlip = regime_filter and not regime_filter[1]
+bool universeChanged = liveAssets != nz(liveAssets[1], liveAssets)
+bool doRebal = histReady and barstate.isconfirmed and time >= startDate and not na(equity) and ((bar_index % rebal_bars == 0) or regimeFlip or universeChanged)
+
+if doRebal
+    // 1) Covariance
+    matrix<float> Sigma = build_cov(retHist, N, covLookback, shrinkage, tradingdays)
+
+    // 2) Prior weights, live assets only
+    array<float> wPrior = build_prior(prior_scheme, vols, manual_raw, activeMask, N)
+
+    // 3) Risk aversion delta, reverse-engineered from the prior portfolio
+    array<float> SwPrior = matrix.mult(Sigma, wPrior)
+    float priorVar = 0.0
+    float priorMu  = 0.0
+    for i = 0 to N - 1
+        priorVar += wPrior.get(i) * SwPrior.get(i)
+        priorMu  += wPrior.get(i) * moms.get(i) * (tradingdays / (covLookback * 1.0))
+
+    float delta = delta_manual
+    if delta_mode == "Auto (Implied)"
+        float dRaw = priorVar > 0 ? (priorMu - rfr) / priorVar : delta_manual
+        delta := math.min(math.max(dRaw, 0.5), 15.0)
+
+    // 4) Implied equilibrium excess returns:  Pi = delta * Sigma * w_mkt
+    array<float> Pi = array.new<float>(N, 0.0)
+    for i = 0 to N - 1
+        Pi.set(i, delta * SwPrior.get(i))
+
+    // 5) tau * Sigma
+    matrix<float> tauS = matrix.mult(Sigma, tau)
+
+    // 6) Build P, Q and Omega from the usable views
+    array<float> PiPost   = Pi
+    matrix<float> SigPost = Sigma
+
+    if activeViews > 0
+        matrix<float> P = matrix.new<float>(activeViews, N, 0.0)
+        array<float>  Q = array.new<float>(activeViews, 0.0)
+        array<float>  C = array.new<float>(activeViews, 0.5)
+
+        int k = 0
+        for i = 0 to 4
+            if viewLive.get(i)
+                int ia = vAs.get(i) - 1
+                int ib = vBs.get(i) - 1
+                if vTypes.get(i) == "Absolute"
+                    matrix.set(P, k, ia, 1.0)
+                else
+                    matrix.set(P, k, ia, 1.0)
+                    matrix.set(P, k, ib, matrix.get(P, k, ib) - 1.0)
+                Q.set(k, vQs.get(i))
+                C.set(k, math.min(math.max(vCs.get(i), 0.01), 0.99))
+                k += 1
+
+        // P * tau*Sigma  ->  k x N
+        matrix<float> PtauS = matrix.mult(P, tauS)
+        // (P * tau*Sigma * P') + Omega  ->  k x k
+        matrix<float> A = matrix.mult(PtauS, matrix.transpose(P))
+
+        for j = 0 to activeViews - 1
+            float pvar  = matrix.get(A, j, j)
+            float cj    = C.get(j)
+            float omega = ((1.0 - cj) / cj) * math.max(pvar, 0.000001)
+            matrix.set(A, j, j, pvar + omega)
+            omegaD.set(j, omega)
+
+        // Residual: Q - P*Pi, how far each view disagrees with equilibrium
+        array<float> PPi   = matrix.mult(P, Pi)
+        array<float> resid = array.new<float>(activeViews, 0.0)
+        for j = 0 to activeViews - 1
+            resid.set(j, Q.get(j) - PPi.get(j))
+            viewGapD.set(j, resid.get(j))
+
+        // Posterior returns:  Pi_post = Pi + tau*Sigma*P' * A^-1 * (Q - P*Pi)
+        // Only a k x k inversion is required here, which is far more stable than inverting N x N
+        matrix<float> Ainv    = safe_inv(A)
+        array<float>  Aresid  = matrix.mult(Ainv, resid)
+        array<float>  adj     = matrix.mult(matrix.transpose(PtauS), Aresid)
+
+        array<float> tmpPost = array.new<float>(N, 0.0)
+        for i = 0 to N - 1
+            tmpPost.set(i, Pi.get(i) + nz(adj.get(i)))
+        PiPost := tmpPost
+
+        // Posterior covariance:  Sigma + tau*Sigma - tau*Sigma*P' * A^-1 * P*tau*Sigma
+        if use_post_cov
+            matrix<float> tmp = matrix.mult(matrix.mult(matrix.transpose(PtauS), Ainv), PtauS)
+            matrix<float> M   = matrix.diff(tauS, tmp)
+            SigPost := matrix.sum(Sigma, M)
+
+    // 7) Optimal weights:  w* = (delta * Sigma_post)^-1 * Pi_post
+    matrix<float> dSig  = matrix.mult(SigPost, delta)
+    matrix<float> dInv  = safe_inv(dSig)
+    array<float>  wRaw  = matrix.mult(dInv, PiPost)
+
+    // 8) Constraints: data mask, shorts, gross normalization
+    array<float> wCon = array.new<float>(N, 0.0)
+    bool valid = true
+    for i = 0 to N - 1
+        float wi = wRaw.get(i)
+        if na(wi)
+            valid := false
+        // Assets without a full window of real history never receive weight, regardless of
+        // whatever the optimizer produced for their near-empty covariance column.
+        wCon.set(i, (na(wi) or activeMask.get(i) < 0.5) ? 0.0 : wi)
+
+    if valid
+        if not allow_shorts
+            for i = 0 to N - 1
+                wCon.set(i, math.max(0.0, wCon.get(i)))
+
+        float grossRaw = 0.0
+        for i = 0 to N - 1
+            grossRaw += math.abs(wCon.get(i))
+
+        if grossRaw > 0
+            for i = 0 to N - 1
+                wCon.set(i, wCon.get(i) / grossRaw * gross_target)
+
+            // 9) Volatility targeting on the true portfolio vol, sqrt(w' * Sigma * w)
+            array<float> Sw = matrix.mult(SigPost, wCon)
+            float pVar = 0.0
+            for i = 0 to N - 1
+                pVar += wCon.get(i) * Sw.get(i)
+            float pVol = pVar > 0 ? math.sqrt(pVar) : 0.0
+            float vScale = pVol > 0 ? math.min(math.max(targetVol / pVol, 0.1), max_leverage) : 1.0
+
+            for i = 0 to N - 1
+                wCon.set(i, wCon.get(i) * vScale)
+
+            // 9b) Hard caps enforced AFTER vol targeting, so the numbers you type are the numbers
+            // you get. Previously the caps were applied pre-leverage and the vol scaler multiplied
+            // straight through them, producing 60% positions against a 30% cap.
+            for i = 0 to N - 1
+                float wi = wCon.get(i)
+                wCon.set(i, math.sign(wi) * math.min(math.abs(wi), max_weight))
+
+            float grossFinal = 0.0
+            for i = 0 to N - 1
+                grossFinal += math.abs(wCon.get(i))
+
+            // Scaling every weight down by a common factor can only shrink magnitudes, so the
+            // per-asset cap above cannot be re-violated by this step.
+            if grossFinal > max_gross and grossFinal > 0
+                for i = 0 to N - 1
+                    wCon.set(i, wCon.get(i) / grossFinal * max_gross)
+
+            portVolD  := pVol
+            volScaleD := grossFinal > 0 ? vScale * math.min(1.0, max_gross / grossFinal) : vScale
+
+            // 10) Turnover cost and commit the new book
+            float turnover = 0.0
+            for i = 0 to N - 1
+                turnover += math.abs(wCon.get(i) - w_active.get(i))
+            turnoverD := turnover
+
+            if regime_filter and not na(equity)
+                equity := equity * (1 - fee_rate * turnover)
+
+            for i = 0 to N - 1
+                w_active.set(i, wCon.get(i))
+                w_priorD.set(i, wPrior.get(i))
+                piD.set(i, Pi.get(i))
+                piPostD.set(i, PiPost.get(i))
+                maskD.set(i, activeMask.get(i))
+
+            deltaD := delta
+            rebalCount += 1
+
+// Flatten the book when the regime filter is off
+if use_regime and not regime_filter and barstate.isconfirmed
+    for i = 0 to N - 1
+        w_active.set(i, 0.0)
+
+///////////////////////////////////////////////////////////////////////// © BackQuant /////////////////////////////////////////////////////////////////////////
+// Metrics
+var float peakEq    = na
+var float mdd       = 0.0
+var float dd        = 0.0
+var r               = array.new<float>()
+var rb              = array.new<float>()
+var pos_ret         = array.new<float>()
+var neg_ret         = array.new<float>()
+var sorted_ret      = array.new<float>()
+var dds             = array.new<float>()
+var cVaR            = 0.0
+
+[benchmark, bhseries] = request.security(bench, "", [close / close[1] - 1, close])
+
+if barstate.isconfirmed and time >= startDate and not na(equity) and not na(equity[1])
+    peakEq := na(peakEq) ? equity : math.max(peakEq, equity)
+    dd := (equity - peakEq) / peakEq * 100
+
+    array.push(dds, dd)
+    mdd := array.min(dds)
+
+    float daily_r = equity / equity[1] - 1
+
+    // Never push na into the stats arrays. On the first bar of the backtest equity[1] is na, so
+    // daily_r is na. A single na propagates through skewness (na cubed poisons the running sum)
+    // and makes percentile_linear_interpolation return na for the entire run. That is exactly
+    // what turned Skewness and VaR 95th into NaN while Conditional VaR survived, since the
+    // manual CVaR sum only touches the lowest 5% and na sorts to the END in ascending order.
+    if not na(daily_r)
+        r.push(daily_r)
+        sorted_ret.push(daily_r)
+        rb.push(nz(benchmark))
+
+        // A flat CASH bar is neither a win nor a loss. Bucketing zero returns into neg_ret was
+        // scoring every bar spent out of the market as a losing day, which is what dragged
+        // Win Rate, Omega and Gain-to-Pain down.
+        if daily_r > 0
+            pos_ret.push(daily_r)
+        else if daily_r < 0
+            neg_ret.push(daily_r)
+
+skewness(ret) =>
+    n = ret.size()
+    if n < 3
+        na
+    else
+        mean_val = ret.sum() / n
+        std_val = ret.stdev()
+        sum_cubed = 0.0
+        for i = 0 to n - 1
+            dev = ret.get(i) - mean_val
+            sum_cubed += math.pow(dev / std_val, 3)
+        skew = (n / ((n - 1.0) * (n - 2.0))) * sum_cubed
+        skew
+
+bh_eq(float p, int start, int capital) =>
+    var float eq = na
+    if year(time) == year(start) and month(time) == month(start) and dayofmonth(time) == dayofmonth(start)
+        eq := capital
+    else if na(eq[1])
+        eq := capital
+    else if time >= start
+        eq := eq[1] * p / p[1]
+    eq
+
+// Sorting a growing array on every bar is wasted work, and these three values only ever appear
+// in the table, so they are computed once on the final bar instead.
+float skew  = na
+float var95 = na
+if barstate.islast and r.size() > 2
+    sorted_ret.sort(order.ascending)
+    int nloss = math.floor(sorted_ret.size() * 0.05)
+    float sumloss = 0.0
+    for x = 0 to (nloss < 1 ? na : nloss - 1)
+        sumloss += sorted_ret.get(x)
+    cVaR  := nloss > 0 ? sumloss / nloss : na
+    var95 := sorted_ret.percentile_linear_interpolation(5)
+    skew  := skewness(r)
+
+int decided = pos_ret.size() + neg_ret.size()
+
+net_profit     =     (equity - initial_cap) / initial_cap * 100
+mean           =     r.sum() / r.size()
+bm_mean        =     rb.sum() / rb.size()
+bm_ann_mean    =     bm_mean * tradingdays
+std            =     r.stdev()
+ann_mean       =     mean * tradingdays
+ann_std        =     std * math.sqrt(tradingdays)
+variance       =     math.pow(ann_std, 2)
+ann_mean_pct   =     ann_mean * 100
+ann_std_pct    =     ann_std * 100
+sharpe         =     (mean - rfr / tradingdays) / std * math.sqrt(tradingdays)
+sortino        =     mean / neg_ret.stdev() * math.sqrt(tradingdays)
+omega          =     pos_ret.sum() / neg_ret.sum() * -1
+gaintopain     =     r.sum() / (-neg_ret.sum())          //https://www.linkedin.com/pulse/what-best-way-measure-risk-part-2-jack-schwager/
+cagr           =     (math.pow(equity / initial_cap, 1 / ((time - startDate) / 31536000000)) - 1) * 100
+beta           =     r.covariance(rb) / rb.variance()
+alpha          =     ((ann_mean - rfr) - beta * (bm_ann_mean - rfr)) * 100
+pf             =     pos_ret.sum() / neg_ret.sum()
+calmar         =     cagr / math.abs(mdd)
+winrate        =     decided > 0 ? pos_ret.size() / (decided * 1.0) * 100 : na
+bh_benchmark   =     bh_eq(bhseries, startDate, initial_cap)
+
+labels = array.from(
+ "Net Profit (%)","Max DD (%)","Win Rate","Annual Mean Returns (% p/y)","Annual Stdev Returns (% p/y)","Variance","Sortino Ratio","Sharpe Ratio",
+ "Omega Ratio","Gain-to-Pain","CAGR (% p/y)","Calmar Ratio","Portfolio Alpha (% p/y)","Portfolio Beta","Skewness of Returns","VaR 95th Percentile","Conditional VaR")
+values = array.from(net_profit, mdd, winrate, ann_mean_pct, ann_std_pct, variance, sortino, sharpe, omega, gaintopain, cagr, calmar, alpha, beta, skew, var95, cVaR)
+
+if show_metrics
+    var table metricTable = table.new(position.top_right, 10, array.size(labels) + 1, frame_color=color.white, frame_width=1, border_color=color.white, border_width=1)
+    metricTable.cell(0, 0, "Portfolio Metrics", text_color=color.white, bgcolor=color.gray, text_size=size.normal)
+    metricTable.merge_cells(0, 0, 1, 0)
+    for i = 0 to array.size(labels) - 1
+        s = i + 1
+        lbl = labels.get(i)
+        val = values.get(i)
+        strVal = na(val) ? "NaN" : str.tostring(val, "#.###")
+        metricTable.cell(0, s, lbl,    text_color=color.white, text_size=size.normal)
+        metricTable.cell(1, s, strVal, text_color=color.white, text_size=size.normal)
+
+///////////////////////////////////////////////////////////////////////// © BackQuant /////////////////////////////////////////////////////////////////////////
+// Allocation Table
+if show_alloc and barstate.islast
+    var table allocTable = table.new(position.bottom_right, 6, N + 2, frame_color=color.white, frame_width=1, border_color=color.white, border_width=1)
+    allocTable.cell(0, 0, "Black-Litterman Allocation", text_color=color.white, bgcolor=color.gray, text_size=size.normal)
+    allocTable.merge_cells(0, 0, 5, 0)
+
+    allocTable.cell(0, 1, "Asset",      text_color=color.white, bgcolor=color.new(color.gray, 50), text_size=size.normal)
+    allocTable.cell(1, 1, "Prior W",    text_color=color.white, bgcolor=color.new(color.gray, 50), text_size=size.normal)
+    allocTable.cell(2, 1, "Post W",     text_color=color.white, bgcolor=color.new(color.gray, 50), text_size=size.normal)
+    allocTable.cell(3, 1, "Delta W",    text_color=color.white, bgcolor=color.new(color.gray, 50), text_size=size.normal)
+    allocTable.cell(4, 1, "Equil E[R]", text_color=color.white, bgcolor=color.new(color.gray, 50), text_size=size.normal)
+    allocTable.cell(5, 1, "Post E[R]",  text_color=color.white, bgcolor=color.new(color.gray, 50), text_size=size.normal)
+
+    for i = 0 to N - 1
+        int rowN = i + 2
+        bool live = activeMask.get(i) > 0.5
+
+        allocTable.cell(0, rowN, ticks_arr.get(i), text_color = live ? color.white : color.new(color.silver, 40), text_size=size.normal)
+
+        if live
+            float wp  = w_priorD.get(i) * 100
+            float wq  = w_active.get(i) * 100
+            float dwq = wq - wp
+            float pi0 = piD.get(i) * 100
+            float pi1 = piPostD.get(i) * 100
+
+            color dwCol = dwq > 0.01 ? post_col : dwq < -0.01 ? shortcol : color.silver
+            color erCol = (pi1 - pi0) > 0.01 ? post_col : (pi1 - pi0) < -0.01 ? shortcol : color.silver
+
+            allocTable.cell(1, rowN, str.tostring(wp, "#.##") + "%",  text_color=color.new(prior_col, 0), text_size=size.normal)
+            allocTable.cell(2, rowN, str.tostring(wq, "#.##") + "%",  text_color=color.white, text_size=size.normal)
+            allocTable.cell(3, rowN, (dwq > 0 ? "+" : "") + str.tostring(dwq, "#.##") + "%", text_color=dwCol, text_size=size.normal)
+            allocTable.cell(4, rowN, str.tostring(pi0, "#.#") + "%",  text_color=color.silver, text_size=size.normal)
+            allocTable.cell(5, rowN, str.tostring(pi1, "#.#") + "%",  text_color=erCol, text_size=size.normal)
+        else
+            allocTable.cell(1, rowN, "NO DATA", text_color=color.new(color.silver, 40), text_size=size.normal)
+            allocTable.cell(2, rowN, "-", text_color=color.new(color.silver, 40), text_size=size.normal)
+            allocTable.cell(3, rowN, "-", text_color=color.new(color.silver, 40), text_size=size.normal)
+            allocTable.cell(4, rowN, "-", text_color=color.new(color.silver, 40), text_size=size.normal)
+            allocTable.cell(5, rowN, "-", text_color=color.new(color.silver, 40), text_size=size.normal)
+
+///////////////////////////////////////////////////////////////////////// © BackQuant /////////////////////////////////////////////////////////////////////////
+// Views Table
+if show_views_tb and barstate.islast
+    var table viewTable = table.new(position.bottom_left, 5, 8, frame_color=color.white, frame_width=1, border_color=color.white, border_width=1)
+    viewTable.cell(0, 0, "Investor Views", text_color=color.white, bgcolor=color.gray, text_size=size.normal)
+    viewTable.merge_cells(0, 0, 4, 0)
+
+    viewTable.cell(0, 1, "View",    text_color=color.white, bgcolor=color.new(color.gray, 50), text_size=size.normal)
+    viewTable.cell(1, 1, "Q",       text_color=color.white, bgcolor=color.new(color.gray, 50), text_size=size.normal)
+    viewTable.cell(2, 1, "Conf",    text_color=color.white, bgcolor=color.new(color.gray, 50), text_size=size.normal)
+    viewTable.cell(3, 1, "Omega",   text_color=color.white, bgcolor=color.new(color.gray, 50), text_size=size.normal)
+    viewTable.cell(4, 1, "Q - PPi", text_color=color.white, bgcolor=color.new(color.gray, 50), text_size=size.normal)
+
+    int vr = 2
+    for i = 0 to 4
+        if viewLive.get(i)
+            int ia = vAs.get(i) - 1
+            int ib = vBs.get(i) - 1
+            string desc = vTypes.get(i) == "Absolute" ? ticks_arr.get(ia) : ticks_arr.get(ia) + " > " + ticks_arr.get(ib)
+            float gap = viewGapD.get(vr - 2) * 100
+
+            viewTable.cell(0, vr, desc, text_color=color.white, text_size=size.normal)
+            viewTable.cell(1, vr, str.tostring(vQs.get(i) * 100, "#.#") + "%", text_color=color.white, text_size=size.normal)
+            viewTable.cell(2, vr, str.tostring(vCs.get(i) * 100, "#") + "%",   text_color=color.silver, text_size=size.normal)
+            viewTable.cell(3, vr, str.tostring(omegaD.get(vr - 2), "#.####"),  text_color=color.silver, text_size=size.normal)
+            viewTable.cell(4, vr, (gap > 0 ? "+" : "") + str.tostring(gap, "#.#") + "%", text_color=gap > 0 ? post_col : shortcol, text_size=size.normal)
+            vr += 1
+
+    if activeViews == 0
+        viewTable.cell(0, 2, "No active views - posterior equals equilibrium prior", text_color=color.silver, text_size=size.normal)
+        viewTable.merge_cells(0, 2, 4, 2)
+
+///////////////////////////////////////////////////////////////////////// © BackQuant /////////////////////////////////////////////////////////////////////////
+// Current Book
+if show_book and barstate.islast
+    float grossNow = 0.0
+    float netNow   = 0.0
+    int   heldNow  = 0
+    for i = 0 to N - 1
+        float wi = w_active.get(i)
+        grossNow += math.abs(wi)
+        netNow   += wi
+        if math.abs(wi) > 0.001
+            heldNow += 1
+
+    var table bookTable = table.new(position.bottom_center, 4, 3, frame_color=color.white, frame_width=1, border_color=color.white, border_width=1)
+    bookTable.cell(0, 0, "Engine: " + (regime_filter ? "ACTIVE" : "CASH"), text_color = regime_filter ? post_col : color.silver, text_size=size.normal)
+    bookTable.cell(1, 0, "Prior: " + prior_scheme, text_color=color.white, text_size=size.normal)
+    bookTable.cell(2, 0, "Views: " + str.tostring(activeViews), text_color=color.white, text_size=size.normal)
+    bookTable.cell(3, 0, "Rebalances: " + str.tostring(rebalCount), text_color=color.white, text_size=size.normal)
+
+    bookTable.cell(0, 1, "Gross: " + str.tostring(grossNow * 100, "#.#") + "%", text_color=color.white, text_size=size.normal)
+    bookTable.cell(1, 1, "Net: " + str.tostring(netNow * 100, "#.#") + "%", text_color=color.white, text_size=size.normal)
+    bookTable.cell(2, 1, "Assets Live: " + str.tostring(liveAssets) + "/" + str.tostring(N), text_color = liveAssets < N ? #ffa500 : color.white, text_size=size.normal)
+    bookTable.cell(3, 1, "Turnover: " + str.tostring(turnoverD * 100, "#.#") + "%", text_color=color.white, text_size=size.normal)
+
+    bookTable.cell(0, 2, "Delta: " + str.tostring(deltaD, "#.##"), text_color=color.silver, text_size=size.normal)
+    bookTable.cell(1, 2, "Tau: " + str.tostring(tau, "#.###"), text_color=color.silver, text_size=size.normal)
+    bookTable.cell(2, 2, "Port Vol: " + str.tostring(portVolD * 100, "#.#") + "%", text_color=color.silver, text_size=size.normal)
+    bookTable.cell(3, 2, "Vol Scale: " + str.tostring(volScaleD, "#.##") + "x", text_color=color.silver, text_size=size.normal)
+
+///////////////////////////////////////////////////////////////////////// © BackQuant /////////////////////////////////////////////////////////////////////////
+// Plotting
+equity_col = color.new(color.white, 0)
+
+if equity > equity[1]
+    equity_col := longcol
+else if equity < equity[1]
+    equity_col := shortcol
+
+var float peak_plot = na
+float drawdown_plot = na
+float daily_return_pct = na
+
+peak_plot := na(peak_plot) ? equity : math.max(peak_plot, equity)
+drawdown_plot := (equity - peak_plot) / peak_plot * 100
+daily_return_pct := not na(equity[1]) ? (equity / equity[1] - 1) * 100 : na
+
+step = allow_dd / 20
+
+dd_transps = 80
+for i = 0 to 19
+    upper = step * i
+    lower = step * (i + 1)
+    if drawdown_plot <= upper and drawdown_plot > lower
+        dd_transps := 80 - i * 4
+
+plot_main = plot(show_eq and not na(equity) ? equity : na, "Portfolio Equity", color=equity_col, linewidth=2)
+plot_zero = plot(show_eq == false ? 0 : na, title="Zero Line", color=color.new(color.red, 100), display = display.none)
+
+pnl_color = daily_return_pct > 0 ? color.new(longcol, 5) : color.new(shortcol, 5)
+
+plot(showbh ? bh_benchmark : na, "Buy and Hold Equity", color.blue, linewidth = 2)
+plot(show_pnl ? daily_return_pct : na, "Daily Portfolio Return", color = pnl_color)
+
+plot_rdd = plot(showrdd and not na(equity) ? drawdown_plot : na, "Rolling Drawdown", color = color.new(dd_col, dd_transps), linewidth = 1)
+fill(plot_rdd, plot_zero, color=color.new(dd_col, dd_transps))
+
+// Equity Labels
+var label bhlabel = na
+var label finlabel = na
+
+if (not na(finlabel))
+    label.delete(finlabel)
+if (not na(bhlabel))
+    label.delete(bhlabel)
+
+bhlabel := showbh and showLbl ? label.new(
+     x=(bar_index + 5),
+     y=bh_benchmark,
+     text="Buy & Hold",
+     color=color.blue,
+     textcolor=color.black,
+     size = size.normal,
+     style=label.style_label_left
+     ) : na
+
+finlabel := show_eq and showLbl and not na(equity) ? label.new(
+     x=(bar_index + 5),
+     y=equity,
+     text="Portfolio Equity",
+     color=color.white,
+     textcolor=color.black,
+     size = size.normal,
+     style=label.style_label_left
+     ) : na
+
+///////////////////////////////////////////////////////////////////////// © BackQuant /////////////////////////////////////////////////////////////////////////
+// Prior vs Posterior Weight Chart
+// Paired horizontal bars, one row per asset. Top bar is the equilibrium prior, bottom bar is the
+// posterior after the views have been blended in. The gap between them IS the view impact.
+
+// Every drawing is tracked so it can be deleted on the next redraw. barstate.islast is true on
+// every realtime tick and on every new bar during replay, so without this the boxes and labels
+// pile up on top of each other until the 500-object cap trims them.
+var array<box>   blBoxes  = array.new<box>()
+var array<label> blLabels = array.new<label>()
+var array<line>  blLines  = array.new<line>()
+
+prior_vs_posterior() =>
+    if show_bl_chart and barstate.islast and not na(equity)
+
+        for b in blBoxes
+            box.delete(b)
+        blBoxes.clear()
+        for l in blLabels
+            label.delete(l)
+        blLabels.clear()
+        for ln in blLines
+            line.delete(ln)
+        blLines.clear()
+
+        // Anchor the chart to current equity so it stays visible on the pane
+        float anchor       = equity
+        float chart_top    = anchor * (1 + chart_hgt_pct)
+        float chart_bottom = anchor * (1 - chart_hgt_pct)
+        float chart_height = chart_top - chart_bottom
+
+        // Clamp to the left so the chart never asks for a negative bar index on short histories
+        chart_right = math.max(chart_width_in + 10, bar_index - chart_offset)
+        chart_left  = chart_right - chart_width_in
+        chart_width = chart_right - chart_left
+
+        // Find the largest absolute weight for scaling
+        float maxW = 0.0
+        for i = 0 to N - 1
+            maxW := math.max(maxW, math.abs(w_priorD.get(i)))
+            maxW := math.max(maxW, math.abs(w_active.get(i)))
+        if maxW <= 0
+            maxW := 0.01
+
+        // Zero line sits left for long-only, centered when shorts are permitted
+        float zeroFrac = allow_shorts ? 0.42 : 0.16
+        zero_x  = math.round(chart_left + chart_width * zeroFrac)
+        barSpan = allow_shorts ? math.round(chart_width * 0.40) : math.round(chart_width * 0.72)
+
+        // Background
+        blBoxes.push(box.new(left=chart_left, top=chart_top, right=chart_right, bottom=chart_bottom,
+                 bgcolor=color.new(#0a0a0a, 88), border_color=color.new(#404040, 60)))
+
+        // Title
+        mid_x = math.round((chart_left + chart_right) / 2)
+        blLabels.push(label.new(x=mid_x, y=chart_top,
+                 text="Prior vs Posterior Weights  -  " + str.tostring(activeViews) + " active view" + (activeViews == 1 ? "" : "s") + "  -  " + str.tostring(liveAssets) + "/" + str.tostring(N) + " assets live",
+                 style=label.style_label_down, color=color.new(#ffffff, 20),
+                 textcolor=color.black, size=size.normal))
+
+        // Zero line
+        blLines.push(line.new(x1=zero_x, y1=chart_bottom, x2=zero_x, y2=chart_top - chart_height * 0.05,
+                 width=1, color=color.new(#ffffff, 40), style=line.style_solid))
+
+        // Rows
+        float rowH = (chart_height * 0.86) / N
+        float barH = rowH * 0.34
+
+        for i = 0 to N - 1
+            float rowTop = chart_top - chart_height * 0.09 - (rowH * i)
+            float wp = w_priorD.get(i)
+            float wq = w_active.get(i)
+            bool live = activeMask.get(i) > 0.5
+
+            // Prior bar
+            pxEnd = zero_x + math.round((wp / maxW) * barSpan)
+            blBoxes.push(box.new(left=math.min(zero_x, pxEnd), top=rowTop, right=math.max(zero_x, pxEnd), bottom=rowTop - barH,
+                     bgcolor=color.new(prior_col, 35), border_color=color.new(prior_col, 60)))
+
+            // Posterior bar
+            qxEnd = zero_x + math.round((wq / maxW) * barSpan)
+            color qCol = wq >= 0 ? post_col : shortcol
+            blBoxes.push(box.new(left=math.min(zero_x, qxEnd), top=rowTop - barH - (rowH * 0.06), right=math.max(zero_x, qxEnd), bottom=rowTop - (barH * 2) - (rowH * 0.06),
+                     bgcolor=color.new(qCol, 25), border_color=color.new(qCol, 50)))
+
+            if show_bl_labels
+                blLabels.push(label.new(x=chart_left + 4, y=rowTop - barH,
+                         text=ticks_arr.get(i), style=label.style_none,
+                         textcolor = live ? color.new(color.white, 20) : color.new(color.silver, 55), size=size.small))
+
+                float dw = (wq - wp) * 100
+                string wtxt = live ? str.tostring(wq * 100, "#.#") + "%  (" + (dw > 0 ? "+" : "") + str.tostring(dw, "#.#") + ")" : "no data"
+                txtX = math.max(pxEnd, qxEnd) + 6
+                blLabels.push(label.new(x=txtX, y=rowTop - barH,
+                         text=wtxt, style=label.style_none,
+                         textcolor = not live ? color.new(color.silver, 55) : dw > 0.05 ? post_col : dw < -0.05 ? shortcol : color.new(color.silver, 30), size=size.small))
+
+        // Legend
+        legX = chart_right - 70
+        blLabels.push(label.new(legX, chart_bottom + chart_height * 0.06, "Prior (Equilibrium)",
+                 textcolor=prior_col, style=label.style_none, size=size.small))
+        blLabels.push(label.new(legX, chart_bottom + chart_height * 0.02, "Posterior (Post-Views)",
+                 textcolor=post_col, style=label.style_none, size=size.small))
+prior_vs_posterior()
+///////////////////////////////////////////////////////////////////////// © BackQuant /////////////////////////////////////////////////////////////////////////

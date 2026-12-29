@@ -1,0 +1,383 @@
+//@version=6
+// CA Liquidity Sweep & Reclaim Strategy v1
+// Changelog: v1 - initial release.
+//
+// Symbol-agnostic: levels come from confirmed swing pivots and every distance is a multiple of ATR,
+// so the same source runs on BTC, ETH, SOL, XRP, ZEC or any other symbol. Per-coin calibration happens in inputs.
+//   - Sweep:   a confirmed bar trades through the last swing low (high) by a minimum ATR distance, without
+//              breaking further than a maximum ATR depth (resting stops / liquidations get run).
+//   - Reclaim: within a few bars price closes back above (below) the swept level with a candle in the trade
+//              direction. One trade attempt per swept level.
+//   - Filters: direction of approach, two-sided RSI band, MACD histogram turning, optional volume spike,
+//              optional trend side of MA long (off by default; MA long is visual regime context).
+//   - Exits:   Structure (beyond the sweep extreme) / ATR / Percent stop; R multiple / opposite swing / Percent
+//              targets; TP1 + break-even, optional ATR trail, close if price closes back beyond the sweep extreme.
+//              Brackets are re-anchored to the actual fill (next bar open).
+// Pivots are used only from their confirmation bar; entries only on confirmed bars (no lookahead).
+
+strategy("CA Liquidity Sweep & Reclaim Strategy v1", shorttitle="CA SWP v1", overlay=true, initial_capital=10000, default_qty_type=strategy.percent_of_equity, default_qty_value=10, margin_long=100, margin_short=100, commission_type=strategy.commission.percent, commission_value=0.1, slippage=2, pyramiding=0, max_labels_count=500, max_lines_count=500)
+
+// ───────────── Inputs: direction ─────────────
+string gDir = "Direction"
+string tradeDir     = input.string("Long & Short", "Trade direction", options=["Long only", "Short only", "Long & Short"], group=gDir)
+int    cooldownBars = input.int(6, "Cooldown after exit (bars)", minval=0, maxval=100, group=gDir, tooltip="6 bars = one day on 4H.")
+
+// ───────────── Inputs: backtest range ─────────────
+string gBt = "Backtest range"
+bool useDateRange = input.bool(false, "Limit entries to a date range", group=gBt, tooltip="Gates new entries only; open trades still exit normally.")
+int  rangeStart   = input.time(timestamp("01 Jan 2022 00:00 +0000"), "Range start", group=gBt)
+int  rangeEnd     = input.time(timestamp("31 Dec 2099 00:00 +0000"), "Range end", group=gBt)
+
+// ───────────── Inputs: levels ─────────────
+string gLvl = "Levels"
+string levelMode   = input.string("Auto", "Level source", options=["Auto", "Manual", "Hybrid"], group=gLvl, tooltip="Auto: confirmed swing pivots on any symbol. Manual: your levels, traded only from the date below. Hybrid: auto before the date, manual after it.")
+int    pivotLen    = input.int(5, "Swing pivot length (bars each side)", minval=2, maxval=50, group=gLvl, tooltip="A pivot is confirmed this many bars after it forms; the level updates only from the confirmation bar (no lookahead).")
+float  minSwingAtr = input.float(2.0, "Minimum swing size (ATR)", minval=0.5, maxval=50.0, step=0.5, group=gLvl, tooltip="Swings smaller than this, measured from the opposite level, are ignored as noise.")
+float  manualRes   = input.float(0.0, "Manual resistance (0 = off)", minval=0.0, group=gLvl)
+float  manualSup   = input.float(0.0, "Manual support (0 = off)", minval=0.0, group=gLvl)
+int    manualFrom  = input.time(timestamp("01 Jan 2026 00:00 +0000"), "Manual levels active from", group=gLvl)
+
+// ───────────── Inputs: sweep and reclaim ─────────────
+string gSwp = "Sweep and reclaim"
+float minPierceAtr  = input.float(0.1, "Min sweep depth beyond level (ATR)", minval=0.0, maxval=5.0, step=0.05, group=gSwp, tooltip="How far price must trade through the swing level to count as a sweep.")
+float maxPierceAtr  = input.float(2.0, "Max sweep depth (ATR)", minval=0.2, maxval=10.0, step=0.1, group=gSwp, tooltip="Deeper than this = breakdown, not a sweep. The setup on that level is cancelled.")
+int   reclaimBars   = input.int(3, "Reclaim window (bars after sweep)", minval=0, maxval=20, group=gSwp, tooltip="0 = the reclaim must happen on the sweep bar itself.")
+float reclaimBufAtr = input.float(0.0, "Reclaim: min close back beyond level (ATR)", minval=0.0, maxval=3.0, step=0.05, group=gSwp)
+bool  requireDirBar = input.bool(true, "Reclaim bar must close in trade direction", group=gSwp, tooltip="Long: green reclaim candle. Short: red reclaim candle.")
+int   priorWindow   = input.int(8, "Approach window (bars)", minval=2, maxval=50, group=gSwp, tooltip="Long: at least one close in this window before the sweep was above the level (price came from above). Mirrored for shorts.")
+bool  useVolume     = input.bool(false, "Require volume spike during sweep", group=gSwp, tooltip="Proxy for a liquidation flush. Ignored on symbols without volume data.")
+int   volLen        = input.int(20, "Volume average length", minval=2, group=gSwp)
+float volMult       = input.float(1.5, "Volume multiple", minval=0.5, maxval=10.0, step=0.1, group=gSwp)
+
+// ───────────── Inputs: filters ─────────────
+string gFlt = "Filters"
+int    atrLen         = input.int(14, "ATR length", minval=1, group=gFlt)
+int    rsiLen         = input.int(14, "RSI length", minval=2, group=gFlt)
+bool   useRsi         = input.bool(true, "Use RSI band", group=gFlt, tooltip="Two-sided bands: room to move, not already overheated.")
+float  rsiLongMin     = input.float(25.0, "Long: RSI min", minval=0, maxval=100, group=gFlt)
+float  rsiLongMax     = input.float(65.0, "Long: RSI max", minval=0, maxval=100, group=gFlt)
+float  rsiShortMin    = input.float(35.0, "Short: RSI min", minval=0, maxval=100, group=gFlt)
+float  rsiShortMax    = input.float(75.0, "Short: RSI max", minval=0, maxval=100, group=gFlt)
+bool   useMacd        = input.bool(true, "Require MACD histogram turning", group=gFlt, tooltip="Long: histogram rising on the reclaim bar. Short: histogram falling.")
+int    macdFast       = input.int(12, "MACD fast", minval=1, group=gFlt)
+int    macdSlow       = input.int(26, "MACD slow", minval=2, group=gFlt)
+int    macdSigLen     = input.int(9, "MACD signal", minval=1, group=gFlt)
+string maType         = input.string("EMA", "MA type", options=["EMA", "SMA"], group=gFlt)
+int    maFastLen      = input.int(50, "MA fast", minval=2, group=gFlt)
+int    maLongLen      = input.int(200, "MA long", minval=10, group=gFlt)
+float  maxChaseAtr    = input.float(2.5, "Max close beyond swept level (ATR)", minval=0.1, maxval=10.0, step=0.1, group=gFlt, tooltip="Skips entries where the reclaim candle already ran far from the level. Raise it for coins with large impulse candles.")
+bool   useTrendFilter = input.bool(false, "Require trend side of MA long", group=gFlt, tooltip="Off: MA long is visual regime context only. On: longs only above it, shorts only below it (fewer, more trend-aligned trades).")
+
+// ───────────── Inputs: exits ─────────────
+string gExit = "Exits"
+string slMethod    = input.string("Structure", "Stop method", options=["Structure", "ATR", "Percent"], group=gExit, tooltip="Structure: beyond the sweep extreme plus a buffer.")
+string tpMethod    = input.string("R multiple", "Target method", options=["R multiple", "Structure", "Percent"], group=gExit, tooltip="Structure: TP2 at the opposite swing level (falls back to R). Percent: TP1 at half the percent, TP2 at the full percent.")
+float  stopBufAtr  = input.float(0.3, "Structure stop buffer (ATR)", minval=0.0, maxval=5.0, step=0.05, group=gExit)
+float  slAtr       = input.float(2.0, "ATR stop (x ATR)", minval=0.1, maxval=20.0, step=0.1, group=gExit)
+float  slPerc      = input.float(3.0, "Percent stop %", minval=0.1, maxval=50.0, step=0.1, group=gExit) / 100.0
+float  tpPerc      = input.float(6.0, "Percent target %", minval=0.1, maxval=100.0, step=0.1, group=gExit) / 100.0
+float  minStopAtr  = input.float(0.5, "Minimum stop distance (ATR)", minval=0.1, maxval=10.0, step=0.1, group=gExit)
+float  maxStopPerc = input.float(15.0, "Maximum stop distance % (skip trade if wider)", minval=0.5, maxval=50.0, step=0.5, group=gExit, tooltip="Volatile coins need a wider cap; lower it for BTC-like volatility.") / 100.0
+float  tp1R        = input.float(1.0, "TP1 (R)", minval=0.2, maxval=20.0, step=0.1, group=gExit)
+float  tp2R        = input.float(2.0, "TP2 (R)", minval=0.2, maxval=20.0, step=0.1, group=gExit)
+int    tp1Qty      = input.int(50, "TP1 size (% of position)", minval=10, maxval=100, group=gExit)
+bool   useBE       = input.bool(true, "Move stop to break-even after TP1", group=gExit)
+int    beTicks     = input.int(2, "Break-even offset (ticks)", minval=0, maxval=1000, group=gExit)
+bool   useTrail    = input.bool(false, "ATR trailing stop", group=gExit)
+float  trailAtr    = input.float(2.5, "Trail distance (ATR)", minval=0.5, maxval=20.0, step=0.1, group=gExit)
+bool   exitOnInval = input.bool(true, "Close on structural invalidation", group=gExit, tooltip="Long: a close below the sweep low. Short: a close above the sweep high.")
+
+// ───────────── Inputs: visuals ─────────────
+string gVis = "Visuals"
+bool  showLevels    = input.bool(true, "Show swing levels", group=gVis)
+bool  showFar       = input.bool(false, "Show levels far from price", group=gVis)
+float nearAtr       = input.float(8.0, "Far level threshold (ATR)", minval=1.0, maxval=100.0, step=0.5, group=gVis)
+bool  showSweeps    = input.bool(true, "Mark sweeps", group=gVis)
+bool  showMas       = input.bool(true, "Show moving averages", group=gVis)
+bool  showLabels    = input.bool(true, "Show trade label (entry / SL / TP)", group=gVis)
+bool  showRiskLines = input.bool(true, "Show SL / TP segments at entry", group=gVis)
+int   riskLineLen   = input.int(12, "SL / TP segment length (bars)", minval=1, maxval=200, group=gVis)
+int   maxDrawn      = input.int(50, "Max trades drawn", minval=1, maxval=150, group=gVis)
+bool  showLiveStop  = input.bool(false, "Show live stop", group=gVis)
+bool  showRegime    = input.bool(true, "Shade bars below MA long", group=gVis)
+bool  showDebug     = input.bool(false, "Show blocked-signal markers", group=gVis, tooltip="Orange x = sweep and reclaim happened but a filter, cooldown, stop rule or open position blocked the entry.")
+
+// ───────────── Indicators (evaluated on every bar) ─────────────
+float atr     = ta.atr(atrLen)
+float rsiVal  = ta.rsi(close, rsiLen)
+[macdLine, macdSig, macdHist] = ta.macd(close, macdFast, macdSlow, macdSigLen)
+float emaFast = ta.ema(close, maFastLen)
+float smaFast = ta.sma(close, maFastLen)
+float emaLong = ta.ema(close, maLongLen)
+float smaLong = ta.sma(close, maLongLen)
+float maFast  = maType == "EMA" ? emaFast : smaFast
+float maLong  = maType == "EMA" ? emaLong : smaLong
+float volAvg  = ta.sma(volume, volLen)
+float ph      = ta.pivothigh(high, pivotLen, pivotLen)
+float pl      = ta.pivotlow(low, pivotLen, pivotLen)
+float priorHi = ta.highest(close, priorWindow)[1]
+float priorLo = ta.lowest(close, priorWindow)[1]
+
+// ───────────── Helpers ─────────────
+breakOnChange(float x) => x != x[1] ? na : x
+fmt(float x) => na(x) ? "-" : str.tostring(x, format.mintick)
+nearPrice(float x) => not na(x) and not na(atr) and (showFar or math.abs(x - close) <= nearAtr * atr)
+
+// ───────────── Levels ─────────────
+var float autoRes = na
+var float autoSup = na
+if not na(ph) and not na(atr) and (na(autoSup) or ph - autoSup >= minSwingAtr * atr)
+    autoRes := ph
+if not na(pl) and not na(atr) and (na(autoRes) or autoRes - pl >= minSwingAtr * atr)
+    autoSup := pl
+
+bool  manualOn = levelMode == "Manual" or (levelMode == "Hybrid" and time >= manualFrom)
+bool  tradeOn  = levelMode != "Manual" or time >= manualFrom
+float resLvl   = manualOn ? (manualRes > 0 ? manualRes : na) : autoRes
+float supLvl   = manualOn ? (manualSup > 0 ? manualSup : na) : autoSup
+
+// ───────────── Sweep state ─────────────
+var float swpLvlL  = na    // swing low that was swept
+var float swpExtL  = na    // lowest low since the sweep
+var int   swpBarL  = na
+var bool  swpVolL  = false
+var float usedLvlL = na    // last level that already had its one attempt
+var float swpLvlS  = na    // swing high that was swept
+var float swpExtS  = na    // highest high since the sweep
+var int   swpBarS  = na
+var bool  swpVolS  = false
+var float usedLvlS = na
+
+bool volSpike = not na(volAvg) and volAvg > 0 and volume > volAvg * volMult
+
+// Long side: sweep below the swing low, price arriving from above
+bool newLvlL = not na(supLvl) and (na(usedLvlL) or supLvl != usedLvlL) and (na(swpLvlL) or supLvl != swpLvlL)
+bool pierceL = barstate.isconfirmed and tradeOn and newLvlL and not na(atr) and low < supLvl - minPierceAtr * atr and not na(priorHi) and priorHi > supLvl
+if pierceL
+    swpLvlL := supLvl
+    swpExtL := low
+    swpBarL := bar_index
+    swpVolL := volSpike
+else if not na(swpLvlL)
+    swpExtL := math.min(swpExtL, low)
+    swpVolL := swpVolL or volSpike
+
+// Short side: sweep above the swing high, price arriving from below
+bool newLvlS = not na(resLvl) and (na(usedLvlS) or resLvl != usedLvlS) and (na(swpLvlS) or resLvl != swpLvlS)
+bool pierceS = barstate.isconfirmed and tradeOn and newLvlS and not na(atr) and high > resLvl + minPierceAtr * atr and not na(priorLo) and priorLo < resLvl
+if pierceS
+    swpLvlS := resLvl
+    swpExtS := high
+    swpBarS := bar_index
+    swpVolS := volSpike
+else if not na(swpLvlS)
+    swpExtS := math.max(swpExtS, high)
+    swpVolS := swpVolS or volSpike
+
+// ───────────── Reclaim events ─────────────
+bool depthOkL = not na(swpLvlL) and not na(swpExtL) and not na(atr) and swpLvlL - swpExtL <= maxPierceAtr * atr
+bool rclL     = barstate.isconfirmed and depthOkL and bar_index - swpBarL <= reclaimBars and close > swpLvlL + reclaimBufAtr * atr and (not requireDirBar or close > open)
+
+bool depthOkS = not na(swpLvlS) and not na(swpExtS) and not na(atr) and swpExtS - swpLvlS <= maxPierceAtr * atr
+bool rclS     = barstate.isconfirmed and depthOkS and bar_index - swpBarS <= reclaimBars and close < swpLvlS - reclaimBufAtr * atr and (not requireDirBar or close < open)
+
+// ───────────── Filters and state ─────────────
+var int lastExitBar = na
+if strategy.position_size == 0 and strategy.position_size[1] != 0
+    lastExitBar := bar_index
+bool cooldownOk = na(lastExitBar) or bar_index - lastExitBar >= cooldownBars
+bool inRange    = not useDateRange or (time >= rangeStart and time <= rangeEnd)
+bool canTrade   = inRange and tradeOn and strategy.position_size == 0 and cooldownOk and barstate.isconfirmed and not na(atr)
+bool allowLong  = tradeDir != "Short only"
+bool allowShort = tradeDir != "Long only"
+
+bool rsiOkL  = not useRsi or (not na(rsiVal) and rsiVal >= rsiLongMin and rsiVal <= rsiLongMax)
+bool rsiOkS  = not useRsi or (not na(rsiVal) and rsiVal >= rsiShortMin and rsiVal <= rsiShortMax)
+bool macdOkL = not useMacd or (not na(macdHist) and not na(macdHist[1]) and macdHist > macdHist[1])
+bool macdOkS = not useMacd or (not na(macdHist) and not na(macdHist[1]) and macdHist < macdHist[1])
+bool volOkL  = not useVolume or na(volAvg) or volAvg <= 0 or swpVolL
+bool volOkS  = not useVolume or na(volAvg) or volAvg <= 0 or swpVolS
+bool trendL  = not useTrendFilter or (not na(maLong) and close > maLong)
+bool trendS  = not useTrendFilter or (not na(maLong) and close < maLong)
+
+// ───────────── Stops and targets ─────────────
+calcStop(bool isLong, float ext) =>
+    float structStop = na(ext) or na(atr) ? na : isLong ? ext - stopBufAtr * atr : ext + stopBufAtr * atr
+    float atrStop    = na(atr) ? na : isLong ? close - slAtr * atr : close + slAtr * atr
+    float pctStop    = isLong ? close * (1 - slPerc) : close * (1 + slPerc)
+    float raw        = slMethod == "Structure" ? structStop : slMethod == "ATR" ? atrStop : pctStop
+    na(raw) or na(atr) ? na : isLong ? math.min(raw, close - minStopAtr * atr) : math.max(raw, close + minStopAtr * atr)
+
+calcTargets(bool isLong, float entry, float risk, float structT2) =>
+    float dir = isLong ? 1.0 : -1.0
+    float t1  = tpMethod == "Percent" ? entry * (1 + dir * tpPerc * 0.5) : entry + dir * tp1R * risk
+    float t2r = tpMethod == "Percent" ? entry * (1 + dir * tpPerc) : entry + dir * tp2R * risk
+    bool  sOk = tpMethod == "Structure" and not na(structT2) and (isLong ? structT2 > t1 : structT2 < t1)
+    [t1, sOk ? structT2 : t2r]
+
+validBracket(float risk) => not na(risk) and risk > 2 * syminfo.mintick and risk <= close * maxStopPerc
+
+float stopL   = calcStop(true, swpExtL)
+float riskL   = na(stopL) ? na : close - stopL
+float structL = not na(resLvl) and resLvl > close ? resLvl : na
+float stopS   = calcStop(false, swpExtS)
+float riskS   = na(stopS) ? na : stopS - close
+float structS = not na(supLvl) and supLvl < close ? supLvl : na
+
+// ───────────── Signals ─────────────
+bool chaseL = not na(swpLvlL) and not na(atr) and close - swpLvlL <= maxChaseAtr * atr
+bool sigL   = allowLong and canTrade and rclL and rsiOkL and macdOkL and volOkL and trendL and chaseL and validBracket(riskL)
+
+bool chaseS = not na(swpLvlS) and not na(atr) and swpLvlS - close <= maxChaseAtr * atr
+bool sigS   = allowShort and canTrade and not sigL and rclS and rsiOkS and macdOkS and volOkS and trendS and chaseS and validBracket(riskS)
+
+// ───────────── Orders ─────────────
+var float entryRef   = na
+var float riskDist   = na
+var float stopPx     = na
+var float tp1Px      = na
+var float tp2Px      = na
+var float structTp2  = na
+var bool  tp1Done    = false
+var float invalLevel = na
+var float trailPx    = na
+
+var array<label> tradeLabels = array.new<label>()
+var array<line>  tradeLines  = array.new<line>()
+
+drawRisk(float sl, float t1, float t2, string txt, bool isLong) =>
+    if showLabels
+        tradeLabels.push(label.new(bar_index, isLong ? low : high, txt, style=isLong ? label.style_label_up : label.style_label_down, color=color.new(isLong ? color.teal : color.maroon, 15), textcolor=color.white, size=size.small))
+        if tradeLabels.size() > maxDrawn
+            tradeLabels.shift().delete()
+    if showRiskLines
+        tradeLines.push(line.new(bar_index, sl, bar_index + riskLineLen, sl, color=color.new(color.red, 0), width=1))
+        tradeLines.push(line.new(bar_index, t1, bar_index + riskLineLen, t1, color=color.new(color.green, 30), width=1, style=line.style_dashed))
+        tradeLines.push(line.new(bar_index, t2, bar_index + riskLineLen, t2, color=color.new(color.green, 0), width=1))
+        while tradeLines.size() > maxDrawn * 3
+            tradeLines.shift().delete()
+
+if sigL
+    [t1, t2]   = calcTargets(true, close, riskL, structL)
+    entryRef   := close
+    riskDist   := riskL
+    stopPx     := stopL
+    structTp2  := structL
+    tp1Px      := t1
+    tp2Px      := t2
+    tp1Done    := false
+    trailPx    := na
+    invalLevel := swpExtL
+    strategy.entry("L", strategy.long, comment="L sweep-reclaim")
+    strategy.exit("L TP1", from_entry="L", qty_percent=tp1Qty, stop=math.round_to_mintick(stopPx), limit=math.round_to_mintick(tp1Px), comment_loss="SL", comment_profit="TP1")
+    strategy.exit("L TP2", from_entry="L", stop=math.round_to_mintick(stopPx), limit=math.round_to_mintick(tp2Px), comment_loss="SL", comment_profit="TP2")
+    drawRisk(stopPx, tp1Px, tp2Px, "LONG sweep-reclaim " + fmt(close) + "\nSL " + fmt(stopPx) + "  |  TP " + fmt(tp1Px) + " / " + fmt(tp2Px), true)
+    alert("LONG sweep-reclaim " + syminfo.ticker + " @ " + fmt(close) + " SL " + fmt(stopPx) + " TP1 " + fmt(tp1Px) + " TP2 " + fmt(tp2Px), alert.freq_once_per_bar_close)
+
+if sigS
+    [t1, t2]   = calcTargets(false, close, riskS, structS)
+    entryRef   := close
+    riskDist   := riskS
+    stopPx     := stopS
+    structTp2  := structS
+    tp1Px      := t1
+    tp2Px      := t2
+    tp1Done    := false
+    trailPx    := na
+    invalLevel := swpExtS
+    strategy.entry("S", strategy.short, comment="S sweep-reclaim")
+    strategy.exit("S TP1", from_entry="S", qty_percent=tp1Qty, stop=math.round_to_mintick(stopPx), limit=math.round_to_mintick(tp1Px), comment_loss="SL", comment_profit="TP1")
+    strategy.exit("S TP2", from_entry="S", stop=math.round_to_mintick(stopPx), limit=math.round_to_mintick(tp2Px), comment_loss="SL", comment_profit="TP2")
+    drawRisk(stopPx, tp1Px, tp2Px, "SHORT sweep-reclaim " + fmt(close) + "\nSL " + fmt(stopPx) + "  |  TP " + fmt(tp1Px) + " / " + fmt(tp2Px), false)
+    alert("SHORT sweep-reclaim " + syminfo.ticker + " @ " + fmt(close) + " SL " + fmt(stopPx) + " TP1 " + fmt(tp1Px) + " TP2 " + fmt(tp2Px), alert.freq_once_per_bar_close)
+
+// ───────────── Position management (runs on bar close) ─────────────
+bool inLong     = strategy.position_size > 0
+bool inShort    = strategy.position_size < 0
+bool justFilled = strategy.position_size != 0 and strategy.position_size[1] == 0
+
+// Re-anchor to the actual fill (next bar's open): keep the structural stop unless a gap put it on the wrong side
+if justFilled and not na(riskDist)
+    entryRef := strategy.position_avg_price
+    if inLong
+        if na(stopPx) or stopPx >= entryRef
+            stopPx := entryRef - riskDist
+        riskDist := entryRef - stopPx
+        [a1, a2] = calcTargets(true, entryRef, riskDist, structTp2)
+        tp1Px := a1
+        tp2Px := a2
+    if inShort
+        if na(stopPx) or stopPx <= entryRef
+            stopPx := entryRef + riskDist
+        riskDist := stopPx - entryRef
+        [b1, b2] = calcTargets(false, entryRef, riskDist, structTp2)
+        tp1Px := b1
+        tp2Px := b2
+
+// A partial exit adds a closed trade while the position stays open = TP1 filled
+if strategy.position_size != 0 and strategy.closedtrades > strategy.closedtrades[1]
+    tp1Done := true
+
+if strategy.position_size == 0
+    trailPx := na
+
+if inLong
+    float beL = entryRef + beTicks * syminfo.mintick
+    if useBE and tp1Done and beL < close
+        stopPx := math.max(stopPx, beL)
+    if useTrail and not na(atr)
+        trailPx := math.max(nz(trailPx, stopPx), close - trailAtr * atr)
+        stopPx  := math.max(stopPx, trailPx)
+    if exitOnInval and not na(invalLevel) and close < invalLevel
+        strategy.close("L", comment="Invalidated")
+    if not tp1Done
+        strategy.exit("L TP1", from_entry="L", qty_percent=tp1Qty, stop=math.round_to_mintick(stopPx), limit=math.round_to_mintick(tp1Px), comment_loss="SL", comment_profit="TP1")
+    strategy.exit("L TP2", from_entry="L", stop=math.round_to_mintick(stopPx), limit=math.round_to_mintick(tp2Px), comment_loss=tp1Done ? "BE/SL" : "SL", comment_profit="TP2")
+
+if inShort
+    float beS = entryRef - beTicks * syminfo.mintick
+    if useBE and tp1Done and beS > close
+        stopPx := math.min(stopPx, beS)
+    if useTrail and not na(atr)
+        trailPx := math.min(nz(trailPx, stopPx), close + trailAtr * atr)
+        stopPx  := math.min(stopPx, trailPx)
+    if exitOnInval and not na(invalLevel) and close > invalLevel
+        strategy.close("S", comment="Invalidated")
+    if not tp1Done
+        strategy.exit("S TP1", from_entry="S", qty_percent=tp1Qty, stop=math.round_to_mintick(stopPx), limit=math.round_to_mintick(tp1Px), comment_loss="SL", comment_profit="TP1")
+    strategy.exit("S TP2", from_entry="S", stop=math.round_to_mintick(stopPx), limit=math.round_to_mintick(tp2Px), comment_loss=tp1Done ? "BE/SL" : "SL", comment_profit="TP2")
+
+// ───────────── Retire sweep setups (one attempt per level) ─────────────
+if not na(swpLvlL)
+    bool tooDeepL = not na(atr) and not na(swpExtL) and swpLvlL - swpExtL > maxPierceAtr * atr
+    if rclL or tooDeepL or bar_index - swpBarL >= reclaimBars
+        usedLvlL := swpLvlL
+        swpLvlL  := na
+        swpExtL  := na
+        swpVolL  := false
+if not na(swpLvlS)
+    bool tooDeepS = not na(atr) and not na(swpExtS) and swpExtS - swpLvlS > maxPierceAtr * atr
+    if rclS or tooDeepS or bar_index - swpBarS >= reclaimBars
+        usedLvlS := swpLvlS
+        swpLvlS  := na
+        swpExtS  := na
+        swpVolS  := false
+
+// ───────────── Plots (price pane: MAs and price levels only) ─────────────
+float resPl = breakOnChange(nearPrice(resLvl) and tradeOn ? resLvl : na)
+float supPl = breakOnChange(nearPrice(supLvl) and tradeOn ? supLvl : na)
+
+plot(showMas ? maFast : na, "MA fast", color=color.new(color.orange, 20), linewidth=1)
+plot(showMas ? maLong : na, "MA long", color=color.new(color.purple, 0), linewidth=2)
+plot(showLevels ? resPl : na, "Swing high (resistance)", color=color.new(color.red, 20), linewidth=1, style=plot.style_linebr, display=display.pane)
+plot(showLevels ? supPl : na, "Swing low (support)", color=color.new(color.teal, 20), linewidth=1, style=plot.style_linebr, display=display.pane)
+plot(showLiveStop and strategy.position_size != 0 ? stopPx : na, "Live stop", color=color.new(color.red, 30), linewidth=1, style=plot.style_linebr, display=display.pane)
+plotshape(showSweeps and pierceL, "Sweep below swing low", shape.triangleup, location.belowbar, color=color.new(color.teal, 30), size=size.tiny, display=display.pane)
+plotshape(showSweeps and pierceS, "Sweep above swing high", shape.triangledown, location.abovebar, color=color.new(color.red, 30), size=size.tiny, display=display.pane)
+bgcolor(showRegime and not na(maLong) and close < maLong ? color.new(color.red, 92) : na, title="Below MA long (visual only)")
+
+// Debug: sweep and reclaim happened, entry blocked
+bool blockedLong  = showDebug and allowLong and rclL and not sigL
+bool blockedShort = showDebug and allowShort and rclS and not sigS
+plotchar(blockedLong, "Blocked long event", "x", location.belowbar, color=color.new(color.orange, 0), size=size.tiny, display=display.pane)
+plotchar(blockedShort, "Blocked short event", "x", location.abovebar, color=color.new(color.orange, 0), size=size.tiny, display=display.pane)

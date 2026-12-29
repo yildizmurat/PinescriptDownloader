@@ -1,0 +1,180 @@
+// ORB Strategy v2 - rewrite of the Flux Charts ORB indicator as a real strategy() so the
+// Strategy Tester handles fills, partial exits, commission, slippage and equity curve.
+//@version=6
+strategy('ORB Strategy v2', overlay = true, initial_capital = 100000, pyramiding = 0,
+     commission_type = strategy.commission.percent, commission_value = 0.02, slippage = 2,
+     process_orders_on_close = true, calc_on_every_tick = false, max_lines_count = 500)
+
+if not timeframe.isintraday or timeframe.in_seconds() > 15 * 60
+    runtime.error('ORB Strategy only works on intraday timeframes of 15 min or lower.')
+
+// ───────────── Inputs ─────────────
+G1 = 'Opening Range'
+orbMin         = input.int(30, 'ORB Length (min)', minval = 5, group = G1)
+entryWindowMin = input.int(180, 'Entry Window After Open (min)', minval = 5, group = G1)
+bufferATR      = input.float(0.05, 'Breakout Buffer (x ATR)', minval = 0, step = 0.01, group = G1)
+retestsNeeded  = input.int(0, 'Retests Required', minval = 0, maxval = 3, group = G1)
+maxTrades      = input.int(1, 'Max Trades / Day', minval = 1, maxval = 3, group = G1)
+maxFails       = input.int(2, 'Max Failed Breakouts / Day', minval = 1, group = G1)
+allowLong      = input.bool(true, 'Allow Long', group = G1)
+allowShort     = input.bool(true, 'Allow Short', group = G1)
+useCustom      = input.bool(false, 'Use Custom Session (else exchange regular session)', group = G1)
+customSess     = input.session('0930-1555', 'Custom Session', group = G1)
+
+G2 = 'Filters'
+minRangeD = input.float(0.15, 'Min ORB Range (x Daily ATR)', minval = 0, step = 0.05, group = G2)
+maxRangeD = input.float(1.0, 'Max ORB Range (x Daily ATR)', minval = 0.1, step = 0.05, group = G2)
+useVwap   = input.bool(true, 'VWAP Direction Filter', group = G2)
+useHtf    = input.bool(true, 'HTF EMA Trend Filter', group = G2)
+htfTf     = input.timeframe('60', 'HTF Timeframe', group = G2)
+htfLen    = input.int(50, 'HTF EMA Length', minval = 2, group = G2)
+useVol    = input.bool(true, 'Breakout Volume Filter', group = G2)
+volMult   = input.float(1.2, 'Volume > SMA(20) x', minval = 0.1, step = 0.1, group = G2)
+
+G3 = 'Risk'
+slMode       = input.string('ORB Mid', 'Stop-Loss', options = ['ORB Opposite', 'ORB Mid', 'ATR'], group = G3)
+slATR        = input.float(1.0, 'ATR Stop Mult (ATR mode)', minval = 0.1, step = 0.1, group = G3)
+minRiskATR   = input.float(0.5, 'Min Stop Distance (x ATR)', minval = 0.1, step = 0.1, group = G3)
+maxRiskD     = input.float(0.5, 'Skip Trade If Stop > x Daily ATR', minval = 0.05, step = 0.05, group = G3)
+riskPct      = input.float(0.5, 'Risk per Trade (% equity)', minval = 0.05, step = 0.05, group = G3)
+maxLeverage  = input.float(2.0, 'Max Leverage', minval = 0.1, step = 0.1, group = G3)
+
+G4 = 'Targets'
+tp1R   = input.float(1.0, 'TP1 (R)', minval = 0.1, step = 0.1, group = G4)
+tp1Pct = input.float(50, 'TP1 Size (% of position)', minval = 0, maxval = 100, group = G4)
+tp2R   = input.float(2.5, 'TP2 (R) - closes the rest', minval = 0.2, step = 0.1, group = G4)
+moveBE = input.bool(true, 'Move Stop to Break-Even After TP1', group = G4)
+
+// ───────────── Indicators (always computed at top level) ─────────────
+atr    = ta.atr(14)
+dAtr   = request.security(syminfo.tickerid, 'D', ta.atr(14)[1], lookahead = barmerge.lookahead_on)
+htfEma = request.security(syminfo.tickerid, htfTf, ta.ema(close, htfLen)[1], lookahead = barmerge.lookahead_on)
+vwap   = ta.vwap(hlc3)
+volAvg = ta.sma(volume, 20)
+
+// ───────────── Session detection ─────────────
+inSess  = not na(time(timeframe.period, customSess))
+newSess = useCustom ? inSess and not inSess[1] : session.isfirstbar_regular
+eod     = useCustom ? not inSess and inSess[1] : session.islastbar_regular
+
+// ───────────── State ─────────────
+var float orbH         = na
+var float orbL         = na
+var int   orbEnd       = na
+var int   sessStart    = na
+var bool  rangeReady   = false
+var bool  dayActive    = false
+var int   tradesToday  = 0
+var int   failsToday   = 0
+var int   bkDir        = 0     // 1 long breakout in progress, -1 short, 0 none
+var int   retests      = 0
+var bool  armed        = false // a position from this script is live / just entered
+var float entryRef     = na
+var float entryQty     = na
+var float slPrice      = na
+var float tp1Price     = na
+var float tp2Price     = na
+
+if newSess
+    if strategy.position_size != 0
+        strategy.close_all('New Session')
+    orbH        := high
+    orbL        := low
+    sessStart   := time
+    orbEnd      := time + orbMin * 60000
+    rangeReady  := false
+    dayActive   := true
+    tradesToday := 0
+    failsToday  := 0
+    bkDir       := 0
+    retests     := 0
+    armed       := false
+else if dayActive and not rangeReady
+    if time < orbEnd
+        orbH := math.max(orbH, high)
+        orbL := math.min(orbL, low)
+    else
+        rangeReady := true
+
+// ───────────── Signal logic ─────────────
+rangeSize = orbH - orbL
+rangeOK   = not na(dAtr) and rangeSize >= minRangeD * dAtr and rangeSize <= maxRangeD * dAtr
+inWindow  = not na(sessStart) and time <= sessStart + entryWindowMin * 60000
+canTrade  = dayActive and rangeReady and rangeOK and inWindow and not eod and not armed and strategy.position_size == 0 and tradesToday < maxTrades and failsToday < maxFails
+
+buffer     = bufferATR * atr
+longBreak  = close > orbH + buffer and allowLong
+shortBreak = close < orbL - buffer and allowShort
+
+bool sig = false
+if canTrade
+    if bkDir == 0
+        if longBreak
+            bkDir   := 1
+            retests := 0
+        else if shortBreak
+            bkDir   := -1
+            retests := 0
+    else
+        failed = bkDir == 1 ? close < orbH : close > orbL
+        if failed
+            failsToday += 1
+            bkDir      := 0
+        else if bkDir == 1 ? low <= orbH : high >= orbL
+            retests += 1
+
+    if bkDir != 0 and retests >= retestsNeeded
+        d       = bkDir
+        volOK   = not useVol or na(volAvg) or volume > volAvg * volMult
+        vwapOK  = not useVwap or (d == 1 ? close > vwap : close < vwap)
+        htfOK   = not useHtf or na(htfEma) or (d == 1 ? close > htfEma : close < htfEma)
+
+        if volOK and vwapOK and htfOK
+            float slRaw = switch slMode
+                'ORB Opposite' => d == 1 ? orbL : orbH
+                'ORB Mid'      => (orbH + orbL) / 2.0
+                => close - d * slATR * atr
+            float risk = math.max(math.abs(close - slRaw), minRiskATR * atr)
+            // stop must sit on the loss side of entry
+            if risk > 0 and (na(dAtr) or risk <= maxRiskD * dAtr)
+                float qty = strategy.equity * riskPct / 100.0 / (risk * syminfo.pointvalue)
+                qty := math.min(qty, strategy.equity * maxLeverage / (close * syminfo.pointvalue))
+                if syminfo.type != 'crypto'
+                    qty := math.floor(qty)
+                if qty > 0
+                    sig         := true
+                    entryRef    := close
+                    entryQty    := qty
+                    slPrice     := close - d * risk
+                    tp1Price    := close + d * risk * tp1R
+                    tp2Price    := close + d * risk * tp2R
+                    tradesToday += 1
+                    bkDir       := 0
+                    strategy.entry('ORB', d == 1 ? strategy.long : strategy.short, qty = qty)
+                    armed := true
+
+// ───────────── Trade management ─────────────
+if armed and not sig and strategy.position_size == 0
+    armed := false
+
+if armed
+    tp1Hit  = strategy.position_size != 0 and math.abs(strategy.position_size) < entryQty * 0.999
+    stopLvl = tp1Hit and moveBE ? entryRef : slPrice
+    if not tp1Hit and tp1Pct > 0
+        strategy.exit('TP1', 'ORB', qty_percent = tp1Pct, limit = tp1Price, stop = stopLvl)
+    strategy.exit('TP2', 'ORB', limit = tp2Price, stop = stopLvl)
+
+if eod
+    if strategy.position_size != 0
+        strategy.close_all('EOD')
+    armed     := false
+    dayActive := false
+
+// ───────────── Plots ─────────────
+plot(dayActive ? orbH : na, 'ORB High', color.green, 2, plot.style_linebr)
+plot(dayActive ? orbL : na, 'ORB Low', color.red, 2, plot.style_linebr)
+plot(armed ? slPrice : na, 'Stop', color.new(color.red, 30), 1, plot.style_linebr)
+plot(armed ? tp1Price : na, 'TP1', color.new(color.teal, 30), 1, plot.style_linebr)
+plot(armed ? tp2Price : na, 'TP2', color.new(color.teal, 30), 1, plot.style_linebr)
+plot(useVwap ? vwap : na, 'VWAP', color.new(color.orange, 40))
+bgcolor(dayActive and not rangeReady ? color.new(color.gray, 88) : na)

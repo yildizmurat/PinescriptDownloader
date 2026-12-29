@@ -1,0 +1,297 @@
+//@version=6
+indicator("ICT Liquidity Hunter", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500)
+
+// =========================================================================
+// INPUTS
+// =========================================================================
+grpStruct = "Structure"
+swingLen       = input.int(8, "Swing lookback (pivot)", minval=1, group=grpStruct, tooltip="Bars on each side used to confirm a swing high/low. Market structure (and therefore CHoCH) is confirmed with this delay.")
+maxZoneAge     = input.int(50, "Expire zone after (bars)", minval=1, group=grpStruct, tooltip="If price does not return to the OB/FVG zone within this many bars since it was drawn, the zone is invalidated and removed.")
+maxActiveZones = input.int(3, "Max. OB/FVG zones visible at once", minval=1, group=grpStruct, tooltip="Once this number is exceeded, the oldest zone is removed. Lower it for a cleaner chart.")
+minSwingATRmult = input.float(1.0, "Min. swing size (x ATR14)", minval=0, step=0.1, group=grpStruct, tooltip="A new swing high/low only counts as real structure if it moved at least this many ATR14 away from the previous opposite swing. Raise it to ignore minor noise; 0 disables the filter.")
+
+grpZones = "Order Block / FVG"
+showOB        = input.bool(true, "Show Order Blocks", group=grpZones)
+showFVG       = input.bool(true, "Show FVG", group=grpZones)
+zoneLookback  = input.int(20, "Search OB/FVG up to X bars back from CHoCH", minval=3, group=grpZones)
+minGapATRmult = input.float(0.0, "Minimum FVG filter (x ATR14)", minval=0, step=0.05, group=grpZones, tooltip="0 = no minimum size filter")
+extendZones   = input.bool(true, "Extend active zones until mitigated", group=grpZones)
+
+grpRej = "Rejection candle"
+rejMultiplier = input.float(2.0, "Multiple of average range", minval=1.0, step=0.1, group=grpRej)
+rejLookback   = input.int(20, "Average range period", minval=5, group=grpRej)
+closeRatio    = input.float(0.66, "Minimum close within % of candle range", minval=0.5, maxval=1.0, step=0.01, group=grpRej)
+onceReject    = input.bool(true, "Only 1 rejection per zone", group=grpRej)
+maxLiqLines   = input.int(3, "Max. liquidity lines visible", minval=1, group=grpRej, tooltip="Once this number is exceeded, the oldest liquidity line is removed.")
+maxLiqAge     = input.int(200, "Liquidity line max length (bars)", minval=1, group=grpRej, tooltip="A liquidity line is deleted once it has extended this many bars to the right without being replaced.")
+
+grpStyle = "Style"
+showSwings = input.bool(false, "Show swing points", group=grpStyle)
+colBullOB  = input.color(color.new(color.teal, 80),   "Bullish OB color",  group=grpStyle)
+colBearOB  = input.color(color.new(color.red, 80),    "Bearish OB color",  group=grpStyle)
+colBullFVG = input.color(color.new(color.blue, 85),   "Bullish FVG color", group=grpStyle)
+colBearFVG = input.color(color.new(color.orange, 85), "Bearish FVG color", group=grpStyle)
+colLiqBuy  = input.color(color.lime, "Liquidity color (bullish rejection)", group=grpStyle)
+colLiqSell = input.color(color.red,  "Liquidity color (bearish rejection)", group=grpStyle)
+
+// =========================================================================
+// DATA TYPES
+// =========================================================================
+type Zone
+    float top
+    float bottom
+    int   dir          // 1 = bullish (support, below) / -1 = bearish (resistance, above)
+    box   b
+    bool  rejected
+    int   createdBar
+    int   lastTouchBar // bar_index of the most recent bar that touched this zone (na if none yet)
+
+var Zone[] zones = array.new<Zone>()
+
+type LiqMark
+    line  l
+    label lbl
+    int   createdBar
+
+var LiqMark[] liqMarks = array.new<LiqMark>()
+
+f_pushLiq(l, lbl) =>
+    array.push(liqMarks, LiqMark.new(l, lbl, bar_index))
+    if array.size(liqMarks) > maxLiqLines
+        old = array.shift(liqMarks)
+        line.delete(old.l)
+        label.delete(old.lbl)
+
+// delete liquidity lines that have extended more than maxLiqAge bars to the
+// right; otherwise keep their label riding the line's right edge so it
+// travels forward with it instead of staying pinned to the rejection candle
+f_expireLiq() =>
+    if array.size(liqMarks) > 0
+        for i = array.size(liqMarks) - 1 to 0
+            m = array.get(liqMarks, i)
+            if (bar_index - m.createdBar) > maxLiqAge
+                line.delete(m.l)
+                label.delete(m.lbl)
+                array.remove(liqMarks, i)
+            else
+                label.set_x(m.lbl, bar_index)
+    true
+
+// =========================================================================
+// MARKET STRUCTURE / CHoCH
+// =========================================================================
+ph = ta.pivothigh(swingLen, swingLen)
+pl = ta.pivotlow(swingLen, swingLen)
+atr14 = ta.atr(14)
+
+// Alternating (zigzag-style) swing structure: a new pivot only becomes the
+// active swing point if it alternates with the previously confirmed one
+// (high -> low -> high -> low ...), AND it moved far enough (in ATR) from
+// that previous opposite swing to count as real structure rather than
+// internal noise. Consecutive pivots on the same side just replace the
+// reference with the more extreme value.
+//
+// The CHoCH itself is checked live, every bar: it is simply the first time
+// price closes back through the currently active opposite swing level
+// since the trend last flipped. This live check (rather than retroactively
+// matching a multi-swing pattern) is what a streaming indicator needs -
+// waiting to "resolve" a pattern first inevitably means checking for the
+// break only after price has already moved past the level, which fires on
+// an unrelated, much later, essentially random crossing instead.
+var float lastSwingHigh = na
+var float lastSwingLow  = na
+var int   lastPivotDir  = 0   // 1 = last confirmed swing was a high, -1 = a low
+
+if not na(ph)
+    bigEnoughH = na(lastSwingLow) or na(atr14) or minSwingATRmult <= 0 or math.abs(ph - lastSwingLow) >= atr14 * minSwingATRmult
+    if lastPivotDir <= 0
+        if na(lastSwingHigh) or bigEnoughH
+            lastSwingHigh := ph
+            lastPivotDir := 1
+    else
+        lastSwingHigh := math.max(lastSwingHigh, ph)
+
+if not na(pl)
+    bigEnoughL = na(lastSwingHigh) or na(atr14) or minSwingATRmult <= 0 or math.abs(pl - lastSwingHigh) >= atr14 * minSwingATRmult
+    if lastPivotDir >= 0
+        if na(lastSwingLow) or bigEnoughL
+            lastSwingLow := pl
+            lastPivotDir := -1
+    else
+        lastSwingLow := math.min(lastSwingLow, pl)
+
+var int trend = 0   // 1 bullish, -1 bearish, 0 undefined
+
+bool chochUp = false
+bool chochDn = false
+
+// first bullish break of the active swing high while trend was not already bullish
+if not na(lastSwingHigh) and ta.crossover(close, lastSwingHigh) and trend <= 0
+    chochUp := true
+    trend := 1
+
+// first bearish break of the active swing low while trend was not already bearish
+if not na(lastSwingLow) and ta.crossunder(close, lastSwingLow) and trend >= 0
+    chochDn := true
+    trend := -1
+
+plotshape(showSwings ? ph : na, title="Swing High", style=shape.triangledown, location=location.abovebar, color=color.gray, size=size.tiny, offset=-swingLen)
+plotshape(showSwings ? pl : na, title="Swing Low",  style=shape.triangleup,   location=location.belowbar, color=color.gray, size=size.tiny, offset=-swingLen)
+
+if chochUp
+    label.new(bar_index, low, "CHoCH▲", style=label.style_label_up, color=color.new(color.lime, 0), textcolor=color.black, size=size.tiny)
+if chochDn
+    label.new(bar_index, high, "CHoCH▼", style=label.style_label_down, color=color.new(color.red, 0), textcolor=color.white, size=size.tiny)
+
+// =========================================================================
+// FUNCTIONS: FIND OB / FVG, CREATE ZONE, CLEAR ZONES
+// =========================================================================
+f_findOB(bullish, maxLookback) =>
+    float obHigh = na
+    float obLow  = na
+    int   obOff  = na
+    if bullish
+        for i = 1 to maxLookback
+            if close[i] < open[i]   // last bearish candle before the bullish impulse
+                obHigh := high[i]
+                obLow  := low[i]
+                obOff  := i
+                break
+    else
+        for i = 1 to maxLookback
+            if close[i] > open[i]   // last bullish candle before the bearish impulse
+                obHigh := high[i]
+                obLow  := low[i]
+                obOff  := i
+                break
+    [obHigh, obLow, obOff]
+
+f_findFVG(bullish, maxLookback) =>
+    float top    = na
+    float bottom = na
+    int   offL   = na
+    if bullish
+        for i = 1 to maxLookback
+            if low[i] > high[i + 2]
+                top    := low[i]
+                bottom := high[i + 2]
+                offL   := i + 2
+                break
+    else
+        for i = 1 to maxLookback
+            if high[i] < low[i + 2]
+                top    := low[i + 2]
+                bottom := high[i]
+                offL   := i + 2
+                break
+    [top, bottom, offL]
+
+f_pushZone(top, bottom, dir, boxRef) =>
+    array.push(zones, Zone.new(top, bottom, dir, boxRef, false, bar_index, na))
+    if array.size(zones) > maxActiveZones
+        old = array.shift(zones)
+        box.delete(old.b)
+
+f_clearZones() =>
+    if array.size(zones) > 0
+        for i = array.size(zones) - 1 to 0
+            z = array.get(zones, i)
+            box.delete(z.b)
+        array.clear(zones)
+
+// =========================================================================
+// 1) FIRST: check rejection/mitigation on the zones that ALREADY EXIST
+//    (created by the previous CHoCH). This runs BEFORE anything related to
+//    this bar's own CHoCH, so a zone can never be "rejected" on the same
+//    bar it is created — only on a future bar, once price truly returns.
+// =========================================================================
+rng      = high - low
+avgRange = ta.sma(high - low, rejLookback)
+
+f_expireLiq()
+
+var bool liqBullSignal = false
+var bool liqBearSignal = false
+liqBullSignal := false
+liqBearSignal := false
+
+if array.size(zones) > 0
+    for i = array.size(zones) - 1 to 0
+        zone = array.get(zones, i)
+
+        if extendZones
+            box.set_right(zone.b, bar_index)
+
+        touched = low <= zone.top and high >= zone.bottom
+        if touched
+            zone.lastTouchBar := bar_index
+
+        // the rejection candle can be the one that touches the zone, or the
+        // very next bar after a touch - not strictly only the touching bar
+        recentTouch = touched or (not na(zone.lastTouchBar) and (bar_index - zone.lastTouchBar) == 1)
+
+        bigCandle = rng >= avgRange * rejMultiplier
+        canReject = recentTouch and bigCandle and (not onceReject or not zone.rejected)
+
+        // SUPPORT zone (below, dir=1): rejection = strong bullish candle
+        if canReject and zone.dir == 1 and close > open and rng > 0 and (close - low) / rng >= closeRatio
+            lnBuy  = line.new(bar_index - 1, low, bar_index, low, extend=extend.right, color=colLiqBuy, style=line.style_solid, width=2)
+            lblBuy = label.new(bar_index, low, "Liquidity Level", style=label.style_label_up, color=color.new(colLiqBuy, 0), textcolor=color.black, size=size.tiny)
+            f_pushLiq(lnBuy, lblBuy)
+            zone.rejected := true
+            liqBullSignal := true
+
+        // RESISTANCE zone (above, dir=-1): rejection = strong bearish candle
+        if canReject and zone.dir == -1 and close < open and rng > 0 and (high - close) / rng >= closeRatio
+            lnSell  = line.new(bar_index - 1, high, bar_index, high, extend=extend.right, color=colLiqSell, style=line.style_solid, width=2)
+            lblSell = label.new(bar_index, high, "Liquidity Level", style=label.style_label_down, color=color.new(colLiqSell, 0), textcolor=color.white, size=size.tiny)
+            f_pushLiq(lnSell, lblSell)
+            zone.rejected := true
+            liqBearSignal := true
+
+        mitigated = (zone.dir == 1 and close < zone.bottom) or (zone.dir == -1 and close > zone.top)
+        expired   = (bar_index - zone.createdBar) > maxZoneAge
+
+        if mitigated or expired
+            box.delete(zone.b)
+            array.remove(zones, i)
+
+// =========================================================================
+// 2) THEN: if this bar produces a new CHoCH, clear the remaining zones and
+//    mark the OB/FVG zone on the correct side — ABOVE the breakout candle
+//    if the CHoCH is bearish (price is expected to return and get rejected
+//    downward there), BELOW it if the CHoCH is bullish. If no OB/FVG is
+//    found within the lookback, nothing is drawn.
+// =========================================================================
+if chochUp or chochDn
+    f_clearZones()
+
+if chochUp
+    if showOB
+        [obH, obL, obOff] = f_findOB(true, zoneLookback)
+        if not na(obH)
+            b = box.new(left=bar_index[obOff], top=obH, right=bar_index, bottom=obL, border_color=color.teal, bgcolor=colBullOB, extend=extend.none, text="OB", text_color=color.white, text_size=size.tiny)
+            f_pushZone(obH, obL, 1, b)
+    if showFVG
+        [fT, fB, fOff] = f_findFVG(true, zoneLookback)
+        if not na(fT) and (minGapATRmult <= 0 or (fT - fB) >= atr14 * minGapATRmult)
+            b2 = box.new(left=bar_index[fOff], top=fT, right=bar_index, bottom=fB, border_color=color.blue, bgcolor=colBullFVG, extend=extend.none, text="FVG", text_color=color.white, text_size=size.tiny)
+            f_pushZone(fT, fB, 1, b2)
+
+if chochDn
+    if showOB
+        [obH, obL, obOff] = f_findOB(false, zoneLookback)
+        if not na(obH)
+            b = box.new(left=bar_index[obOff], top=obH, right=bar_index, bottom=obL, border_color=color.red, bgcolor=colBearOB, extend=extend.none, text="OB", text_color=color.white, text_size=size.tiny)
+            f_pushZone(obH, obL, -1, b)
+    if showFVG
+        [fT, fB, fOff] = f_findFVG(false, zoneLookback)
+        if not na(fT) and (minGapATRmult <= 0 or (fT - fB) >= atr14 * minGapATRmult)
+            b2 = box.new(left=bar_index[fOff], top=fT, right=bar_index, bottom=fB, border_color=color.orange, bgcolor=colBearFVG, extend=extend.none, text="FVG", text_color=color.white, text_size=size.tiny)
+            f_pushZone(fT, fB, -1, b2)
+
+// =========================================================================
+// ALERTS
+// =========================================================================
+alertcondition(liqBullSignal, title="Bullish rejection -> liquidity marked", message="Rejection candle at bullish OB/FVG zone (below). Liquidity marked at the low.")
+alertcondition(liqBearSignal, title="Bearish rejection -> liquidity marked", message="Rejection candle at bearish OB/FVG zone (above). Liquidity marked at the high.")

@@ -1,0 +1,243 @@
+//@version=5
+// Gold Signal TP-Line Fade (TradingView port of GoldSupportResistance_telegram.mq5 v1.42, Layer 3)
+// -----------------------------------------------------------------------------
+// Apply on a 5-minute XAU/USD chart (OANDA: XAUUSD).
+//
+// Watches the signal's six TP lines in BOTH directions:
+//   * price crosses a line from BELOW, clears the buffer, then retests the
+//     zone within the window -> SELL
+//   * price crosses a line from ABOVE, clears the buffer, then retests the
+//     zone within the window -> BUY
+// SL and TP of each fade order are both `fadeUsd` from the fill. One shot per
+// line per direction. A break only arms after price was actually seen on the
+// origin side of the line (no phantom breaks at load).
+//
+// Pine cannot read files, so the Telegram bridge does not work here. Two
+// level sources instead:
+//   * Manual (default): type today's six TPs (and optionally the BUY/SELL
+//     entries, drawn but never traded) into the inputs; the one-shot states
+//     reset daily at `resetHour` SGT.
+//   * Predicted: computes the levels inside TradingView at 08:00 / 19:00 SGT
+//     with the reverse-engineered instructor model (same coefficients as
+//     PredictedSignals.pine / predict_signals.py):
+//       P = close of the prior 5-min bar, A = H1 ATR(14)
+//       buy entry = P + 1, sell entry = P - 6
+//       buy  TP1/2/3 = buy  + A * {1.11, 2.03, 2.81}
+//       sell TP1/2/3 = sell - A * {0.89, 1.70, 2.44}
+//     All levels are rounded to whole dollars, matching the predictor's
+//     Telegram message - fully automatic, no daily typing.
+//
+// Draws the full 8-line signal like the EA: BUY/SELL entries solid, the six
+// TPs dotted. Only the TP lines are traded.
+//
+// Indicator, not a strategy: it draws the 8 bare lines (no labels, no trade
+// markers) and fires alert() messages - execution stays in MT5. Create ONE
+// alert on it with condition "Any alert() function call".
+//
+// Differences vs the MT5 EA (TradingView limitations):
+//   * Historical bars are OHLC only, so state transitions use bar closes -
+//     an intrabar poke through the buffer that closes back inside does not
+//     arm here but might in MT5's tick logic.
+//   * No backtesting (that needs the strategy engine and its trade markers).
+// -----------------------------------------------------------------------------
+indicator("TP 8 Lines", overlay=true, max_lines_count=500)
+
+// --- Level source ---
+grpSrc     = "Levels source"
+useManual  = input.bool(true, "Manual TP levels (from today's Telegram signal)", group=grpSrc)
+sigStr     = input.string("", "Signal string from the bridge (buy|tp,tp,tp|sell|tp,tp,tp)", group=grpSrc)
+buyTPsStr  = input.string("4146,4160,4178", "BUY TP1,TP2,TP3 (when string empty)",  group=grpSrc)
+sellTPsStr = input.string("4105,4091,4077", "SELL TP1,TP2,TP3 (when string empty)", group=grpSrc)
+manBuyEnt  = input.float(0, "BUY entry line (0 = none; drawn only)",  group=grpSrc)
+manSellEnt = input.float(0, "SELL entry line (0 = none; drawn only)", group=grpSrc)
+resetHour  = input.int(8, "Manual mode: daily reset hour (SGT)", minval=0, maxval=23, group=grpSrc)
+
+// --- Predicted mode (same model as PredictedSignals.pine) ---
+grpModel = "Predicted mode (when manual is off)"
+amHour   = input.int(8,      "Session 1 hour (SGT)", minval=0, maxval=23, group=grpModel)
+pmHour   = input.int(19,     "Session 2 hour (SGT)", minval=0, maxval=23, group=grpModel)
+atrLen   = input.int(14,     "H1 ATR length", minval=1, group=grpModel)
+buyOff   = input.float(1,    "Buy entry offset (P +)",  group=grpModel)
+sellOff  = input.float(-6,   "Sell entry offset (P +)", group=grpModel)
+rb1      = input.float(1.11, "Buy TP1 x ATR",  group=grpModel)
+rb2      = input.float(2.03, "Buy TP2 x ATR",  group=grpModel)
+rb3      = input.float(2.81, "Buy TP3 x ATR",  group=grpModel)
+rs1      = input.float(0.89, "Sell TP1 x ATR", group=grpModel)
+rs2      = input.float(1.70, "Sell TP2 x ATR", group=grpModel)
+rs3      = input.float(2.44, "Sell TP3 x ATR", group=grpModel)
+
+// --- Fade parameters (mirror the EA inputs) ---
+grpTrade  = "Fade parameters"
+bufferPct = input.float(0.05, "Breakout buffer, % of level (InpRetestBufferPct)", step=0.01, group=grpTrade)
+windowMin = input.int(60,     "Retest window, minutes (0 = no limit)", minval=0, group=grpTrade)
+fadeUsd   = input.float(10.0, "SL & TP distance, USD (InpSigFadeUSD)", step=0.5, group=grpTrade)
+
+grpDraw   = "Drawing"
+buyColor  = input.color(color.purple, "BUY side lines",  group=grpDraw)
+sellColor = input.color(color.orange, "SELL side lines", group=grpDraw)
+segHours  = input.int(11, "Line length (hours)", minval=1, group=grpDraw)
+lineWidth = input.int(2,  "Entry line width",    minval=1, group=grpDraw)
+
+if timeframe.in_seconds() > 900
+    runtime.error("Apply this indicator on a 15-minute or faster chart (5-minute recommended).")
+
+// --- State: slots 0-2 = BUY TP1-3, 3-5 = SELL TP1-3; each line has an
+// --- up-break watcher (-> SELL) and a down-break watcher (-> BUY)
+var levels    = array.new_float(6, na)
+var upCrossed = array.new_bool(6, false)
+var upArmed   = array.new_bool(6, false)
+var upDone    = array.new_bool(6, true)
+var upArmedT  = array.new_int(6, 0)
+var dnCrossed = array.new_bool(6, false)
+var dnArmed   = array.new_bool(6, false)
+var dnDone    = array.new_bool(6, true)
+var dnArmedT  = array.new_int(6, 0)
+
+// drawing handles of the CURRENT signal - deleted before the next one draws,
+// so only the latest group of 8 lines is ever on the chart
+var gLines = array.new<line>()
+
+slotName(int i) =>
+    i < 3 ? "BUY TP" + str.tostring(i + 1) : "SELL TP" + str.tostring(i - 2)
+
+// "4146, 4160,4178" -> 3 floats (na when absent/unparsable)
+parse3(string s) =>
+    clean = str.replace_all(s, " ", "")
+    parts = str.split(clean, ",")
+    out = array.new_float(3, na)
+    if array.size(parts) > 0
+        for i = 0 to math.min(2, array.size(parts) - 1)
+            array.set(out, i, str.tonumber(array.get(parts, i)))
+    out
+
+// Load six levels and re-arm every watcher (one shot per line per direction)
+setLevels(float[] six) =>
+    for i = 0 to 5
+        lvl = array.get(six, i)
+        bad = na(lvl) or lvl <= 0
+        array.set(levels,    i, lvl)
+        array.set(upCrossed, i, false)
+        array.set(upArmed,   i, false)
+        array.set(upDone,    i, bad)
+        array.set(upArmedT,  i, 0)
+        array.set(dnCrossed, i, false)
+        array.set(dnArmed,   i, false)
+        array.set(dnDone,    i, bad)
+        array.set(dnArmedT,  i, 0)
+
+// One bare horizontal line (entries solid, TPs dotted) - no label
+drawLevel(float px, color col, bool dotted) =>
+    if not na(px) and px > 0
+        int x2 = time + segHours * 3600 * 1000
+        array.push(gLines, line.new(time, px, x2, px, xloc=xloc.bar_time, color=col,
+             width=dotted ? 1 : lineWidth,
+             style=dotted ? line.style_dotted : line.style_solid))
+
+// The full 8-line signal: BUY entry + TP1-3, SELL entry + TP1-3.
+// The previous signal's lines are removed first.
+drawSignal(float buyEntry, float sellEntry) =>
+    while array.size(gLines) > 0
+        line.delete(array.pop(gLines))
+    drawLevel(buyEntry, buyColor, false)
+    for i = 0 to 2
+        drawLevel(array.get(levels, i), buyColor, true)
+    drawLevel(sellEntry, sellColor, false)
+    for i = 3 to 5
+        drawLevel(array.get(levels, i), sellColor, true)
+
+// --- Level loading ---
+hSgt = hour(time,      "Asia/Singapore")
+mSgt = minute(time,    "Asia/Singapore")
+dSgt = dayofweek(time, "Asia/Singapore")     // 1=Sun ... 7=Sat
+isWeekday = dSgt >= 2 and dSgt <= 6
+
+atrH1 = request.security(syminfo.tickerid, "60", ta.atr(atrLen), lookahead=barmerge.lookahead_off)
+
+if useManual
+    // reload the typed levels once per weekday (and on the very first bar)
+    resetBar = isWeekday and hSgt == resetHour and mSgt == 0
+    if barstate.isfirst or resetBar
+        float bEnt = manBuyEnt
+        float sEnt = manSellEnt
+        b = parse3(buyTPsStr)
+        s = parse3(sellTPsStr)
+        // one-paste string from the bridge overrides the individual fields
+        if str.length(sigStr) > 0
+            seg = str.split(str.replace_all(sigStr, " ", ""), "|")
+            if array.size(seg) >= 4
+                bEnt := str.tonumber(array.get(seg, 0))
+                sEnt := str.tonumber(array.get(seg, 2))
+                b := parse3(array.get(seg, 1))
+                s := parse3(array.get(seg, 3))
+        six = array.new_float(6, na)
+        for i = 0 to 2
+            array.set(six, i,     array.get(b, i))
+            array.set(six, i + 3, array.get(s, i))
+        setLevels(six)
+        if resetBar
+            drawSignal(bEnt, sEnt)
+else
+    // predicted model, recomputed at 08:00 and 19:00 SGT; every level is
+    // rounded to whole dollars like predict_signals.py's Telegram message
+    isTrigger = isWeekday and (hSgt == amHour or hSgt == pmHour) and mSgt == 0
+    if isTrigger and not na(atrH1)
+        P    = close[1]
+        buy  = math.round(P + buyOff)
+        sell = math.round(P + sellOff)
+        six  = array.new_float(6, na)
+        array.set(six, 0, math.round(buy  + rb1 * atrH1))
+        array.set(six, 1, math.round(buy  + rb2 * atrH1))
+        array.set(six, 2, math.round(buy  + rb3 * atrH1))
+        array.set(six, 3, math.round(sell - rs1 * atrH1))
+        array.set(six, 4, math.round(sell - rs2 * atrH1))
+        array.set(six, 5, math.round(sell - rs3 * atrH1))
+        setLevels(six)
+        drawSignal(buy, sell)
+        alert("Predicted levels " + str.format_time(time, "yyyy-MM-dd HH:mm", "Asia/Singapore") + " SGT"
+             + " | BUY "  + str.tostring(buy, "#")
+             + " TP " + str.tostring(array.get(six, 0), "#") + "/" + str.tostring(array.get(six, 1), "#") + "/" + str.tostring(array.get(six, 2), "#")
+             + " | SELL " + str.tostring(sell, "#")
+             + " TP " + str.tostring(array.get(six, 3), "#") + "/" + str.tostring(array.get(six, 4), "#") + "/" + str.tostring(array.get(six, 5), "#"),
+             alert.freq_once_per_bar)
+
+// --- Fade engine: same state machine as the EA's UpdateSetup ---
+for i = 0 to 5
+    lvl = array.get(levels, i)
+    if not na(lvl) and lvl > 0
+        zTop = lvl * (1 + bufferPct / 100)
+        zBot = lvl * (1 - bufferPct / 100)
+        nm   = slotName(i)
+
+        // up-break watcher: crossed from below then retest -> SELL
+        if not array.get(upDone, i)
+            if not array.get(upArmed, i)
+                if close < lvl
+                    array.set(upCrossed, i, true)
+                if array.get(upCrossed, i) and close > zTop
+                    array.set(upArmed, i, true)
+                    array.set(upArmedT, i, time)
+            else if windowMin > 0 and time - array.get(upArmedT, i) > windowMin * 60000
+                array.set(upDone, i, true)
+            else if close < zTop
+                array.set(upDone, i, true)
+                alert("SELL XAUUSD ~" + str.tostring(close, format.mintick)
+                     + " (up-break retest of " + nm + " " + str.tostring(lvl, format.mintick)
+                     + ") SL " + str.tostring(close + fadeUsd, format.mintick)
+                     + " TP " + str.tostring(close - fadeUsd, format.mintick), alert.freq_once_per_bar)
+
+        // down-break watcher: crossed from above then retest -> BUY
+        if not array.get(dnDone, i)
+            if not array.get(dnArmed, i)
+                if close > lvl
+                    array.set(dnCrossed, i, true)
+                if array.get(dnCrossed, i) and close < zBot
+                    array.set(dnArmed, i, true)
+                    array.set(dnArmedT, i, time)
+            else if windowMin > 0 and time - array.get(dnArmedT, i) > windowMin * 60000
+                array.set(dnDone, i, true)
+            else if close > zBot
+                array.set(dnDone, i, true)
+                alert("BUY XAUUSD ~" + str.tostring(close, format.mintick)
+                     + " (down-break retest of " + nm + " " + str.tostring(lvl, format.mintick)
+                     + ") SL " + str.tostring(close - fadeUsd, format.mintick)
+                     + " TP " + str.tostring(close + fadeUsd, format.mintick), alert.freq_once_per_bar)

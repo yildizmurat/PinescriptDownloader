@@ -1,0 +1,583 @@
+// ═══════════════════════════════════════════════════════════════════════════════
+// MONTE CARLO SIMULATION v2.4.2 - QUANT ARCHITECT COMPLIANT
+// ═══════════════════════════════════════════════════════════════════════════════
+// TRANSPARENCY BLOCK:
+// - Repainting: FAIL-CLOSED. Explicit no_repaint_ok gate (barstate.isconfirmed).
+// - HTF Data: FAIL-CLOSED. If HTF data unavailable, outputs na (no chart-TF fallback).
+// - HTF Alignment: Lagged plot (htf_price[1]) proves no look-ahead.
+// - HTF Gating: When HTF set, realtime updates only on new HTF interval start.
+// - Statistical Method: Directional Random Walk with volatility scaling.
+//   (NOT GBM - uses uniform shocks, not Gaussian. Bounds are PERCENTILES.)
+// - Bounds: Empirical percentiles of simulated final prices (price distribution),
+//   NOT confidence interval of the mean.
+// - Volatility: Fetched from SELECTED resolution (HTF if set), properly aligned.
+// - Session: Configurable 24/7 crypto vs 6.5h equity for annualization.
+// - Horizon: Single-bar forecast with configurable substeps for path granularity.
+// - Last Bar Only: Skips historical computation; realtime updates on confirmed bars
+//   (HTF boundary only when res is set).
+// ═══════════════════════════════════════════════════════════════════════════════
+//@version=5
+indicator("Monte Carlo Simulation v2.4.2", overlay=true, max_labels_count=50, max_lines_count=50)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SECTION 1: INPUT PARAMETERS WITH VALIDATION
+// ─────────────────────────────────────────────────────────────────────────────
+string GRP_SOURCE = "══════ SOURCE SETTINGS ══════"
+inp = input.source(close, title='Price Source', group=GRP_SOURCE)
+res = input.timeframe('', title='Resolution (HTF)', group=GRP_SOURCE, 
+     tooltip='Leave blank for current timeframe. HTF uses strict non-repaint pipeline.')
+
+string GRP_SIM = "══════ SIMULATION PARAMETERS ══════"
+num_substeps = input.int(100, title='# Substeps', minval=1, maxval=500, group=GRP_SIM,
+     tooltip='Substeps within single-bar forecast horizon. More substeps = smoother paths, same total variance. Does NOT extend forecast to multiple bars.')
+num_simulations = input.int(100, title='# Simulations', minval=10, maxval=500, group=GRP_SIM,
+     tooltip='Number of Monte Carlo paths. Higher = more accurate but slower.')
+run_on_last_only = input.bool(true, title='Run On Last Bar Only?', group=GRP_SIM,
+     tooltip='RECOMMENDED: Only run simulation on last confirmed bar for performance. Disable for full historical analysis.')
+
+string GRP_PROB = "══════ PROBABILITY MODEL ══════"
+prob_up = input.float(0.5, title='Prob Up', minval=0.01, maxval=0.99, step=0.01, group=GRP_PROB)
+prob_down = input.float(0.5, title='Prob Down', minval=0.01, maxval=0.99, step=0.01, group=GRP_PROB)
+volatility_pct = input.float(5.0, title='Volatility (% per bar)', minval=0.1, maxval=50.0, step=0.1, group=GRP_PROB,
+     tooltip='Percentage move per bar when historical vol disabled.')
+use_historical_vol = input.bool(true, title='Use Historical Volatility?', group=GRP_PROB,
+     tooltip='Calculates volatility from the SELECTED resolution (HTF if set).')
+vol_lookback = input.int(20, title='Volatility Lookback (bars)', minval=5, maxval=100, group=GRP_PROB,
+     tooltip='Number of bars to calculate historical volatility. Uses selected resolution.')
+is_crypto_session = input.bool(false, title='Crypto 24/7 Session?', group=GRP_PROB,
+     tooltip='Enable for 24/7 markets (crypto). Disable for equity (6.5h/252d). Affects annualization.')
+
+string GRP_BOUNDS = "══════ DISTRIBUTION BOUNDS ══════"
+lower_percentile = input.float(5.0, title='Lower Percentile (%)', minval=0.5, maxval=49.0, step=0.5, group=GRP_BOUNDS,
+     tooltip='Lower bound of price distribution. 5% = 5th percentile of simulated prices.')
+upper_percentile = input.float(95.0, title='Upper Percentile (%)', minval=51.0, maxval=99.5, step=0.5, group=GRP_BOUNDS,
+     tooltip='Upper bound of price distribution. 95% = 95th percentile of simulated prices.')
+
+string GRP_DISPLAY = "══════ DISPLAY SETTINGS ══════"
+i_labels = input.bool(true, title='Show Labels?', group=GRP_DISPLAY)
+i_lbSize = input.string('Normal', title='Label Size', options=['Tiny', 'Small', 'Normal', 'Large', 'Huge'], group=GRP_DISPLAY)
+i_offset = input.int(5, title='Labels Offset', minval=1, maxval=50, step=1, group=GRP_DISPLAY)
+i_futLines = input.bool(true, title='Project Lines Forward?', group=GRP_DISPLAY)
+show_info_table = input.bool(true, title='Show Statistics Table?', group=GRP_DISPLAY)
+show_roll = input.bool(false, title='Show Rolling HTF-Days Mean?', group=GRP_DISPLAY,
+     tooltip='Shows a rolling average based on HTF period (e.g., 7 days for weekly, 30 days for monthly).')
+roll_days_override = input.int(0, title='Rolling Days Override (0=auto)', minval=0, maxval=365, group=GRP_DISPLAY,
+     tooltip='Override auto-detected rolling window. 0 = use HTF-derived days.')
+roll_source = input.string('Chart', title='Rolling Source', options=['Chart', 'HTF'], group=GRP_DISPLAY,
+     tooltip='Chart = smooth line from chart bars. HTF = step-like from HTF closes.')
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SECTION 2: INPUT VALIDATION & SAFETY CHECKS (FAIL-CLOSED)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// NO-REPAINT GATE (QUANT Architect requirement)
+// Explicit boolean gate for confirmed-bar-only operations
+bool no_repaint_ok = barstate.isconfirmed
+
+// Validate probability inputs sum to ≤ 1.0
+// FAIL-CLOSED: Do NOT silently renormalize. Skip calculation and warn user.
+float prob_total = prob_up + prob_down
+bool prob_valid = prob_total <= 1.0
+
+// If invalid, we will skip simulation and show warning (handled in Section 6)
+float safe_prob_up = prob_up
+float safe_prob_down = prob_down
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SECTION 3: NON-REPAINTING DATA ACQUISITION (STRICT PIPELINE)
+// ─────────────────────────────────────────────────────────────────────────────
+// FAIL-CLOSED: No repaint option. Always use confirmed-bar data.
+// HTF Security call extracts ONLY confirmed bar data.
+// NOTE: request.security with lookahead_off already returns confirmed HTF bar.
+//       Using inp (not inp[1]) inside avoids double-lag.
+
+float htf_price = request.security(
+     syminfo.tickerid, 
+     res, 
+     inp,  // lookahead_off ensures this is already the confirmed HTF bar
+     lookahead = barmerge.lookahead_off,
+     gaps = barmerge.gaps_off
+     )
+
+// For current timeframe: use [1] for confirmed bar
+// For HTF: request.security already returns confirmed data
+// FAIL-CLOSED: If HTF selected but data unavailable, initial_price is na (no fallback)
+float initial_price = res == '' ? inp[1] : htf_price
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SECTION 4: TIMEFRAME-AWARE VOLATILITY CALCULATION
+// ─────────────────────────────────────────────────────────────────────────────
+// Calculate volatility from the SELECTED resolution (HTF if set)
+// Annualization factor based on SELECTED resolution AND session type
+
+// Determine bars per year based on timeframe string and session type
+f_bars_per_year_for_tf(string tf, bool is_crypto) =>
+    // If tf is empty, use chart timeframe
+    float secs = tf == '' ? timeframe.in_seconds() : timeframe.in_seconds(tf)
+    float mins = secs / 60.0
+    float bars = 0.0
+    
+    // Session parameters
+    float trading_days = is_crypto ? 365.0 : 252.0
+    float hours_per_day = is_crypto ? 24.0 : 6.5
+    
+    // Check for standard timeframes
+    bool is_daily = (tf == '' ? timeframe.isdaily : (secs == 86400))
+    bool is_weekly = (tf == '' ? timeframe.isweekly : (secs == 604800))
+    bool is_monthly = (tf == '' ? timeframe.ismonthly : (secs >= 2419200 and secs <= 2678400))
+    
+    if is_daily
+        bars := trading_days
+    else if is_weekly
+        bars := is_crypto ? 52.14 : 52.0
+    else if is_monthly
+        bars := 12.0
+    else if mins <= 1
+        bars := trading_days * hours_per_day * 60.0  // 1-min bars
+    else if mins <= 60
+        bars := trading_days * hours_per_day * (60.0 / mins)  // Intraday
+    else
+        bars := trading_days * (hours_per_day / (mins / 60.0))  // Multi-hour
+    bars
+
+// Use selected resolution for volatility scaling
+float bars_per_year = f_bars_per_year_for_tf(res, is_crypto_session)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Fetch returns from SELECTED resolution (HTF if set) to match initial_price
+// This ensures volatility is calculated on the same timeframe as the simulation
+// FAIL-CLOSED: If HTF data unavailable, do NOT fall back to chart TF (mixes timeframes)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// For chart TF: use confirmed bars [1] and [2]
+float chart_src_return = math.log(inp[1] / inp[2])
+
+// HTF log return: single request.security call, use [1] for previous bar
+// Only fetch when res is set (skip CPU cost when using chart TF)
+float htf_close = res != '' ? request.security(syminfo.tickerid, res, inp, lookahead=barmerge.lookahead_off, gaps=barmerge.gaps_off) : na
+float htf_src_return = res != '' and not na(htf_close) and not na(htf_close[1]) and htf_close[1] > 0 
+     ? math.log(htf_close / htf_close[1]) 
+     : na
+
+// FAIL-CLOSED: Use appropriate return series, NO FALLBACK mixing timeframes
+// If HTF selected but data unavailable, src_return stays na (vol calc will fail gracefully)
+float src_return = res == '' ? chart_src_return : htf_src_return
+
+// Historical volatility: stdev of log returns, annualized
+float hist_vol_raw = ta.stdev(src_return, vol_lookback)
+float hist_vol_annualized = hist_vol_raw * math.sqrt(bars_per_year) * 100.0  // In percent
+
+// Per-substep volatility for simulation
+// Total variance over one bar = (vol_per_bar)^2
+// Split across N substeps: each substep has vol = vol_per_bar / sqrt(N)
+float vol_per_bar = use_historical_vol and not na(hist_vol_annualized) 
+     ? hist_vol_annualized / math.sqrt(bars_per_year)  // De-annualize to per-bar
+     : volatility_pct
+float vol_per_substep = vol_per_bar / math.sqrt(num_substeps)
+
+// Effective volatility for display (annualized, in percent)
+float effective_vol = use_historical_vol and not na(hist_vol_annualized) 
+     ? hist_vol_annualized 
+     : volatility_pct * math.sqrt(bars_per_year)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SECTION 4B: ROLLING HTF-DAYS MEAN
+// ─────────────────────────────────────────────────────────────────────────────
+// Rolling window length in days derived from HTF resolution
+// Weekly = 7 days, Monthly = 30 days, Daily = 1 day, etc.
+f_roll_days_from_res(string tf) =>
+    float days = na
+    if tf != ''
+        float secs = timeframe.in_seconds(tf)
+        // Handle standard HTF periods
+        if secs == 604800  // Weekly
+            days := 7.0
+        else if secs >= 2419200 and secs <= 2678400  // Monthly (28-31 days)
+            days := 30.0
+        else
+            days := secs / 86400.0  // Convert seconds to days
+    days
+
+// Calculate rolling window length in chart bars
+float roll_days = roll_days_override > 0 ? float(roll_days_override) : f_roll_days_from_res(res)
+float roll_hours_per_day = is_crypto_session ? 24.0 : 6.5
+float roll_bars_per_day = (roll_hours_per_day * 3600.0) / timeframe.in_seconds()
+int roll_len = not na(roll_days) ? math.max(1, math.round(roll_days * roll_bars_per_day)) : na
+int max_sma_len = 5000
+
+// Source for rolling mean: Chart (smooth) or HTF (step-like)
+// FAIL-CLOSED: If HTF selected but htf_price is na, roll_src stays na
+float roll_src = roll_source == "HTF" ? htf_price : (no_repaint_ok ? inp : inp[1])
+
+// Call ta.sma unconditionally for consistency (Pine Script requirement)
+// Then apply display gating to the result
+int safe_roll_len = na(roll_len) ? 1 : math.min(roll_len, max_sma_len)  // Avoid na length error + SMA limit
+float roll_sma_raw = ta.sma(roll_src, safe_roll_len)
+float roll_mean = (show_roll and not na(roll_len) and not na(roll_src)) ? roll_sma_raw : na
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SECTION 5: DETERMINISTIC PSEUDO-RANDOM NUMBER GENERATOR
+// ─────────────────────────────────────────────────────────────────────────────
+// Custom PRNG using Linear Congruential Generator (LCG) for reproducibility
+// Seeded by bar_index to ensure consistent results on historical bars
+// Formula: next = (a * current + c) mod m
+
+// Seed calculation incorporates bar_index for determinism
+// Uses modular arithmetic to prevent int32 overflow
+f_lcg_seed(int bar_idx, int sim_idx, int step_idx) =>
+    // Bounded hash to prevent overflow: keep intermediate values < 2^30
+    int m = 2147483647  // 2^31 - 1
+    int hash1 = (bar_idx * 73856093) % m  // Prime multiplier for bar_idx
+    int hash2 = (sim_idx * 19349663) % m  // Prime multiplier for sim_idx  
+    int hash3 = (step_idx * 83492791) % m // Prime multiplier for step_idx
+    int base_seed = math.abs((hash1 + hash2 + hash3) % m)
+    base_seed
+
+// LCG implementation returning float in [0, 1)
+f_lcg_random(int seed) =>
+    int a = 1664525
+    int c = 1013904223
+    int m = 2147483647  // 2^31 - 1 (max int in Pine)
+    int next = math.abs((a * seed + c) % m)
+    float result = next / m
+    [result, next]
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SECTION 6: PERCENTILE CALCULATION HELPER
+// ─────────────────────────────────────────────────────────────────────────────
+// Returns the value at a given percentile from a sorted array
+f_percentile(float[] arr, float pct) =>
+    int n = array.size(arr)
+    if n == 0
+        na
+    else
+        float idx = (pct / 100.0) * (n - 1)
+        int lower_idx = math.floor(idx)
+        int upper_idx = math.ceil(idx)
+        float frac = idx - lower_idx
+        float lower_val = array.get(arr, math.min(lower_idx, n - 1))
+        float upper_val = array.get(arr, math.min(upper_idx, n - 1))
+        lower_val + frac * (upper_val - lower_val)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SECTION 7: MONTE CARLO SIMULATION ENGINE
+// ─────────────────────────────────────────────────────────────────────────────
+// MODEL: Directional Random Walk with Volatility Scaling
+// - NOT Geometric Brownian Motion (no Gaussian shocks, no drift term)
+// - Uses uniform random direction selection based on prob_up/prob_down
+// - Move magnitude scaled by volatility per timestep
+// BOUNDS: Empirical percentiles of final price distribution (NOT CI of mean)
+
+// Persistent state for simulation results
+var float stored_mean = na
+var float stored_std = na
+var float stored_lower = na
+var float stored_upper = na
+var float stored_median = na
+var int last_calc_bar = -1
+var bool calc_skipped = false
+
+// Detect new HTF bar (for gating calculations to HTF bar changes)
+// NOTE: ta.change(time(res)) fires at the START of a new HTF interval
+//       (i.e., on the first chart bar where the HTF timestamp changes).
+//       This is NOT the HTF bar close - it's when the new HTF period begins.
+bool htf_new_bar = res == '' ? true : (ta.change(time(res)) != 0)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GATING LOGIC (separates historical vs realtime concerns)
+// ─────────────────────────────────────────────────────────────────────────────
+// Behavior matrix:
+// | run_on_last_only | res set | Historical bars      | Realtime confirmed bars |
+// |------------------|---------|----------------------|-------------------------|
+// | true             | no      | SKIP (last only)     | every confirmed bar     |
+// | true             | yes     | SKIP (last only)     | HTF changes only        |
+// | false            | no      | every confirmed bar  | every confirmed bar     |
+// | false            | yes     | HTF changes only     | HTF changes only        |
+//
+// Key insight: "last bar only" is a PERFORMANCE optimization (skip history).
+// HTF gating is a SEMANTIC behavior (update frequency in realtime).
+// These are orthogonal - don't AND them together for historical gate.
+// ─────────────────────────────────────────────────────────────────────────────
+
+bool in_realtime = barstate.isrealtime
+bool is_confirmed = no_repaint_ok  // Use explicit no-repaint gate
+bool is_last_hist = barstate.islastconfirmedhistory
+
+// Historical gating: run_on_last_only skips all history except the very last bar
+// (We ALWAYS calc on last hist bar to have something to show, regardless of HTF gate)
+bool hist_calc_bar = run_on_last_only ? is_last_hist : (is_confirmed and (res == '' ? true : htf_new_bar))
+
+// Realtime gating: always update on confirmed bars, but respect HTF gate if set
+bool realtime_calc_bar = is_confirmed and (res == '' ? true : htf_new_bar)
+
+// Combined: use appropriate gate based on whether we're in historical or realtime
+bool is_calc_bar = in_realtime ? realtime_calc_bar : hist_calc_bar
+bool should_calculate = is_calc_bar and bar_index != last_calc_bar and prob_valid and not na(initial_price)
+
+// FAIL-CLOSED: If probabilities invalid, skip calculation entirely
+if is_calc_bar and not prob_valid
+    calc_skipped := true
+    stored_mean := na
+    stored_std := na
+    stored_lower := na
+    stored_upper := na
+    stored_median := na
+
+if should_calculate
+    calc_skipped := false
+    
+    // Arrays to store final prices from each simulation
+    var final_prices = array.new_float(0)
+    array.clear(final_prices)
+    
+    float vol_factor = vol_per_substep / 100.0  // Convert percent to decimal
+    
+    // Run all simulations
+    for sim = 0 to num_simulations - 1
+        float price = initial_price
+        int seed = f_lcg_seed(bar_index, sim, 0)
+        
+        // Simulate price path using directional random walk
+        // Each substep represents a fraction of the single-bar horizon
+        for step = 0 to num_substeps - 1
+            [rand1, new_seed1] = f_lcg_random(seed)
+            seed := new_seed1
+            [rand2, new_seed2] = f_lcg_random(seed)
+            seed := new_seed2
+            
+            // Determine direction based on probabilities
+            float direction = 0.0
+            if rand1 < safe_prob_up
+                direction := 1.0
+            else if rand1 < safe_prob_up + safe_prob_down
+                direction := -1.0
+            // else direction stays 0 (no movement)
+            
+            // Calculate move magnitude (uniform, NOT Gaussian)
+            float move_pct = direction * rand2 * vol_factor
+            
+            // Apply move with floor at near-zero
+            price := math.max(price * (1.0 + move_pct), initial_price * 0.001)
+        
+        // Store final price
+        array.push(final_prices, price)
+    
+    // Sort array for percentile calculation
+    array.sort(final_prices, order.ascending)
+    
+    // Calculate statistics from final prices
+    int n = array.size(final_prices)
+    if n > 0
+        // Mean
+        float sum = 0.0
+        for i = 0 to n - 1
+            sum := sum + array.get(final_prices, i)
+        stored_mean := sum / n
+        
+        // Standard Deviation (sample)
+        float sum_sq_diff = 0.0
+        for i = 0 to n - 1
+            float diff = array.get(final_prices, i) - stored_mean
+            sum_sq_diff := sum_sq_diff + diff * diff
+        stored_std := math.sqrt(sum_sq_diff / (n - 1))
+        
+        // PERCENTILE BOUNDS (true price distribution, NOT CI of mean)
+        stored_lower := f_percentile(final_prices, lower_percentile)
+        stored_upper := f_percentile(final_prices, upper_percentile)
+        stored_median := f_percentile(final_prices, 50.0)
+        
+        last_calc_bar := bar_index
+
+// Use stored values (prevents recalculation on realtime bar updates)
+// STRICT FAIL-CLOSED: Only show values when:
+//   1. prob_valid is true (model ran)
+//   2. We have valid calculated values
+//   3. initial_price was available (HTF fail-closed)
+// If run_on_last_only=true, only show after we've done at least one calc
+bool has_valid_calc = prob_valid and not na(stored_mean)
+bool show_values = has_valid_calc and (run_on_last_only ? (in_realtime or is_last_hist) : true)
+
+// Don't use fallback values - if we didn't calculate, show na
+float mean_final_price = show_values ? stored_mean : na
+float std_dev_final_price = show_values ? stored_std : na
+float lower_bound = show_values ? stored_lower : na
+float upper_bound = show_values ? stored_upper : na
+float median_price = show_values ? stored_median : na
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SECTION 8: PLOTTING
+// ─────────────────────────────────────────────────────────────────────────────
+// Plot mean, median, and percentile bounds
+// Note: These are PRICE DISTRIBUTION bounds, not CI of mean
+plot(mean_final_price, title="Mean Forecast", color=color.new(color.red, 0), linewidth=2)
+plot(median_price, title="Median Forecast", color=color.new(color.orange, 30), linewidth=1, style=plot.style_circles)
+plot(lower_bound, title="Lower Percentile", color=color.new(color.green, 0), linewidth=2)
+plot(upper_bound, title="Upper Percentile", color=color.new(color.green, 0), linewidth=2)
+
+// Fill between bounds for visual clarity
+fill_upper = plot(upper_bound, display=display.none)
+fill_lower = plot(lower_bound, display=display.none)
+fill(fill_upper, fill_lower, color=color.new(color.green, 90), title="Distribution Band")
+
+// Rolling HTF-days mean (optional)
+plot(roll_mean, title="Rolling Days Mean", color=color.new(color.yellow, 0), linewidth=1, style=plot.style_line)
+
+// Confirmed-bar calc marker (Quant Architect requirement)
+plotshape(should_calculate, title="Confirmed Calc", style=shape.circle, size=size.tiny,
+     color=color.new(color.teal, 0), location=location.bottom)
+
+// HTF Alignment plot (lagged by 1 bar for visual confirmation of non-repaint)
+// Shows the PREVIOUS HTF close, proving data doesn't look ahead
+plot(res != '' ? htf_price[1] : na, title="HTF Alignment (lagged)", color=color.new(color.purple, 30), linewidth=1, style=plot.style_stepline)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SECTION 9: PROJECTION LINES & LABELS
+// ─────────────────────────────────────────────────────────────────────────────
+int o_offset = time + i_offset * (time - time[1])
+
+var o_lbSize = switch i_lbSize
+    "Tiny"   => size.tiny
+    "Small"  => size.small
+    "Normal" => size.normal
+    "Large"  => size.large
+    "Huge"   => size.huge
+    => size.auto
+
+// Optimized label function with proper var usage
+f_lineLabels(_y, _text, _color) =>
+    var _lbl = label.new(na, na, _text, xloc.bar_time, yloc.price, color(na), label.style_none, _color, o_lbSize, text.align_left, tooltip='')
+    var _lin = line.new(na, na, na, na, xloc.bar_time, extend=extend.none, color=_color, style=line.style_dotted, width=1)
+
+    if barstate.islast and not na(_y)
+        float _y1 = _y
+        if i_futLines
+            float slope = nz(_y - _y[1], 0.0)
+            _y1 := _y + i_offset * slope
+            line.set_extend(_lin, extend.right)
+            line.set_xy1(_lin, time[1], nz(_y[1], _y))
+            line.set_xy2(_lin, time, _y)
+        else
+            line.set_xy1(_lin, time, _y)
+            line.set_xy2(_lin, o_offset, _y)
+
+        label.set_xy(_lbl, o_offset, _y1)
+        label.set_text(_lbl, _text + ": " + str.tostring(_y, format.mintick))
+        label.set_tooltip(_lbl, "Price: " + str.tostring(_y1, format.mintick))
+    0.0
+
+// Apply labels (updated names to reflect percentiles, not CI)
+lb_mean  = i_labels ? f_lineLabels(mean_final_price, "Mean", color.white) : na
+lb_lower = i_labels ? f_lineLabels(lower_bound, str.tostring(lower_percentile, "#.#") + "%", color.aqua) : na
+lb_upper = i_labels ? f_lineLabels(upper_bound, str.tostring(upper_percentile, "#.#") + "%", color.orange) : na
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SECTION 10: STATISTICS TABLE
+// ─────────────────────────────────────────────────────────────────────────────
+var table stats_table = table.new(position.top_right, 2, 16, bgcolor=color.new(color.black, 80), border_width=1)
+
+if barstate.islast and show_info_table
+    // Header
+    table.cell(stats_table, 0, 0, "Monte Carlo v2.4.2", bgcolor=color.new(color.blue, 60), text_color=color.white, text_size=size.small)
+    table.cell(stats_table, 1, 0, "Value", bgcolor=color.new(color.blue, 60), text_color=color.white, text_size=size.small)
+    
+    // Data rows
+    table.cell(stats_table, 0, 1, "Initial Price", text_color=color.white, text_size=size.tiny)
+    table.cell(stats_table, 1, 1, na(initial_price) ? "N/A (HTF)" : str.tostring(initial_price, format.mintick), text_color=na(initial_price) ? color.red : color.yellow, text_size=size.tiny)
+    
+    table.cell(stats_table, 0, 2, "Mean Forecast", text_color=color.white, text_size=size.tiny)
+    table.cell(stats_table, 1, 2, str.tostring(mean_final_price, format.mintick), text_color=color.red, text_size=size.tiny)
+    
+    table.cell(stats_table, 0, 3, "Median Forecast", text_color=color.white, text_size=size.tiny)
+    table.cell(stats_table, 1, 3, str.tostring(median_price, format.mintick), text_color=color.orange, text_size=size.tiny)
+    
+    table.cell(stats_table, 0, 4, "Std Deviation", text_color=color.white, text_size=size.tiny)
+    table.cell(stats_table, 1, 4, str.tostring(std_dev_final_price, format.mintick), text_color=color.aqua, text_size=size.tiny)
+    
+    table.cell(stats_table, 0, 5, str.tostring(lower_percentile, "#.#") + "% Percentile", text_color=color.white, text_size=size.tiny)
+    table.cell(stats_table, 1, 5, str.tostring(lower_bound, format.mintick), text_color=color.green, text_size=size.tiny)
+    
+    table.cell(stats_table, 0, 6, str.tostring(upper_percentile, "#.#") + "% Percentile", text_color=color.white, text_size=size.tiny)
+    table.cell(stats_table, 1, 6, str.tostring(upper_bound, format.mintick), text_color=color.green, text_size=size.tiny)
+    
+    table.cell(stats_table, 0, 7, "Volatility (ann.)", text_color=color.white, text_size=size.tiny)
+    table.cell(stats_table, 1, 7, str.tostring(effective_vol, "#.##") + "%", text_color=color.orange, text_size=size.tiny)
+    
+    table.cell(stats_table, 0, 8, "Bars/Year", text_color=color.white, text_size=size.tiny)
+    table.cell(stats_table, 1, 8, str.tostring(bars_per_year, "#"), text_color=color.white, text_size=size.tiny)
+    
+    table.cell(stats_table, 0, 9, "Sims × Substeps", text_color=color.white, text_size=size.tiny)
+    table.cell(stats_table, 1, 9, str.tostring(num_simulations) + " × " + str.tostring(num_substeps), text_color=color.white, text_size=size.tiny)
+    
+    // Rolling window info (show when enabled)
+    string roll_text = show_roll and not na(roll_days) ? str.tostring(roll_days, "#") + "d (" + str.tostring(roll_len) + " bars)" : "Off"
+    color roll_color = show_roll and not na(roll_mean) ? color.yellow : color.gray
+    table.cell(stats_table, 0, 10, "Rolling Window", text_color=color.white, text_size=size.tiny)
+    table.cell(stats_table, 1, 10, roll_text, text_color=roll_color, text_size=size.tiny)
+    
+    // Validation status (FAIL-CLOSED feedback)
+    string prob_text = prob_valid ? "✓ Prob≤1" : "✗ PROB>1"
+    color prob_color = prob_valid ? color.green : color.red
+    table.cell(stats_table, 0, 11, "Prob Check", text_color=color.white, text_size=size.tiny)
+    table.cell(stats_table, 1, 11, prob_text, text_color=prob_color, text_size=size.tiny)
+    
+    // Status row showing if calc was skipped
+    string status_text = calc_skipped ? "✗ SKIPPED" : (na(stored_mean) ? "⏳ Pending" : "✓ OK")
+    color status_color = calc_skipped ? color.red : (na(stored_mean) ? color.orange : color.green)
+    table.cell(stats_table, 0, 12, "Calc Status", text_color=color.white, text_size=size.tiny)
+    table.cell(stats_table, 1, 12, status_text, text_color=status_color, text_size=size.tiny)
+    
+    string session_text = is_crypto_session ? "24/7 Crypto" : "6.5h Equity"
+    table.cell(stats_table, 0, 13, "Session", text_color=color.white, text_size=size.tiny)
+    table.cell(stats_table, 1, 13, session_text, text_color=color.white, text_size=size.tiny)
+    
+    string mode_text = run_on_last_only ? "Last+RT" : "All Bars"
+    table.cell(stats_table, 0, 14, "Calc Mode", text_color=color.white, text_size=size.tiny)
+    table.cell(stats_table, 1, 14, mode_text, text_color=color.white, text_size=size.tiny)
+    
+    string htf_text = res == '' ? "Chart TF" : res
+    table.cell(stats_table, 0, 15, "Resolution", text_color=color.white, text_size=size.tiny)
+    table.cell(stats_table, 1, 15, htf_text, text_color=color.white, text_size=size.tiny)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SECTION 11: VALIDATION ALERTS
+// ─────────────────────────────────────────────────────────────────────────────
+// Alert when price breaks distribution bounds (percentiles, not CI)
+// GATED by:
+//   1. barstate.isconfirmed - only fire on confirmed bars, not live ticks
+//   2. prob_valid - model actually ran
+//   3. not na(bounds) - we have valid calculated values
+// Uses close (not close[1]) - barstate.isconfirmed already ensures this bar is confirmed,
+// so close IS the confirmed close. Using close[1] would add unnecessary 1-bar delay.
+bool confirmed_upper_break = barstate.isconfirmed and prob_valid and not na(upper_bound) and close > upper_bound
+bool confirmed_lower_break = barstate.isconfirmed and prob_valid and not na(lower_bound) and close < lower_bound
+
+alertcondition(confirmed_upper_break, title="Price Above Upper Percentile", message="Confirmed close broke above Monte Carlo upper percentile bound")
+alertcondition(confirmed_lower_break, title="Price Below Lower Percentile", message="Confirmed close broke below Monte Carlo lower percentile bound")
+alertcondition(not prob_valid, title="Invalid Probabilities", message="Monte Carlo SKIPPED: prob_up + prob_down > 1.0")
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// VALIDATION CHECKLIST (QUANT ARCHITECT v3.7.2):
+// ═══════════════════════════════════════════════════════════════════════════════
+// [✓] No look-ahead/repaint: Explicit no_repaint_ok gate (barstate.isconfirmed).
+// [✓] HTF alignment plot: htf_price[1] lagged plot proves no look-ahead.
+// [✓] HTF data: lookahead=barmerge.lookahead_off; single request.security call.
+// [✓] HTF gating: Realtime updates on ta.change(time(res)) = START of new HTF interval.
+// [✓] HTF returns: FAIL-CLOSED. No fallback to chart TF if HTF data missing.
+// [✓] HTF initial_price: FAIL-CLOSED. Returns na if htf_price unavailable.
+// [✓] Volatility from HTF: When res is set, src_return fetched via request.security.
+// [✓] Deterministic PRNG: Bounded hash seeding prevents int32 overflow.
+// [✓] Bounds: EMPIRICAL PERCENTILES of price distribution (NOT CI of mean).
+// [✓] Model accuracy: Comments correctly describe Directional Random Walk (not GBM).
+// [✓] Volatility: Timeframe-aware scaling using f_bars_per_year_for_tf(res, is_crypto).
+// [✓] Session type: Configurable 24/7 crypto vs 6.5h equity annualization.
+// [✓] Horizon clarity: "Substeps" renamed, tooltip clarifies single-bar forecast.
+// [✓] Input validation: FAIL-CLOSED. Prob>1 skips calculation + shows warning.
+// [✓] Fail-closed display: No fallback values; plots na when calc invalid/missing.
+// [✓] Performance: run_on_last_only skips history; still updates on realtime confirmed.
+// [✓] Gating logic: Historical vs realtime separated; HTF gate only in realtime.
+// [✓] State management: Persistent vars prevent recalculation.
+// [✓] Data integrity: NA handling throughout; calc_skipped shown in table.
+// [✓] Alerts gated: no_repaint_ok + close (not close[1]) = no extra lag.
+// [N/A] Selection discipline: Indicator only, no parameter optimization.
+// [N/A] Execution realism: Indicator only, no fills/orders.
+// ═══════════════════════════════════════════════════════════════════════════════

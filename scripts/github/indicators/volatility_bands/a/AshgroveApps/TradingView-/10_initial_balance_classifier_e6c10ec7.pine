@@ -1,0 +1,728 @@
+//@version=6
+// Product 10 — INITIAL BALANCE REGIME CLASSIFIER
+// Data status: CHART_OHLC_UTC
+// Validation: Pine static analysis only; no TradingView compilation implied.
+// No profitability, accuracy or execution guarantee.
+// Definitions:
+// - Initial balance = high/low of confirmed bars fully contained in the nominal UTC IB window; coverage requires consecutive starts verified against the previous time_close, exact time_close on every added bar and exact cumulative duration.
+// - IB complete = covered duration exactly equals ibMinutes with no gap and valid first-bar timing; IB locked only means no further bar can be added. Incomplete or timing-invalid IB blocks classification.
+//   Every first bar must have a known time_close equal to time + tfMinutes and inside the nominal IB window; a first bar can complete the IB only when it also starts at nominalSessionStartUtc and its duration exactly equals ibMinutes. A longer or close-misaligned first bar is never counted as complete.
+// - Session range = high/low of all confirmed bars whose full duration lies inside the nominal UTC session; crossing bars are excluded and flagged.
+//   A session with a boundary-crossing bar is not classified and is counted as missing; the last full-bar close is not presented as the nominal session close.
+// - Session continuity = every included in-session bar must start at the actual time_close of the previous included bar; missing time_close blocks the chain. Gaps are counted separately from IB gaps and block classification.
+// - Session bar duration = every included bar must have a known time_close equal to time + tfMinutes; duration mismatches are counted separately from continuity gaps and block classification.
+// - Session opening = the first observed in-session bar must start exactly at nominalSessionStartUtc; a mismatch sets sessionOpeningGap and is counted separately from internal session gaps.
+// - Rejected opening = a first in-session bar with a verified close beyond the nominal end is counted once as missing/boundary-incomplete and never opens a session or accumulates its data.
+//   An unknown opening close timestamp is counted once as missing/noClose and is never treated as a boundary crossing.
+// - Superseded session = a new sessionStart while a session is still active marks the previous session for forced close and blocks further accumulation into it.
+//   The forced close executes only on a bar with a verifiable time_close; if that timestamp is unavailable, the forced close and the pending new-session open are deferred to the next confirmed bar with a known close.
+//   No classification occurs on a bar without a known close, and no new bar is accumulated into the superseded session while the close is deferred.
+// - TREND_UP / TREND_DOWN = completed-session close beyond IB by at least extension multiple * IB width.
+// - EXPANSION = completed-session range >= expansion multiple * IB width with close inside IB; RANGE = none of the above.
+// - Alerts = only TREND_UP, TREND_DOWN and EXPANSION notify; RANGE is classified and shown but excluded from alertEligible.
+// - Session lifecycle = an active session opens on the first confirmed in-session bar and closes on the first confirmed bar whose UTC close reaches the nominal session end;
+//   classification requires a confirmed bar closing exactly at that nominal end and does not require an immediately following out-of-session bar.
+//   A changed nominal UTC session start while a session is still active force-closes the previous session before the new bar is accumulated; a forced or unobserved close is counted as missing, never classified.
+// - Classification timing = fires at the confirmed bar closing exactly at the nominal session end; alert.freq_once_per_bar_close fires at that same bar close.
+//   Sessions without that exact boundary bar are counted as missing, not delayed to a later bar.
+// - time_close availability = on non-time-based charts a realtime bar may not expose a close timestamp; barCloseKnown guards it and classification waits for a confirmed bar with a known close.
+// - Transition matrix = 16 counts of previous-regime to current-regime pairs ordered UU,UD,UE,UR,DU,DD,DE,DR,EU,ED,EE,ER,RU,RD,RE,RR where U=TREND_UP, D=TREND_DOWN, E=EXPANSION, R=RANGE; the first NEUTRAL predecessor is skipped.
+// - Time-to-break = confirmed bars after IB lock until price first leaves the locked IB; N/A when no breakout occurs, with observed bars stored separately.
+// - Max excursion = largest absolute high/low distance from the final IB midpoint over the session, computed at classification from session extremes and normalized by the ATR of the last confirmed in-session bar; N/A when that ATR is unavailable.
+// - Gap vs prior close = first observed session open minus the close on the previous confirmed bar.
+// - Volume confirmation = mean per-bar session volume above 1.2 times the 20-bar volume SMA captured on the last confirmed in-session bar; only bars with valid volume contribute.
+// - IB window precision = nominal coverage from ordinary OHLC bars (not split); a bar is added only when it starts at the previous bar's actual time_close, its own time_close matches its nominal duration, and its close is inside the IB window.
+//   Coverage counts only fully contained bars; every first and subsequent bar is checked against time_close, a shorter first bar is counted only when its close is valid, and truncation is reported without inflating covered minutes.
+//   Gaps, crossing bars, close mismatches and bar-boundary truncation are reported; actual chart anchoring beyond timestamp equality is not verified.
+// - Session grammar = exactly one literal HHMM-HHMM UTC range is accepted; colons, multi-range strings and malformed values fail before any timeframe check.
+// - Session timeframe check = preliminary arithmetic compatibility: start and duration are integer multiples of the chart timeframe.
+//   It does not verify actual chart bar anchoring and is not presented as proof of exact bar boundaries. If it fails, classification and alerts are suppressed.
+// - Second IB = optional, informational high/low of a second configured UTC window using only bars whose close is inside that window; consecutive coverage is not audited, so it is not equivalent to main IB precision. Grammar validity and timeframe check are displayed separately and neither gates main classification.
+// - Rolling frequencies = each regime count divided by n, accumulating with n.
+// - Missing = completed sessions not classified; incomplete or timing-invalid IB, invalid/zero-width IB, failed timeframe checks, boundary-crossing bars, session-wide gaps, session duration mismatches, unaligned openings and unobserved/forced nominal closes are counted independently.
+// - Freshness = confirmed bars since the last completed-session classification (N/A before the first).
+// - Dashboard status = CURRENT SESSION is WAITING before any lifecycle event, then IN PROGRESS on open and CLASSIFIED / MISSING afterward until the next session opens; LAST CLASSIFIED rows describe only the stored last classified session.
+// - n = classified completed sessions; Bars = barsSeen (confirmed bars only); State = derived regime status.
+//   Classification is diagnostic until minBars and n>=30 are met; alert activation is gated by those thresholds.
+
+indicator("10 Initial Balance Regime Classifier", overlay = true, max_lines_count = 40)
+
+string preset = input.string("Balanced", "Preset", options = ["Conservative", "Balanced", "Aggressive"], group = "01 · Signal logic", tooltip = "Changes technical sensitivity only; not returns or performance.")
+string session = input.session("0700-1200", "Session (UTC)", group = "00 · Data / source", tooltip = "Single HHMM-HHMM UTC range; preliminary timeframe compatibility check only.")
+int ibMinutes = input.int(60, "Initial balance minutes", minval = 15, maxval = 180, group = "01 · Signal logic", tooltip = "Length of the initial-balance window at session start.")
+float extMult = input.float(1.0, "Extension multiple of IB", minval = 0.2, maxval = 5, group = "01 · Signal logic", tooltip = "IB-width multiple required for a TREND_UP or TREND_DOWN label.")
+float expMult = input.float(2.0, "Expansion multiple of IB", minval = 1, maxval = 8, group = "01 · Signal logic", tooltip = "IB-width multiple required for an EXPANSION label.")
+bool secondIB = input.bool(false, "Second IB session", group = "01 · Signal logic", tooltip = "Enable a second optional initial-balance window for display only.")
+string secondSession = input.session("1300-1500", "Second IB session (UTC)", group = "00 · Data / source", tooltip = "Single HHMM-HHMM UTC range; informational second IB, does not gate classification.")
+bool showLines = input.bool(true, "Show IB lines", group = "99 · Display", tooltip = "Plot IB high, low and midpoint lines.")
+bool showTable = input.bool(true, "Show dashboard", group = "99 · Display", tooltip = "Show the status dashboard table.")
+string dashDensity = input.string("COMPACT", "Dashboard Density", options = ["COMPACT", "STANDARD", "DETAILED"], group = "99 · Display", tooltip = "COMPACT: essential info. STANDARD: operational + diagnostics. DETAILED: full diagnostic dashboard. UI only; no logic changes.")
+bool showMarkers = input.bool(true, "Show markers", group = "99 · Display", tooltip = "Show plotshape markers for completed-session TREND_UP, TREND_DOWN and EXPANSION classifications.")
+int minBars = input.int(30, "Minimum bars", minval = 1, group = "99 · Display", tooltip = "Minimum confirmed bars before regime labels are considered active.")
+
+bool confirmed = barstate.isconfirmed
+// barsSeen counts confirmed bars only; a developing realtime bar is excluded until it closes.
+var int confirmedBars = 0
+if confirmed
+    confirmedBars += 1
+int barsSeen = confirmedBars
+bool enoughData = barsSeen >= minBars
+string dataStatus = "CHART_OHLC_UTC"
+string validationLabel = "Pine: Static analysis only"
+
+float labelMult = preset == "Conservative" ? 1.25 : preset == "Aggressive" ? 0.8 : 1.0
+// ta.* calls stay unconditional so their internal series remain coherent.
+float atr14 = ta.atr(14)
+float volumeSma20 = ta.sma(volume, 20)
+f_isDigit(string ch) =>
+    float v = str.tonumber(ch)
+    str.length(ch) == 1 and not na(v) and v >= 0 and v <= 9
+
+// Accept only the literal HHMM-HHMM form; no colon normalization or interval lists.
+f_sessionGrammar(string raw) =>
+    bool shapeOk = str.length(raw) == 9 and str.substring(raw, 4, 5) == "-" and f_isDigit(str.substring(raw, 0, 1)) and f_isDigit(str.substring(raw, 1, 2)) and f_isDigit(str.substring(raw, 2, 3)) and f_isDigit(str.substring(raw, 3, 4)) and f_isDigit(str.substring(raw, 5, 6)) and f_isDigit(str.substring(raw, 6, 7)) and f_isDigit(str.substring(raw, 7, 8)) and f_isDigit(str.substring(raw, 8, 9))
+    bool result = false
+    if shapeOk
+        float sh = str.tonumber(str.substring(raw, 0, 2))
+        float sm = str.tonumber(str.substring(raw, 2, 4))
+        float eh = str.tonumber(str.substring(raw, 5, 7))
+        float em = str.tonumber(str.substring(raw, 7, 9))
+        result := sh >= 0 and sh <= 23 and sm >= 0 and sm <= 59 and eh >= 0 and eh <= 23 and em >= 0 and em <= 59
+    result
+
+// Bar duration in minutes, used to avoid extending the IB past its window.
+float tfMinutes = timeframe.in_seconds() / 60.0
+// Preliminary timeframe compatibility check; it does not verify actual chart bar anchoring.
+bool sessionGrammarOk = f_sessionGrammar(session)
+string sessionClean = session
+float sessStartMin = sessionGrammarOk ? str.tonumber(str.substring(sessionClean, 0, 2)) * 60.0 + str.tonumber(str.substring(sessionClean, 2, 4)) : na
+float sessEndMin = sessionGrammarOk ? str.tonumber(str.substring(sessionClean, 5, 7)) * 60.0 + str.tonumber(str.substring(sessionClean, 7, 9)) : na
+float sessDurationMin = sessionGrammarOk ? (sessEndMin >= sessStartMin ? sessEndMin - sessStartMin : 1440.0 - sessStartMin + sessEndMin) : na
+bool sessionTfOk = sessionGrammarOk and not na(sessDurationMin) and sessDurationMin > 0 and tfMinutes > 0 and math.abs(sessDurationMin / tfMinutes - math.round(sessDurationMin / tfMinutes)) < 0.0001 and math.abs(sessStartMin / tfMinutes - math.round(sessStartMin / tfMinutes)) < 0.0001
+bool secondGrammarOk = f_sessionGrammar(secondSession)
+string secondClean = secondSession
+float secondStartMin = secondGrammarOk ? str.tonumber(str.substring(secondClean, 0, 2)) * 60.0 + str.tonumber(str.substring(secondClean, 2, 4)) : na
+float secondEndMin = secondGrammarOk ? str.tonumber(str.substring(secondClean, 5, 7)) * 60.0 + str.tonumber(str.substring(secondClean, 7, 9)) : na
+float secondDurationMin = secondGrammarOk ? (secondEndMin >= secondStartMin ? secondEndMin - secondStartMin : 1440.0 - secondStartMin + secondEndMin) : na
+bool secondTfOk = not secondIB or (secondGrammarOk and not na(secondDurationMin) and secondDurationMin > 0 and tfMinutes > 0 and math.abs(secondDurationMin / tfMinutes - math.round(secondDurationMin / tfMinutes)) < 0.0001 and math.abs(secondStartMin / tfMinutes - math.round(secondStartMin / tfMinutes)) < 0.0001)
+
+// Session membership comes from time() with the UTC session argument; nominal boundaries are built from UTC date + configured HHMM.
+bool inSession = not na(time(timeframe.period, session, "UTC"))
+bool wasInSession = not na(time(timeframe.period, session, "UTC")[1])
+bool sessionStart = inSession and not wasInSession and confirmed
+float nominalSessionStartUtc = na
+float nominalSessionCloseUtc = na
+if sessionGrammarOk
+    int utcYear = year(time, "UTC")
+    int utcMonth = month(time, "UTC")
+    int utcDay = dayofmonth(time, "UTC")
+    float utcMinuteOfDay = hour(time, "UTC") * 60.0 + minute(time, "UTC")
+    float utcDayStart = timestamp("UTC", utcYear, utcMonth, utcDay, 0, 0, 0)
+    if sessEndMin >= sessStartMin
+        nominalSessionStartUtc := utcDayStart + sessStartMin * 60000.0
+        nominalSessionCloseUtc := utcDayStart + sessEndMin * 60000.0
+    else if utcMinuteOfDay >= sessStartMin
+        nominalSessionStartUtc := utcDayStart + sessStartMin * 60000.0
+        nominalSessionCloseUtc := utcDayStart + 1440.0 * 60000.0 + sessEndMin * 60000.0
+    else
+        nominalSessionStartUtc := utcDayStart - 1440.0 * 60000.0 + sessStartMin * 60000.0
+        nominalSessionCloseUtc := utcDayStart + sessEndMin * 60000.0
+float secondNominalStartUtc = na
+float secondNominalCloseUtc = na
+if secondGrammarOk
+    int secUtcYear = year(time, "UTC")
+    int secUtcMonth = month(time, "UTC")
+    int secUtcDay = dayofmonth(time, "UTC")
+    float secUtcMinuteOfDay = hour(time, "UTC") * 60.0 + minute(time, "UTC")
+    float secUtcDayStart = timestamp("UTC", secUtcYear, secUtcMonth, secUtcDay, 0, 0, 0)
+    if secondEndMin >= secondStartMin
+        secondNominalStartUtc := secUtcDayStart + secondStartMin * 60000.0
+        secondNominalCloseUtc := secUtcDayStart + secondEndMin * 60000.0
+    else if secUtcMinuteOfDay >= secondStartMin
+        secondNominalStartUtc := secUtcDayStart + secondStartMin * 60000.0
+        secondNominalCloseUtc := secUtcDayStart + 1440.0 * 60000.0 + secondEndMin * 60000.0
+    else
+        secondNominalStartUtc := secUtcDayStart - 1440.0 * 60000.0 + secondStartMin * 60000.0
+        secondNominalCloseUtc := secUtcDayStart + secondEndMin * 60000.0
+bool inSecond = secondIB and secondGrammarOk and not na(time(timeframe.period, secondSession, "UTC"))
+bool wasInSecond = secondIB and secondGrammarOk and not na(time(timeframe.period, secondSession, "UTC")[1])
+bool secondStart = inSecond and not wasInSecond and confirmed
+// Absolute bar close timestamp directly from time_close(), with an explicit na guard.
+float barCloseUtc = time_close
+bool barCloseKnown = not na(barCloseUtc)
+bool barFullyInSession = inSession and not na(nominalSessionCloseUtc) and barCloseKnown and barCloseUtc <= nominalSessionCloseUtc
+bool secondBarFullyInWindow = inSecond and not na(secondNominalCloseUtc) and barCloseKnown and barCloseUtc <= secondNominalCloseUtc
+
+var float ibHigh = na
+var float ibLow = na
+var bool ibLocked = false
+var bool ibComplete = false
+var float ibCoveredMinutes = 0.0
+var int ibLockBar = na
+var int barsAfterLock = 0
+var int ibStartTs = na
+var float ibExpectedNextStartUtc = na
+var bool ibGap = false
+var bool ibTimingInvalid = false
+var float sessionHigh = na
+var float sessionLow = na
+var float sessionClose = na
+var float sessionOpen = na
+var float priorClose = na
+var float lastIbHigh = na
+var float lastIbLow = na
+var float lastSessHigh = na
+var float lastSessLow = na
+var float lastSessionClose = na
+var string priorRegime = "NEUTRAL"
+var string prevRegime = "NEUTRAL"
+var array<int> trans = array.new_int(16, 0)
+var int nTrendUp = 0
+var int nTrendDn = 0
+var int nRange = 0
+var int nExpansion = 0
+var int sessionBars = 0
+var int ttbBars = 0
+var bool ibBroken = false
+var int lastTtb = na
+var int lastSessionBars = 0
+var float lastExcursion = na
+var int validVolBars = 0
+var float validVolSum = 0.0
+var float volSmaRef = na
+var bool lastVolConfirm = false
+var float lastGap = na
+var bool ibTruncated = false
+var bool sessionBoundaryIncomplete = false
+var float sessionExpectedNextStartUtc = na
+var bool sessionContinuityGap = false
+var bool sessionDurationInvalid = false
+var bool sessionOpeningGap = false
+var bool lastIbTruncated = false
+var bool lastIbGap = false
+var bool lastIbComplete = false
+var float lastIbCoveredMinutes = 0.0
+var float ib2High = na
+var float ib2Low = na
+var int missingSessions = 0
+var int incompleteSessions = 0
+var int approximateSessions = 0
+var int invalidIbSessions = 0
+var int boundaryIncompleteSessions = 0
+var int closeNotObservedSessions = 0
+var int forcedCloseSessions = 0
+var int sessionGapSessions = 0
+var int sessionDurationMismatchSessions = 0
+var int sessionOpeningGapSessions = 0
+var int lastClassBar = na
+var string lastSessionOutcome = "N/A"
+var float lastRejectedSessionStartUtc = na
+var string currentSessionStatus = "WAITING"
+var string currentSessionDetail = "no completed session yet"
+bool classificationNow = false
+var bool sessionActive = false
+var bool sessionSuperseded = false
+var bool pendingSessionOpen = false
+var float sessionExpectedCloseUtc = na
+var float activeNominalStartUtc = na
+var float sessionAtrRef = na
+bool contaminationClose = sessionActive and not na(activeNominalStartUtc) and not na(nominalSessionStartUtc) and nominalSessionStartUtc != activeNominalStartUtc
+if confirmed and sessionActive and sessionStart
+    sessionSuperseded := true
+    pendingSessionOpen := true
+
+// A bar crossing the nominal session end is excluded and registers incomplete session coverage.
+if inSession and confirmed and sessionActive and not sessionStart and not sessionSuperseded and not barFullyInSession
+    sessionBoundaryIncomplete := true
+
+// Continuation bars only; a new session is opened after any previous session is closed below.
+if inSession and confirmed and sessionActive and not sessionStart and not sessionSuperseded and barFullyInSession
+    sessionBars += 1
+    if not na(volume)
+        validVolBars += 1
+        validVolSum += volume
+    volSmaRef := volumeSma20
+    sessionHigh := math.max(sessionHigh, high)
+    sessionLow := math.min(sessionLow, low)
+    sessionClose := close
+    // Session continuity is checked on every included bar against the previous bar's actual close.
+    bool sessionGapByStart = na(sessionExpectedNextStartUtc) or time != sessionExpectedNextStartUtc
+    bool sessionGapByPrevClose = na(time_close[1]) or time_close[1] != time
+    if sessionGapByStart or sessionGapByPrevClose
+        sessionContinuityGap := true
+    bool sessionBarDurationMismatch = not barCloseKnown or barCloseUtc != time + tfMinutes * 60000.0
+    if sessionBarDurationMismatch
+        sessionDurationInvalid := true
+    sessionExpectedNextStartUtc := barCloseKnown ? barCloseUtc : na
+    // IB coverage requires consecutive starts from actual closes and an exact close on every added bar.
+    if not ibLocked
+        bool gapByStart = na(ibExpectedNextStartUtc) or time != ibExpectedNextStartUtc
+        bool gapByPrevClose = na(time_close[1]) or time_close[1] != time
+        if na(ibStartTs) or gapByStart or gapByPrevClose
+            ibGap := true
+            ibTimingInvalid := true
+            ibLocked := true
+            ibComplete := false
+            ibLockBar := bar_index
+            ibTruncated := true
+        else
+            float ibEndUtc = ibStartTs + ibMinutes * 60000.0
+            float expectedBarCloseUtc = time + tfMinutes * 60000.0
+            bool ibBarCloseMatchesDuration = barCloseKnown and barCloseUtc == expectedBarCloseUtc
+            bool ibBarFullyInside = expectedBarCloseUtc <= ibEndUtc
+            if ibBarCloseMatchesDuration and ibBarFullyInside
+                ibHigh := math.max(ibHigh, high)
+                ibLow := math.min(ibLow, low)
+                ibCoveredMinutes += tfMinutes
+                ibExpectedNextStartUtc := barCloseKnown ? barCloseUtc : na
+                ibComplete := math.abs(ibCoveredMinutes - ibMinutes) < 0.0001
+                if ibComplete
+                    ibLocked := true
+                    ibLockBar := bar_index
+                    ibTruncated := false
+            else
+                ibLocked := true
+                ibComplete := math.abs(ibCoveredMinutes - ibMinutes) < 0.0001
+                ibLockBar := bar_index
+                ibTimingInvalid := not ibBarCloseMatchesDuration
+                ibTruncated := not ibBarFullyInside
+    sessionAtrRef := atr14
+    // Breakout starts on the first bar strictly after IB lock; the locking bar is excluded.
+    if ibLocked and not na(ibLockBar) and bar_index > ibLockBar
+        barsAfterLock += 1
+        if not ibBroken and not na(ibHigh) and not na(ibLow) and (high > ibHigh or low < ibLow)
+            ibBroken := true
+            ttbBars := barsAfterLock
+
+if secondStart
+    ib2High := na
+    ib2Low := na
+if confirmed and inSecond and secondBarFullyInWindow
+    ib2High := na(ib2High) ? high : math.max(ib2High, high)
+    ib2Low := na(ib2Low) ? low : math.min(ib2Low, low)
+
+// Explicit close from time_close(); contamination force-closes the previous session before a new bar is accumulated.
+bool sessionCloseDue = confirmed and sessionActive and not na(sessionExpectedCloseUtc) and not na(barCloseUtc) and (barCloseUtc >= sessionExpectedCloseUtc or contaminationClose or sessionSuperseded)
+// A regular close is accepted only when an in-session bar closes exactly at the stored nominal end.
+bool sessionRegularCloseObserved = sessionCloseDue and not contaminationClose and not sessionSuperseded and barFullyInSession and barCloseUtc == sessionExpectedCloseUtc
+bool sessionForcedClose = sessionCloseDue and (contaminationClose or sessionSuperseded) and not sessionRegularCloseObserved
+
+// Classification happens on the explicit close bar, using only the just-completed session.
+if sessionCloseDue
+    if not ibLocked
+        ibLocked := true
+        ibComplete := math.abs(ibCoveredMinutes - ibMinutes) < 0.0001
+        ibLockBar := bar_index
+        ibTruncated := ibTruncated or not ibComplete
+    bool ibValid = not na(ibHigh) and not na(ibLow) and ibHigh > ibLow
+    bool sessionMetricsValid = not na(sessionHigh) and not na(sessionLow) and not na(sessionClose)
+    // Classification requires an observed bar close at the nominal end; boundary crossings, forced closes and unobserved closes are rejected.
+    if ibComplete and not ibTimingInvalid and ibValid and sessionTfOk and sessionMetricsValid and not sessionBoundaryIncomplete and not sessionContinuityGap and not sessionDurationInvalid and not sessionOpeningGap and sessionRegularCloseObserved and not sessionForcedClose
+        float width = ibHigh - ibLow
+        // Excursion is computed once from final IB midpoint and completed-session extremes.
+        float finalIbMid = (ibHigh + ibLow) / 2.0
+        float maxSessionDist = math.max(math.abs(sessionHigh - finalIbMid), math.abs(sessionLow - finalIbMid))
+        float classifiedExcursion = not na(sessionAtrRef) and sessionAtrRef > 0 ? maxSessionDist / sessionAtrRef : na
+        string classified = "RANGE"
+        if sessionClose >= ibHigh + width * extMult * labelMult
+            classified := "TREND_UP"
+        else if sessionClose <= ibLow - width * extMult * labelMult
+            classified := "TREND_DOWN"
+        else if sessionClose <= ibHigh and sessionClose >= ibLow and sessionHigh - sessionLow >= width * expMult
+            classified := "EXPANSION"
+
+        int currIdx = classified == "TREND_UP" ? 0 : classified == "TREND_DOWN" ? 1 : classified == "EXPANSION" ? 2 : 3
+        // The initial NEUTRAL predecessor is not a RANGE observation.
+        if prevRegime != "NEUTRAL"
+            int prevIdx = prevRegime == "TREND_UP" ? 0 : prevRegime == "TREND_DOWN" ? 1 : prevRegime == "EXPANSION" ? 2 : 3
+            int tIdx = prevIdx * 4 + currIdx
+            array.set(trans, tIdx, array.get(trans, tIdx) + 1)
+        prevRegime := classified
+        priorRegime := classified
+
+        lastIbHigh := ibHigh
+        lastIbLow := ibLow
+        lastSessHigh := sessionHigh
+        lastSessLow := sessionLow
+        lastSessionClose := sessionClose
+        lastTtb := ibBroken ? ttbBars : na
+        lastSessionBars := sessionBars
+        lastIbTruncated := ibTruncated
+        lastIbGap := ibGap
+        lastIbComplete := true
+        lastIbCoveredMinutes := ibCoveredMinutes
+        lastExcursion := classifiedExcursion
+        lastVolConfirm := validVolBars > 0 and not na(volSmaRef) and (validVolSum / validVolBars) > volSmaRef * 1.2
+        lastGap := not na(sessionOpen) and not na(priorClose) ? sessionOpen - priorClose : na
+        lastClassBar := barsSeen
+        lastSessionOutcome := "CLASSIFIED"
+        currentSessionStatus := "CLASSIFIED"
+        currentSessionDetail := "exact close classified"
+        classificationNow := true
+
+        if classified == "TREND_UP"
+            nTrendUp += 1
+        else if classified == "TREND_DOWN"
+            nTrendDn += 1
+        else if classified == "EXPANSION"
+            nExpansion += 1
+        else if classified == "RANGE"
+            nRange += 1
+    else
+        missingSessions += 1
+        if not ibComplete
+            incompleteSessions += 1
+        if not ibValid
+            invalidIbSessions += 1
+        if not sessionTfOk
+            approximateSessions += 1
+        if sessionBoundaryIncomplete
+            boundaryIncompleteSessions += 1
+        if not sessionRegularCloseObserved
+            closeNotObservedSessions += 1
+        if sessionForcedClose
+            forcedCloseSessions += 1
+        if sessionContinuityGap
+            sessionGapSessions += 1
+        if sessionDurationInvalid
+            sessionDurationMismatchSessions += 1
+        if sessionOpeningGap
+            sessionOpeningGapSessions += 1
+        lastSessionOutcome := "MISSING"
+        currentSessionStatus := "MISSING"
+        currentSessionDetail := sessionSuperseded ? "superseded by new session" : sessionForcedClose ? "forced close rejected" : sessionDurationInvalid ? "bar duration mismatch" : sessionContinuityGap ? "session gap" : sessionOpeningGap ? "open misaligned" : "close rejected"
+    sessionActive := false
+    sessionSuperseded := false
+    sessionExpectedCloseUtc := na
+    activeNominalStartUtc := na
+
+// Open the new session after any previous session has been classified; this also handles deferred supersession.
+if confirmed and (sessionStart or contaminationClose or pendingSessionOpen) and barFullyInSession
+    bool openingAligned = not na(nominalSessionStartUtc) and time == nominalSessionStartUtc
+    bool firstBarDurationValid = barCloseKnown and barCloseUtc == time + tfMinutes * 60000.0
+    bool firstBarInsideIb = openingAligned and firstBarDurationValid and barCloseUtc <= nominalSessionStartUtc + ibMinutes * 60000.0
+    ibStartTs := time
+    ibExpectedNextStartUtc := barCloseKnown ? barCloseUtc : na
+    ibGap := false
+    ibTimingInvalid := not openingAligned
+    sessionBoundaryIncomplete := false
+    sessionExpectedNextStartUtc := barCloseKnown ? barCloseUtc : na
+    sessionOpeningGap := not openingAligned
+    sessionContinuityGap := false
+    sessionDurationInvalid := not firstBarDurationValid
+    ibHigh := na
+    ibLow := na
+    ibLocked := false
+    ibComplete := false
+    ibCoveredMinutes := 0.0
+    ibLockBar := na
+    barsAfterLock := 0
+    ibTruncated := false
+    if not openingAligned
+        ibTimingInvalid := true
+        ibLocked := true
+        ibLockBar := bar_index
+    else if math.abs(tfMinutes - ibMinutes) < 0.0001 and firstBarInsideIb
+        ibHigh := high
+        ibLow := low
+        ibCoveredMinutes := ibMinutes
+        ibComplete := true
+        ibLocked := true
+        ibLockBar := bar_index
+        ibTruncated := false
+    else if tfMinutes < ibMinutes and firstBarInsideIb
+        ibHigh := high
+        ibLow := low
+        ibCoveredMinutes := tfMinutes
+        ibTruncated := false
+    else
+        ibTimingInvalid := true
+        ibTruncated := tfMinutes > ibMinutes
+        ibLocked := true
+        ibLockBar := bar_index
+    sessionHigh := high
+    sessionLow := low
+    sessionClose := close
+    sessionOpen := open
+    priorClose := close[1]
+    sessionBars := 1
+    ttbBars := 0
+    ibBroken := false
+    validVolBars := 0
+    validVolSum := 0.0
+    if not na(volume)
+        validVolBars := 1
+        validVolSum := volume
+    volSmaRef := volumeSma20
+    sessionAtrRef := atr14
+    sessionActive := true
+    sessionExpectedCloseUtc := nominalSessionCloseUtc
+    activeNominalStartUtc := nominalSessionStartUtc
+    lastRejectedSessionStartUtc := na
+    sessionSuperseded := false
+    pendingSessionOpen := false
+    currentSessionStatus := "IN PROGRESS"
+    currentSessionDetail := sessionOpeningGap ? "open misaligned" : ibTimingInvalid ? "IB timing invalid" : ibLocked ? "IB locked" : "IB building"
+
+// Reject a first bar only when the close is verifiably beyond the nominal session end.
+bool openingBarCrossesClose = confirmed and (sessionStart or pendingSessionOpen) and not sessionActive and barCloseKnown and not na(nominalSessionCloseUtc) and barCloseUtc > nominalSessionCloseUtc
+if openingBarCrossesClose and (na(lastRejectedSessionStartUtc) or nominalSessionStartUtc != lastRejectedSessionStartUtc)
+    missingSessions += 1
+    boundaryIncompleteSessions += 1
+    pendingSessionOpen := false
+    lastRejectedSessionStartUtc := nominalSessionStartUtc
+    lastSessionOutcome := "MISSING"
+    currentSessionStatus := "MISSING"
+    currentSessionDetail := "opening bar crossed session close"
+
+// An unknown opening close is not a boundary crossing; it is recorded only as a missing/noClose rejection.
+bool openingCloseUnknown = confirmed and sessionStart and not sessionActive and not barCloseKnown and not na(nominalSessionStartUtc) and not na(nominalSessionCloseUtc)
+if openingCloseUnknown and (na(lastRejectedSessionStartUtc) or nominalSessionStartUtc != lastRejectedSessionStartUtc)
+    missingSessions += 1
+    closeNotObservedSessions += 1
+    lastRejectedSessionStartUtc := nominalSessionStartUtc
+    lastSessionOutcome := "MISSING"
+    currentSessionStatus := "MISSING"
+    currentSessionDetail := "opening close timestamp unknown"
+
+// Reset working state only when no session is active; explicit close preserves data until classification.
+if not sessionActive
+    ibHigh := na
+    ibLow := na
+    ibLocked := false
+    ibComplete := false
+    ibCoveredMinutes := 0.0
+    ibLockBar := na
+    barsAfterLock := 0
+    ibStartTs := na
+    ibExpectedNextStartUtc := na
+    ibGap := false
+    ibTimingInvalid := false
+    sessionBoundaryIncomplete := false
+    sessionExpectedNextStartUtc := na
+    sessionContinuityGap := false
+    sessionDurationInvalid := false
+    sessionOpeningGap := false
+    sessionHigh := na
+    sessionLow := na
+    sessionClose := na
+    sessionOpen := na
+    priorClose := na
+    sessionBars := 0
+    ttbBars := 0
+    ibBroken := false
+    ibTruncated := false
+    validVolBars := 0
+    validVolSum := 0.0
+    volSmaRef := na
+    sessionAtrRef := na
+
+// Display the developing IB when in session, otherwise the last completed IB.
+float ibH = inSession and not na(ibHigh) ? ibHigh : lastIbHigh
+float ibL = inSession and not na(ibLow) ? ibLow : lastIbLow
+float ibMid = not na(ibH) and not na(ibL) ? (ibH + ibL) / 2.0 : na
+float ibWidth = not na(ibH) and not na(ibL) ? ibH - ibL : na
+float sessH = inSession and not na(sessionHigh) ? sessionHigh : lastSessHigh
+float sessL = inSession and not na(sessionLow) ? sessionLow : lastSessLow
+float sessRange = not na(sessH) and not na(sessL) ? sessH - sessL : na
+
+int n = nTrendUp + nTrendDn + nRange + nExpansion
+string evidenceLabel = n < 30 ? "insufficient evidence" : "evidence ok"
+int freshness = na(lastClassBar) ? na : barsSeen - lastClassBar
+float freqTU = n > 0 ? 1.0 * nTrendUp / n : 0.0
+float freqTD = n > 0 ? 1.0 * nTrendDn / n : 0.0
+float freqEX = n > 0 ? 1.0 * nExpansion / n : 0.0
+float freqR = n > 0 ? 1.0 * nRange / n : 0.0
+
+string freshnessText = na(freshness) ? "N/A" : str.tostring(freshness, "#")
+bool activationReady = enoughData and n >= 30 and sessionTfOk and (na(freshness) or freshness <= 1440)
+string activationText = activationReady ? "gates met · next qualifying classification can alert" : "diagnostic only (alerts gated)"
+string missingText = "missing=" + str.tostring(missingSessions, "#") + " (incomplete=" + str.tostring(incompleteSessions, "#") + ", invalidIB=" + str.tostring(invalidIbSessions, "#") + ", tfCheck=" + str.tostring(approximateSessions, "#") + ", boundary=" + str.tostring(boundaryIncompleteSessions, "#") + ", sessionGap=" + str.tostring(sessionGapSessions, "#") + ", sessionDur=" + str.tostring(sessionDurationMismatchSessions, "#") + ", openGap=" + str.tostring(sessionOpeningGapSessions, "#") + ", noClose=" + str.tostring(closeNotObservedSessions, "#") + ", forced=" + str.tostring(forcedCloseSessions, "#") + ")"
+string dqText = "n=" + str.tostring(n, "#") + " · " + missingText + " · freshness=" + freshnessText
+string compText = "prev->curr UU=" + str.tostring(array.get(trans, 0), "#") + " UD=" + str.tostring(array.get(trans, 1), "#") + " UE=" + str.tostring(array.get(trans, 2), "#") + " UR=" + str.tostring(array.get(trans, 3), "#") + " DU=" + str.tostring(array.get(trans, 4), "#") + " DD=" + str.tostring(array.get(trans, 5), "#") + " DE=" + str.tostring(array.get(trans, 6), "#") + " DR=" + str.tostring(array.get(trans, 7), "#") + " EU=" + str.tostring(array.get(trans, 8), "#") + " ED=" + str.tostring(array.get(trans, 9), "#") + " EE=" + str.tostring(array.get(trans, 10), "#") + " ER=" + str.tostring(array.get(trans, 11), "#") + " RU=" + str.tostring(array.get(trans, 12), "#") + " RD=" + str.tostring(array.get(trans, 13), "#") + " RE=" + str.tostring(array.get(trans, 14), "#") + " RR=" + str.tostring(array.get(trans, 15), "#")
+string freqText = "TU=" + str.tostring(freqTU * 100, "#.0") + "% TD=" + str.tostring(freqTD * 100, "#.0") + "% EX=" + str.tostring(freqEX * 100, "#.0") + "% RG=" + str.tostring(freqR * 100, "#.0") + "%"
+string ib2Text = secondIB ? (na(ib2High) or na(ib2Low) ? "na" : str.tostring(ib2High, format.mintick) + " / " + str.tostring(ib2Low, format.mintick)) : "disabled"
+string ibHlm = na(ibH) or na(ibL) ? "N/A" : str.tostring(ibH, format.mintick) + "/" + str.tostring(ibL, format.mintick) + "/" + str.tostring(ibMid, format.mintick)
+string ibWidthText = na(ibWidth) ? "N/A" : str.tostring(ibWidth / math.max(atr14, syminfo.mintick), "#.00") + " ATR"
+string rangeText = na(sessRange) ? "N/A" : str.tostring(sessRange / math.max(atr14, syminfo.mintick), "#.00") + " ATR"
+string ttbText = na(lastTtb) ? (na(lastClassBar) ? "N/A" : "NO BREAK") : str.tostring(lastTtb, "#") + " bars"
+string observedText = na(lastClassBar) ? "N/A" : str.tostring(lastSessionBars, "#") + " observed bars"
+string ibPrecisionText = na(lastClassBar) ? "N/A" : (lastIbGap ? "gap in IB window" : lastIbTruncated ? "bar-boundary truncated (nominal)" : "nominal window coverage")
+string ibQualityText = na(lastClassBar) ? "N/A" : (lastIbComplete ? "complete" : "incomplete")
+string ibCoveredText = na(lastClassBar) ? "N/A" : str.tostring(lastIbCoveredMinutes, "#.##") + "m"
+string sessionTfText = sessionTfOk ? "tf-compatible" : "check failed"
+string secondTfText = not secondIB ? "disabled" : not secondGrammarOk ? "INVALID SESSION" : secondTfOk ? "tf-compatible" : "TF CHECK FAILED"
+string excursionText = na(lastClassBar) or na(lastExcursion) ? "N/A" : str.tostring(lastExcursion, "#.00") + "x ATR"
+string gapText = na(lastGap) ? "N/A" : str.tostring(lastGap, format.mintick)
+string volText = na(lastClassBar) ? "N/A" : (lastVolConfirm ? "true" : "false")
+// currentSessionStatus / currentSessionDetail are stored by the lifecycle blocks above, not recomputed from transient bar conditions.
+string lastClassifiedText = na(lastClassBar) ? "N/A" : priorRegime + " · " + freshnessText + " bars ago" + (classificationNow ? " (this bar)" : "")
+string classificationFreshnessText = na(lastClassBar) ? "no classification yet" : classificationNow ? "classified this bar" : "last classification " + freshnessText + " bars ago"
+
+string state = not enoughData ? "WARMUP" : n < 30 ? "INSUFFICIENT EVIDENCE" : priorRegime
+
+string reasonCode = "OK"
+if not enoughData
+    reasonCode := "WARMUP"
+else if n < 30
+    reasonCode := "INSUFFICIENT_EVIDENCE"
+else if not sessionTfOk
+    reasonCode := "TF_ALIGNMENT_UNVERIFIED"
+else if not na(freshness) and freshness > 1440
+    reasonCode := "STALE"
+else if priorRegime == "TREND_UP"
+    reasonCode := "SIGNAL_BULL"
+else if priorRegime == "TREND_DOWN"
+    reasonCode := "SIGNAL_BEAR"
+else if priorRegime == "EXPANSION"
+    reasonCode := "STATE_CHANGE"
+else if priorRegime == "RANGE"
+    reasonCode := "CLASSIFIED_RANGE"
+
+bool alertEligible = classificationNow and priorRegime != "RANGE" and (reasonCode == "SIGNAL_BULL" or reasonCode == "SIGNAL_BEAR" or reasonCode == "STATE_CHANGE")
+
+plot(showLines ? ibH : na, title = "IB High", color = color.orange, linewidth = 2, style = plot.style_linebr)
+plot(showLines ? ibL : na, title = "IB Low", color = color.orange, linewidth = 2, style = plot.style_linebr)
+plot(showLines ? ibMid : na, title = "IB Mid", color = color.new(color.orange, 50), linewidth = 1, style = plot.style_linebr)
+plotshape(showMarkers and alertEligible and priorRegime == "TREND_UP", title = "10 Trend up", style = shape.triangleup, location = location.belowbar, color = color.lime, size = size.tiny, text = "TU")
+plotshape(showMarkers and alertEligible and priorRegime == "TREND_DOWN", title = "10 Trend down", style = shape.triangledown, location = location.abovebar, color = color.red, size = size.tiny, text = "TD")
+plotshape(showMarkers and alertEligible and priorRegime == "EXPANSION", title = "10 Expansion", style = shape.diamond, location = location.abovebar, color = color.aqua, size = size.tiny, text = "EX")
+bgcolor(barstate.isrealtime ? color.new(color.aqua, 92) : priorRegime == "TREND_UP" ? color.new(color.lime, 92) : priorRegime == "TREND_DOWN" ? color.new(color.red, 92) : na, title = "Realtime bar / last classified regime")
+
+// ─────────────────────────── Dashboard (A–G) ────────────────────────────
+var color C_HDR_BG = color.rgb(33, 58, 94)
+var color C_HDR_TX = color.rgb(255, 255, 255)
+var color C_SEC_BG = color.rgb(46, 70, 105)
+var color C_SEC_TX = color.rgb(255, 255, 255)
+var color C_LBL_TX = color.rgb(208, 216, 228)
+var color C_VAL_TX = color.rgb(246, 248, 252)
+var color C_ROW_BG = color.rgb(20, 24, 30)
+var color C_ALT_BG = color.rgb(27, 32, 40)
+var color C_BORD = color.rgb(86, 104, 132)
+var color C_OK = color.rgb(92, 220, 132)
+var color C_BAD = color.rgb(255, 112, 112)
+var color C_WARN = color.rgb(255, 204, 88)
+var color C_NEU = color.rgb(170, 180, 196)
+var color C_INFO = color.rgb(150, 210, 255)
+
+f_set(table t, int row, string label, string value, color vcol, color bg) =>
+    table.cell(t, 0, row, label, text_color = C_LBL_TX, bgcolor = bg, text_halign = text.align_left, text_size = size.small)
+    table.cell(t, 1, row, value, text_color = vcol, bgcolor = bg, text_halign = text.align_left, text_size = size.small)
+
+f_section(table t, int row, string title) =>
+    table.cell(t, 0, row, title, text_color = C_SEC_TX, bgcolor = C_SEC_BG, text_halign = text.align_left, text_size = size.small)
+    table.cell(t, 1, row, "", text_color = C_SEC_TX, bgcolor = C_SEC_BG, text_halign = text.align_left, text_size = size.small)
+
+f_rowBg(int row) =>
+    row % 2 == 0 ? C_ROW_BG : C_ALT_BG
+
+var table dash = table(na)
+var string lastDashDensity = ""
+if barstate.islast
+    bool isCompact = dashDensity == "COMPACT"
+    bool isStandard = dashDensity == "STANDARD"
+    bool isDetailed = dashDensity == "DETAILED"
+    int targetRows = isCompact ? 21 : isStandard ? 32 : 45
+    if not showTable
+        if not na(dash)
+            table.delete(dash)
+            dash := na
+        lastDashDensity := ""
+    else
+        if na(dash) or lastDashDensity != dashDensity
+            if not na(dash)
+                table.delete(dash)
+            dash := table.new(position.top_right, 2, targetRows, bgcolor = C_ROW_BG, border_color = C_BORD, border_width = 1, frame_color = C_BORD, frame_width = 1)
+            lastDashDensity := dashDensity
+
+        color hdrStateCol = state == "INSUFFICIENT EVIDENCE" or state == "WARMUP" or reasonCode == "TF_ALIGNMENT_UNVERIFIED" ? C_WARN : priorRegime == "TREND_UP" ? C_OK : priorRegime == "TREND_DOWN" ? C_BAD : C_INFO
+        color currentStatusCol = currentSessionStatus == "IN PROGRESS" ? C_INFO : currentSessionStatus == "CLASSIFIED" ? C_OK : currentSessionStatus == "MISSING" ? C_WARN : C_NEU
+        table.cell(dash, 0, 0, "10 · Initial Balance Regime Classifier", text_color = C_HDR_TX, bgcolor = C_HDR_BG, text_halign = text.align_left, text_size = size.small)
+        table.cell(dash, 1, 0, syminfo.ticker + " · " + timeframe.period + "  |  " + state + " (last classified)", text_color = hdrStateCol, bgcolor = C_HDR_BG, text_halign = text.align_left, text_size = size.small)
+
+        int r = 1
+        f_section(dash, r, "A · Header / Identity"), r += 1
+        f_set(dash, r, "Identity", "P10 IB Regime Classifier · " + syminfo.ticker + " / " + timeframe.period, C_VAL_TX, f_rowBg(r)), r += 1
+        if not isCompact
+            f_set(dash, r, "Script", "10_initial_balance_classifier.pine", C_VAL_TX, f_rowBg(r)), r += 1
+        f_set(dash, r, "State", state + " (last) · " + reasonCode + " · " + activationText, hdrStateCol, f_rowBg(r)), r += 1
+
+        f_section(dash, r, "B · Data Status"), r += 1
+        if isCompact
+            f_set(dash, r, "Data / Mode", "Confirmed completed-session OHLC (UTC) · " + dataStatus, C_INFO, f_rowBg(r)), r += 1
+            f_set(dash, r, "Quality / Freshness", dqText + " · " + evidenceLabel + " · " + activationText, n >= 30 ? C_OK : C_WARN, f_rowBg(r)), r += 1
+        else
+            f_set(dash, r, "Data source", "Confirmed completed-session OHLC; observed nominal close via time_close (UTC)", C_VAL_TX, f_rowBg(r)), r += 1
+            f_set(dash, r, "Mode / Status", dataStatus + " / descriptive regime classification", C_INFO, f_rowBg(r)), r += 1
+            f_set(dash, r, "Data quality", dqText, n >= 30 ? C_OK : C_WARN, f_rowBg(r)), r += 1
+            f_set(dash, r, "Missing / Freshness", missingText + " · freshness=" + freshnessText + (na(freshness) ? "" : " bars"), missingSessions > 0 or (not na(freshness) and freshness > 1440) ? C_WARN : C_OK, f_rowBg(r)), r += 1
+            f_set(dash, r, "Bars / Sample", str.tostring(barsSeen, "#") + " confirmed bars · " + str.tostring(n, "#") + " classified sessions · " + evidenceLabel + " · " + activationText, n >= 30 ? C_OK : C_WARN, f_rowBg(r)), r += 1
+            if isDetailed
+                f_set(dash, r, "Components/Breakdown", "regime counts + 16 transition cells", C_VAL_TX, f_rowBg(r)), r += 1
+
+        f_section(dash, r, "C · Validation"), r += 1
+        f_set(dash, r, "Static / TV / Runtime", "Static only · TV compile: Not run · Runtime/alerts: Not verified", C_WARN, f_rowBg(r)), r += 1
+        if not isCompact
+            f_set(dash, r, "Pine static analysis", validationLabel, C_INFO, f_rowBg(r)), r += 1
+
+        f_section(dash, r, "D · Signal / State"), r += 1
+        if isCompact
+            f_set(dash, r, "CURRENT SESSION", currentSessionStatus + " · " + currentSessionDetail, currentStatusCol, f_rowBg(r)), r += 1
+            f_set(dash, r, "LAST CLASSIFIED", lastClassifiedText + " · " + (na(lastClassBar) ? "N/A" : priorRegime == "TREND_UP" ? "BULLISH" : priorRegime == "TREND_DOWN" ? "BEARISH" : "NEUTRAL"), na(lastClassBar) ? C_NEU : priorRegime == "TREND_UP" ? C_OK : priorRegime == "TREND_DOWN" ? C_BAD : C_NEU, f_rowBg(r)), r += 1
+            f_set(dash, r, "IB H/L/Mid / Session", ibHlm + " · " + session + " · bars " + sessionTfText + " · IB " + ibQualityText + " · window " + ibPrecisionText, C_VAL_TX, f_rowBg(r)), r += 1
+        else
+            f_set(dash, r, "State / Reason", state + " (last) · " + reasonCode + " · " + classificationFreshnessText, reasonCode == "OK" or reasonCode == "SIGNAL_BULL" ? C_OK : reasonCode == "SIGNAL_BEAR" ? C_BAD : C_WARN, f_rowBg(r)), r += 1
+            f_set(dash, r, "CURRENT SESSION", currentSessionStatus + " · " + currentSessionDetail, currentStatusCol, f_rowBg(r)), r += 1
+            f_set(dash, r, "LAST CLASSIFIED regime / Direction", lastClassifiedText + " · " + (na(lastClassBar) ? "N/A" : priorRegime == "TREND_UP" ? "BULLISH (classified)" : priorRegime == "TREND_DOWN" ? "BEARISH (classified)" : "NEUTRAL"), na(lastClassBar) ? C_NEU : priorRegime == "TREND_UP" ? C_OK : priorRegime == "TREND_DOWN" ? C_BAD : C_NEU, f_rowBg(r)), r += 1
+            f_set(dash, r, "IB H / L / Mid", ibHlm, C_VAL_TX, f_rowBg(r)), r += 1
+            f_set(dash, r, "Session", session + " · bars " + sessionTfText + " · IB " + ibQualityText + " " + ibCoveredText + " · window " + ibPrecisionText, C_VAL_TX, f_rowBg(r)), r += 1
+
+        f_section(dash, r, "E · Core Metrics"), r += 1
+        if isCompact
+            f_set(dash, r, "IB width / TTB / Exc", ibWidthText + " · TTB " + ttbText + " · " + observedText + " · IB " + ibQualityText + " · " + excursionText, C_VAL_TX, f_rowBg(r)), r += 1
+            f_set(dash, r, "Counts TU/TD/R/E", str.tostring(nTrendUp, "#") + "/" + str.tostring(nTrendDn, "#") + "/" + str.tostring(nRange, "#") + "/" + str.tostring(nExpansion, "#"), C_VAL_TX, f_rowBg(r)), r += 1
+            f_set(dash, r, "Freq / 2nd IB", "TU " + str.tostring(freqTU * 100, "#.0") + "% TD " + str.tostring(freqTD * 100, "#.0") + "% R " + str.tostring(freqR * 100, "#.0") + "% E " + str.tostring(freqEX * 100, "#.0") + "% · " + ib2Text + (secondIB ? " (boundary-only)" : ""), C_VAL_TX, f_rowBg(r)), r += 1
+        else
+            f_set(dash, r, "IB width / TTB / Range", ibWidthText + " · TTB " + ttbText + " · " + observedText + " · IB " + ibQualityText + " " + ibCoveredText + " · " + rangeText, C_VAL_TX, f_rowBg(r)), r += 1
+            f_set(dash, r, "Max excursion / Gap / Vol(avg/bar)", excursionText + " · gap " + gapText + " · vol=" + volText, C_VAL_TX, f_rowBg(r)), r += 1
+            f_set(dash, r, "Counts TU/TD/R/E", str.tostring(nTrendUp, "#") + " / " + str.tostring(nTrendDn, "#") + " / " + str.tostring(nRange, "#") + " / " + str.tostring(nExpansion, "#"), C_VAL_TX, f_rowBg(r)), r += 1
+            f_set(dash, r, "Rolling frequencies", freqText, C_VAL_TX, f_rowBg(r)), r += 1
+            f_set(dash, r, "Second IB", ib2Text + " · bars " + secondTfText + (secondIB ? " · boundary-only, no continuity audit" : ""), C_VAL_TX, f_rowBg(r)), r += 1
+            if isDetailed
+                f_set(dash, r, "Transition matrix", compText, C_VAL_TX, f_rowBg(r)), r += 1
+                f_set(dash, r, "n / Bars (evidence)", str.tostring(n, "#") + " / " + str.tostring(barsSeen, "#") + " · " + evidenceLabel, n >= 30 ? C_OK : C_WARN, f_rowBg(r)), r += 1
+
+        f_section(dash, r, "F · Configuration"), r += 1
+        if isCompact
+            f_set(dash, r, "Config", preset + " · IB " + str.tostring(ibMinutes, "#") + "m ext=" + str.tostring(extMult, "#.##") + " exp=" + str.tostring(expMult, "#.##"), C_VAL_TX, f_rowBg(r)), r += 1
+        else
+            f_set(dash, r, "Preset / IB params", preset + " · thr " + str.tostring(labelMult, "#.00") + " · IB " + str.tostring(ibMinutes, "#") + "m ext=" + str.tostring(extMult, "#.##") + " exp=" + str.tostring(expMult, "#.##"), C_VAL_TX, f_rowBg(r)), r += 1
+            f_set(dash, r, "Session / Min bars", session + (secondIB ? " | 2nd=" + secondSession : "") + " · minBars=" + str.tostring(minBars, "#"), C_VAL_TX, f_rowBg(r)), r += 1
+            if isDetailed
+                f_set(dash, r, "Display", "dashboard=" + str.tostring(showTable) + " density=" + dashDensity + " lines=" + str.tostring(showLines) + " markers=" + str.tostring(showMarkers), C_VAL_TX, f_rowBg(r)), r += 1
+
+        f_section(dash, r, "G · Limitations"), r += 1
+        if isCompact
+            f_set(dash, r, "Limits", "Descriptive only. Opening must align; every IB bar close and duration exact; all included session bars duration-checked; timeframe check preliminary; exact nominal-close bar required, otherwise missing.", C_WARN, f_rowBg(r)), r += 1
+        else if isStandard
+            f_set(dash, r, "Interpretation / Timing", "Single HHMM-HHMM UTC range required; timeframe check is preliminary, not bar-anchor proof. Failed check suppresses alerts.", C_WARN, f_rowBg(r)), r += 1
+            f_set(dash, r, "Scope", "No guarantee. Static analysis only; TV compile/runtime/realtime/alerts not verified.", C_WARN, f_rowBg(r)), r += 1
+        else
+            f_set(dash, r, "Definitions", "One HHMM-HHMM UTC range; every IB bar close and duration must be exact; included session bars are duration-checked; session gaps block classification; opening gaps block classification; second IB informational only. n<30 = insufficient evidence.", C_VAL_TX, f_rowBg(r)), r += 1
+            f_set(dash, r, "Timing/labels", "Classification requires observed time_close at nominal session end; sessions without exact close bar are missing. Superseded forced closes and the pending new-session open are deferred until time_close is known. time_close may be unavailable on non-time realtime bars. Custom UTC needed for DST.", C_WARN, f_rowBg(r)), r += 1
+            f_set(dash, r, "Interpretation", "Descriptive regime/frequency context only.", C_WARN, f_rowBg(r)), r += 1
+            f_set(dash, r, "No guarantee", "No profitability, accuracy, execution, or future-result guarantee.", C_WARN, f_rowBg(r)), r += 1
+            f_set(dash, r, "Validation scope", "Static analysis only. TV compile/runtime/realtime/alerts not verified.", C_WARN, f_rowBg(r)), r += 1
+
+alertcondition(alertEligible and priorRegime == "TREND_UP", title = "10 Trend-up day", message = "P10 {{ticker}} {{interval}} {{close}} | reason=SIGNAL_BULL | dataStatus=CHART_OHLC_UTC | Pine: Static analysis only | classified TREND_UP; descriptive only")
+alertcondition(alertEligible and priorRegime == "TREND_DOWN", title = "10 Trend-down day", message = "P10 {{ticker}} {{interval}} {{close}} | reason=SIGNAL_BEAR | dataStatus=CHART_OHLC_UTC | Pine: Static analysis only | classified TREND_DOWN; descriptive only")
+alertcondition(alertEligible and priorRegime == "EXPANSION", title = "10 Expansion day", message = "P10 {{ticker}} {{interval}} {{close}} | reason=STATE_CHANGE | dataStatus=CHART_OHLC_UTC | Pine: Static analysis only | classified EXPANSION; descriptive only")
+
+// Dynamic alert() messages use resolved runtime values, not literal placeholders.
+string alertBase = "P10 " + syminfo.ticker + " " + timeframe.period + " sessionClose=" + (na(lastSessionClose) ? "N/A" : str.tostring(lastSessionClose, format.mintick)) + " | dataStatus=" + dataStatus + " | validation=" + validationLabel + " | reason=" + reasonCode + " | descriptive, no guarantee"
+if alertEligible and priorRegime == "TREND_UP"
+    alert(alertBase + " | classified TREND_UP", alert.freq_once_per_bar_close)
+if alertEligible and priorRegime == "TREND_DOWN"
+    alert(alertBase + " | classified TREND_DOWN", alert.freq_once_per_bar_close)
+if alertEligible and priorRegime == "EXPANSION"
+    alert(alertBase + " | classified EXPANSION", alert.freq_once_per_bar_close)

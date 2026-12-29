@@ -1,0 +1,308 @@
+//@version=6
+indicator("DCA Anchor (Weekly/Monthly/N Bars) [CHE]", overlay=true, max_labels_count=500)
+
+// =================================================================================================
+// OVERVIEW
+// -------------------------------------------------------------------------------------------------
+// This script implements a flexible Dollar-Cost Averaging (DCA) engine with three scheduling modes:
+//   (1) Every N bars, (2) Weekly (on first bar of a new week), (3) Monthly (on first bar of a new month).
+// On top, it supports optional *drawdown buys* when price falls under the current average price by X%,
+// subject to a cooldown (in bars). It tracks invested cash, acquired quantity, average price (avgCost),
+// equity, and P&L. Visual feedback includes buy labels, a running average line, and a compact table.
+// Alert conditions are provided for plan buys and drawdown buys, with optional intrabar "pre-alerts".
+//
+// IMPORTANT BEHAVIORAL CHOICES
+// - Trades are recorded only on *confirmed bars* (bar close) to avoid intrabar repaint artifacts.
+// - Weekly/Monthly detection relies on the chart's exchange calendar/timezone via `time("W")` / `time("M")`.
+// - Fees can be applied "on top" (you pay amount + fee; qty ignores fees) or taken from the amount (qty reduced).
+// - Start time gates all activity via `inWindow = time >= startTime`.
+// - The stats table updates at the *last bar* only (via `barstate.islast`) to reduce flicker and cost.
+// - Alerts: For robust signals use "Once per bar close". Pre-alerts can fire intrabar (faster, not final).
+//
+// LIMITATIONS / CAVEATS
+// - Backtests assume immediate fills at bar close price; slippage/partial fills are not simulated.
+// - If `feeOnTop=false`, effective invested cash equals `amount` while received qty is reduced by the fee.
+// - If `feeOnTop=true`, invested cash is `amount + fee` and received qty is `amount / close`.
+// - The "first bar of week/month" is exchange-dependent; holidays/short sessions can shift exact timestamps.
+// - `max_labels_count` is finite. On very long histories with many buys, labels may stop rendering.
+// =================================================================================================
+
+
+// ===== Inputs =====================================================================================
+// Reference epoch: 2020-01-01 00:00:00 UTC in milliseconds. Keep it constant for reproducibility.
+const int START_DEF = 1577836800000
+
+// Scheduling & money management
+startTime      = input.time(START_DEF, "Start time")                             // Bars before this are ignored
+mode           = input.string("Weekly (week start)", "Buy frequency",            // Switch among the three schedules
+                               options=["Every N bars", "Weekly (week start)", "Monthly (month start)"])
+nBars          = input.int(20, "N for 'Every N bars'", minval=1)                 // Distance in bars for N-bar schedule
+amount         = input.float(100.0, "Buy amount per DCA", minval=0.0, step=1.0)  // Nominal cash per scheduled buy
+feePct         = input.float(0.10, "Fees %", minval=0.0, step=0.01)              // Percentage fee applied to amount
+feeOnTop       = input.bool(true, "Fee on top?")                                 // true: pay fee in addition; false: fee deducted
+useDrawdown    = input.bool(false, "Enable extra buy on drawdown?")              // Turn DD buying on/off
+ddPct          = input.float(5.0, "Drawdown threshold (%)", minval=0.1, step=0.1)// Trigger extra buy when price <= avg*(1-dd%)
+ddMultiplier   = input.float(1.0, "Multiplier for extra buy", minval=0.1, step=0.1) // Extra buy size = amount * multiplier
+ddCooldownBars = input.int(50, "Cooldown (bars) between extra buys", minval=1)   // Prevents rapid-fire DD buys
+showLabels     = input.bool(true, "Show buy labels?")                            // Triangle+label below bar at buy time
+showTable      = input.bool(true, "Show stats table?")                           // Zebra table with KPIs
+
+// ===== Alerts (user-configurable) ================================================================
+// Alerts are optional. "preAlerts" may fire intrabar and should be used with caution.
+alertEnabled = input.bool(true, "Enable alerts?")
+preAlerts    = input.bool(false, "Enable intrabar pre-alert (may fire before bar close)")
+
+// ===== Table UI Inputs ===========================================================================
+// TradingView "transparency": 0 = opaque (solid), 100 = fully transparent (invisible).
+tblPos      = input.string("Top right", "Table position", options=["Top right","Top left","Bottom right","Bottom left"])
+tblAlpha    = input.int(20, "Table opacity (0=opaque, 90=very transparent)", minval=0, maxval=90)
+headerBoost = input.int(0, "Header extra transparency (+0..+30)", minval=0, maxval=30)
+
+// Map human-friendly position to `position.*` enum
+tblPosition = tblPos == "Top right"    ? position.top_right  :
+              tblPos == "Top left"     ? position.top_left   :
+              tblPos == "Bottom right" ? position.bottom_right: position.bottom_left
+
+
+// ===== Helper Signals & Utilities ================================================================
+// Weekly/Monthly roll detection:
+// - On intraday charts, `ta.change(time("W")) != 0` flips on the *first* bar of a new exchange week.
+// - Same logic for months with `time("M")`. Beware: holiday shifts follow the exchange calendar.
+isNewWeek  = ta.change(time("W")) != 0
+isNewMonth = ta.change(time("M")) != 0
+
+// Process only on confirmed bars for state changes (prevents intrabar oscillation).
+// This affects trade execution, average price updates, and "close" alerts.
+barClosed  = barstate.isconfirmed
+
+// Utility: format monetary values using instrument currency and min tick step.
+// Note: This is a *string* formatter for display only; avoid using in numeric paths.
+f_money(x) => str.tostring(x, format.mintick) + " " + syminfo.currency
+
+
+// ===== Persistent State (series variables) =======================================================
+// These `var` series hold state across bars. Do not reinitialize them inside the main loop.
+// - totalInvested: cumulative cash paid (incl. fees if feeOnTop=true).
+// - totalQty: cumulative units acquired.
+// - avgCost: running average price = totalInvested / totalQty (guarded by totalQty>0).
+// - trades: count of executed buys (plan + drawdown).
+// - lastPlanBar / lastDDBar: bar_index checkpoints to throttle scheduling/DD cooldown.
+var float totalInvested = 0.0
+var float totalQty      = 0.0
+var float avgCost       = na
+var int   trades        = 0
+var int   lastPlanBar   = na
+var int   lastDDBar     = na
+
+// Per-bar scratch outputs (reset each bar to avoid carry-over in drawings/plots):
+// - qtyPlan/cashPlan: filled qty/cash for the scheduled buy (if any) on this bar.
+// - qtyDD/cashDD: filled qty/cash for the drawdown buy (if any) on this bar.
+var float qtyPlan  = 0.0
+var float cashPlan = 0.0
+var float qtyDD    = 0.0
+var float cashDD   = 0.0
+qtyPlan  := 0.0
+cashPlan := 0.0
+qtyDD    := 0.0
+cashDD   := 0.0
+
+
+// ===== Scheduling Logic =========================================================================
+// Gating window: all activity happens on/after `startTime`. Times are in ms UNIX epoch UTC.
+inWindow  = time >= startTime
+
+// Select scheduling rule:
+// - "Every N bars": triggers when `bar_index - lastPlanBar >= nBars` (or first time if na).
+// - "Weekly (week start)": triggers on first bar of a new week.
+// - "Monthly (month start)": triggers on first bar of a new month.
+// Note: the final execution still requires `barClosed` and `amount > 0`.
+doBuyPlan = switch mode
+    "Every N bars"          => inWindow and (na(lastPlanBar) or (bar_index - lastPlanBar >= nBars))
+    "Weekly (week start)"   => inWindow and isNewWeek
+    "Monthly (month start)" => inWindow and isNewMonth
+    => false
+
+
+// ===== Order Fill Utility =======================================================================
+// Converts a nominal `_amount` into (qty, cashCost) given fee model.
+// feeOnTop=true  -> qty = _amount / close; cashCost = _amount + fee
+// feeOnTop=false -> qty = (_amount * (1 - feePct/100)) / close; cashCost = _amount
+// Notes:
+// - `close` is the bar close price (execution price in this model).
+// - No slippage/commission tiers are modeled.
+// - Returns: [quantity_received, cash_spent]
+f_buy(_amount) =>
+    _fee      = _amount * (feePct / 100.0)
+    _qty      = feeOnTop ? (_amount / close) : (_amount * (1.0 - feePct / 100.0) / close)
+    _cashCost = feeOnTop ? (_amount + _fee) : _amount
+    [_qty, _cashCost]
+
+
+// ===== Scheduled (Plan) Buy =====================================================================
+// Executes at bar close when scheduling condition is true and `amount > 0`.
+// State updates (qty, invested, avgCost, counters) happen atomically on the same bar.
+if barClosed and doBuyPlan and amount > 0
+    [q, c] = f_buy(amount)
+    qtyPlan  := q
+    cashPlan := c
+
+    // Update running totals first...
+    totalQty      += qtyPlan
+    totalInvested += cashPlan
+    trades        += 1
+    lastPlanBar   := bar_index
+
+    // ...then recompute average cost safely (guard zero-division).
+    avgCost       := totalQty > 0 ? (totalInvested / totalQty) : na
+
+    // Optional UI label for human inspection; placed near `low` to avoid cluttering the candle.
+    if showLabels
+        label.new(bar_index, low, text="DCA\n"+str.tostring(amount, format.mintick),
+                  style=label.style_label_up, textcolor=color.white, color=color.new(color.green, 0))
+
+
+// ===== Drawdown Buy =========================================================================
+// Trigger when price has fallen to or below avgCost * (1 - ddPct/100) AND cooldown elapsed.
+// Notes:
+// - Requires an existing avgCost (i.e., at least one prior buy).
+// - Cooldown avoids multiple rapid DD buys in sustained selloffs.
+// - Executed at bar close to maintain consistency with plan buys.
+ddTrigger = useDrawdown
+         and not na(avgCost)
+         and close <= avgCost * (1.0 - ddPct/100.0)
+         and (na(lastDDBar) or (bar_index - lastDDBar >= ddCooldownBars))
+         and inWindow
+
+if barClosed and ddTrigger
+    extraAmt = amount * ddMultiplier
+    [q2, c2] = f_buy(extraAmt)
+    qtyDD  := q2
+    cashDD := c2
+
+    // Update totals and recompute avgCost.
+    totalQty      += qtyDD
+    totalInvested += cashDD
+    trades        += 1
+    lastDDBar     := bar_index
+    avgCost       := totalQty > 0 ? (totalInvested / totalQty) : na
+
+    if showLabels
+        label.new(bar_index, low, text="DCA Extra\n"+str.tostring(extraAmt, format.mintick),
+                  style=label.style_label_up, textcolor=color.white, color=color.new(color.orange, 0))
+
+
+// ===== Metrics (derived) =====================================================================
+// equity: mark-to-market value of the position at current close.
+// pnlAbs: absolute P&L since inception (equity - totalInvested).
+// pnlPct: relative P&L (unitless fraction), safe-guarded for totalInvested==0.
+equity = totalQty * close
+pnlAbs = equity - totalInvested
+pnlPct = totalInvested > 0 ? (pnlAbs / totalInvested) : na  // Use with format.percent
+
+
+// ===== Plots ==================================================================================
+// Average price line: useful for quickly eyeballing drawdown threshold.
+// Shapes mark execution bars; tiny size to reduce clutter on lower TFs.
+plot(avgCost, title="Average Price", color=color.yellow, linewidth=2)
+plotshape(barClosed and (qtyPlan > 0), title="Plan Buy",
+          style=shape.triangleup, color=color.green, location=location.belowbar, size=size.tiny)
+plotshape(barClosed and (qtyDD   > 0), title="DD Buy",
+          style=shape.triangleup, color=color.orange, location=location.belowbar, size=size.tiny)
+
+
+// ===== Table (compact KPIs with zebra styling) ===============================================
+// Render once and update only on the last bar to keep it crisp and efficient.
+// - Two columns: Metric | Value
+// - Rows: total trades, invested, quantity, average price, equity, P&L (abs/%)
+var table t = na
+if showTable
+    // Configure colors/transparency. Header slightly more/less transparent via headerBoost.
+    bgHeader = color.new(color.black, math.min(tblAlpha + headerBoost, 90))
+    bgOdd    = color.new(color.black, tblAlpha)                 // rows 1,3,5
+    bgEven   = color.new(color.gray,  math.min(tblAlpha+10,90)) // rows 2,4,6
+    txtCol   = color.white
+
+    // Create once (2 columns, 7 rows including header). border_width for readability on bright charts.
+    if na(t)
+        t := table.new(tblPosition, 2, 7, border_width=2)
+
+    // Header
+    table.cell(t, 0, 0, "Metric", text_color=txtCol, bgcolor=bgHeader)
+    table.cell(t, 1, 0, "Value",  text_color=txtCol, bgcolor=bgHeader)
+
+    // Populate on the last bar only to avoid flicker/overdraw on historical bars.
+    if barstate.islast
+        // Row 1: trade count (plan + drawdown)
+        table.cell(t, 0, 1, "Total buys", text_color=txtCol, bgcolor=bgOdd)
+        table.cell(t, 1, 1, str.tostring(trades), text_color=txtCol, bgcolor=bgOdd)
+
+        // Row 2: total invested (cash basis)
+        table.cell(t, 0, 2, "Invested", text_color=txtCol, bgcolor=bgEven)
+        table.cell(t, 1, 2, f_money(totalInvested), text_color=txtCol, bgcolor=bgEven)
+
+        // Row 3: cumulative position size
+        table.cell(t, 0, 3, "Quantity", text_color=txtCol, bgcolor=bgOdd)
+        table.cell(t, 1, 3, str.tostring(totalQty, format.mintick), text_color=txtCol, bgcolor=bgOdd)
+
+        // Row 4: average entry price (n/a until first buy)
+        table.cell(t, 0, 4, "Average price", text_color=txtCol, bgcolor=bgEven)
+        table.cell(t, 1, 4, na(avgCost) ? "n/a" : str.tostring(avgCost, format.price), text_color=txtCol, bgcolor=bgEven)
+
+        // Row 5: current MTM equity
+        table.cell(t, 0, 5, "Equity", text_color=txtCol, bgcolor=bgOdd)
+        table.cell(t, 1, 5, f_money(equity), text_color=txtCol, bgcolor=bgOdd)
+
+        // Row 6: combined P&L (absolute and %). If no investment yet, display "n/a".
+        pnlTxt = na(pnlPct) ? "n/a" : (f_money(pnlAbs) + "  (" + str.tostring(pnlPct, format.percent) + ")")
+        table.cell(t, 0, 6, "P&L (abs / %)", text_color=txtCol, bgcolor=bgEven)
+        table.cell(t, 1, 6, pnlTxt, text_color=txtCol, bgcolor=bgEven)
+
+
+// ===== Alerts ==================================================================================
+// GOAL: Offer clean, non-duplicating conditions that users can select in TradingView's alert dialog.
+// RECOMMENDED SETTINGS:
+//   - For robust, final signals: use "Once per bar close" with the "(Bar Close)" conditions.
+//   - For faster heads-up (may flip intrabar): enable `preAlerts` and use "(Intrabar Preview)" conditions.
+// NOTE: The "message" must be a constant string; placeholders like {{ticker}} are evaluated at runtime.
+// Avoid including dynamic series directly in the message except via {{plot("...")}} placeholders.
+
+planAlertClose = alertEnabled and barClosed and doBuyPlan and amount > 0
+ddAlertClose   = alertEnabled and barClosed and ddTrigger
+
+planAlertEarly = alertEnabled and preAlerts and not barClosed and doBuyPlan and amount > 0
+ddAlertEarly   = alertEnabled and preAlerts and not barClosed and ddTrigger
+
+alertcondition(
+     planAlertClose,
+     title   = "DCA Plan Buy (Bar Close)",
+     message = "DCA Plan Buy — {{ticker}} | TF={{interval}} | Close={{close}} | Avg={{plot(\"Average Price\")}}")
+
+alertcondition(
+     ddAlertClose,
+     title   = "DCA Drawdown Buy (Bar Close)",
+     message = "DCA DD Buy — {{ticker}} | TF={{interval}} | Close={{close}} | Avg={{plot(\"Average Price\")}}")
+
+alertcondition(
+     planAlertEarly,
+     title   = "DCA Plan Buy (Intrabar Preview)",
+     message = "PRE-ALERT — Plan Buy — {{ticker}} | TF={{interval}} | Price={{close}} | Avg={{plot(\"Average Price\")}}")
+
+alertcondition(
+     ddAlertEarly,
+     title   = "DCA Drawdown Buy (Intrabar Preview)",
+     message = "PRE-ALERT — Drawdown Buy — {{ticker}} | TF={{interval}} | Price={{close}} | Avg={{plot(\"Average Price\")}}")
+
+
+// =================================================================================================
+// EXTENSION POINTS (COMMENT-ONLY, NO CODE CHANGES)
+// -------------------------------------------------------------------------------------------------
+// - Position sizing: Replace fixed `amount` with a function of volatility (e.g., ATR), risk budget,
+//   or calendar scaling (e.g., larger monthly buys).
+// - Sell logic: Mirror the drawdown logic with "rallies above avgCost by X%" to trim or rebalance.
+// - Multi-asset DCA: Drive signals from a basket/ratio (e.g., buy BTC when BTC/ETH < threshold).
+// - Risk guard: Clamp totalInvested to a max budget; block further buys when budget exhausted.
+// - Session filter: Gate buys to regular trading sessions only using `session.*` or time windows.
+// - Debugging: Add `plotchar()` for booleans (doBuyPlan, ddTrigger) and a toggle to display them.
+//
+// DISCLAIMER: This is a research/education tool. It is not financial advice.
+// =================================================================================================

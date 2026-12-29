@@ -1,0 +1,279 @@
+//@version=6
+// ═════════════════════════════════════════════════════════════════════════════
+// OPENING RANGE BREAKOUT v0.1
+//
+// A clean-room build of the Zarattini & Aziz (2023) ORB strategy, written to be
+// instrument-portable from the start. Unrelated to VSP Foundation — this is a
+// second, independent line of investigation, kept in the same repo so both can
+// be measured against the same benchmark.
+//
+// ── THE RULE ────────────────────────────────────────────────────────────────
+//   1. Measure the opening range: the first N minutes of RTH (default 5).
+//   2. If that range CLOSES ABOVE its OPEN  → go long  at the next bar's open.
+//      If it CLOSES BELOW its OPEN          → go short at the next bar's open.
+//      If open == close, stand aside.
+//   3. Stop at the opposite end of the opening range.
+//   4. Target a fixed R-multiple (default 10R), else exit at the close.
+//   5. Flat by end of session, every day. One trade per day, maximum.
+//
+// Note this is a DIRECTION-OF-THE-FIRST-BAR strategy, not a break-of-the-range
+// strategy. You are not waiting for price to exceed the opening range; you are
+// entering immediately on the direction the range closed. Those are different
+// systems with different statistics, and the literature is about this one.
+//
+// ── WHY THIS SHAPE SUITS A CASH ETF ACCOUNT ─────────────────────────────────
+// The reason to test this alongside VSP is structural, not just performance:
+//   · ONE trade per day → survives T+1 settlement in a cash account.
+//   · Stop is the opening range (typically 0.3-0.6% of price), 2-4x wider than
+//     VSP's 37.5 NQ pts (0.163%) → spread falls from ~8.4% of risk to ~2-4%.
+//   · Always flat at the close → no overnight gap risk on a 3x ETF, no borrow.
+// The friction arithmetic that makes VSP marginal on TQQQ/SQQQ is much kinder
+// here, purely because the stop is wider and the trade count is 1/3.
+//
+// ── PORTABILITY (the ES lesson, applied up front) ───────────────────────────
+// VSP v1.0 broke on ES because four exit parameters were absolute POINT values.
+// Nothing here is denominated in points. Every knob is a percentage of equity,
+// an ATR multiple, or an R-multiple. Position size is DERIVED from risk and the
+// stop distance, so contract/share count floats with the instrument and with
+// the account. This should run on MNQ, ES, TQQQ or SQQQ without edits.
+//
+// ── BEFORE TRUSTING ANY NUMBER ──────────────────────────────────────────────
+// The source paper reports 1,484% on TQQQ (2016-2023) vs 169% buy-and-hold.
+// Treat that as a hypothesis to falsify, not a result. It is not peer-reviewed
+// and the figure is extraordinary. Set realistic commission AND slippage in
+// Properties before reading anything here — on TQQQ a penny of spread is ~1.3bp
+// and on SQQQ ~2.8bp, which is exactly the cost that made VSP marginal.
+// ═════════════════════════════════════════════════════════════════════════════
+strategy("Opening Range Breakout v0.1",
+     shorttitle = "ORB 0.1",
+     overlay = true,
+     initial_capital = 50000,
+     currency = currency.USD,
+     default_qty_type = strategy.fixed,
+     default_qty_value = 1,
+     pyramiding = 0,
+     // MUST stay false: the order is placed on the close of the last opening-range
+     // bar and is meant to fill at the NEXT bar's open, which is the paper's rule.
+     // Setting this true would fill at the signal bar's close and look-ahead by one bar.
+     process_orders_on_close = false,
+     margin_long = 0,
+     margin_short = 0,
+     max_boxes_count = 500,
+     max_lines_count = 500,
+     max_labels_count = 500)
+
+// ─── Groups ──────────────────────────────────────────────────────────────────
+G_OR   = "1. Opening Range"
+G_RISK = "2. Risk & Position Sizing"
+G_EXIT = "3. Exits"
+G_FILT = "4. Filters"
+G_TIME = "5. Session"
+G_UI   = "6. Display"
+
+TZ = "America/New_York"
+
+// ─── 1. Opening range ────────────────────────────────────────────────────────
+orMins   = input.int(5, "Opening range length (minutes)", minval = 1, group = G_OR,
+     tooltip = "The paper uses 5. 15 and 30 are the common variants — longer ranges mean a wider stop, fewer whipsaws, and a worse entry price. On a 5m chart this rounds to whole bars.")
+dirMode  = input.string("Both", "Allowed directions", options = ["Both", "Long only", "Short only"], group = G_OR)
+
+// ─── 2. Risk & position sizing ───────────────────────────────────────────────
+riskPct  = input.float(0.15, "Risk per trade (% of equity)", minval = 0.01, maxval = 5.0, step = 0.05, group = G_RISK,
+     tooltip = "Position size is DERIVED: qty = (equity x risk%) / (stop distance x point value). Change this, not the quantity. 0.15% on $72.5k = ~$109 risk.")
+levCap   = input.float(4.0, "Max position size (x equity)", minval = 0.1, maxval = 20.0, step = 0.1, group = G_RISK,
+     tooltip = "Caps NOTIONAL exposure as a multiple of equity. Set 1.0 for a cash ETF account (never deploy more than you have). 4.0 approximates Reg-T day-trading buying power and is the default so it does not silently cripple futures tests — 3 MNQ is ~$138k of notional against a $50k account, so a cap of 1.0 would clamp you to a single contract and make the backtest meaningless. Watch 'last qty' in the stats table to see whether this cap is binding.")
+useClosedEq = input.bool(true, "Size from closed equity", group = G_RISK,
+     tooltip = "Closed equity (netprofit + initial capital) rather than strategy.equity, so size does not jitter with open P&L mid-trade. Matches how a prop firm or broker computes it.")
+
+// ─── 3. Exits ────────────────────────────────────────────────────────────────
+stopMode = input.string("Opposite OR end", "Stop placement", options = ["Opposite OR end", "ATR multiple"], group = G_EXIT,
+     tooltip = "Opposite OR end is the paper's rule and self-scales with opening volatility. ATR multiple decouples the stop from the range, which matters when the opening bar is unusually small.")
+atrMult  = input.float(1.0, "Stop = N x ATR (ATR mode only)", minval = 0.1, step = 0.1, group = G_EXIT)
+tpRMult  = input.float(10.0, "Take profit (R-multiple, 0 = none)", minval = 0.0, step = 0.5, group = G_EXIT,
+     tooltip = "The paper uses 10R, which almost never fills — its real function is to cap the rare runaway day. 0 disables it and exits everything at the session close.")
+useBe    = input.bool(false, "Move stop to break-even at +N R", group = G_EXIT,
+     tooltip = "OFF by default so v0.1 stays faithful to the paper. This is the first refinement worth testing — turn it on and compare.")
+beAtR    = input.float(2.0, "Break-even trigger (R)", minval = 0.25, step = 0.25, group = G_EXIT)
+
+// ─── 4. Filters ──────────────────────────────────────────────────────────────
+atrLen    = input.int(14, "ATR length", minval = 1, group = G_FILT)
+minOrAtr  = input.float(0.0, "Skip if OR < N x ATR (0 = off)", minval = 0.0, step = 0.1, group = G_FILT,
+     tooltip = "A tiny opening range means a tiny stop, which means a huge position and a coin-flip outcome. This is the single most useful filter to test.")
+maxOrAtr  = input.float(0.0, "Skip if OR > N x ATR (0 = off)", minval = 0.0, step = 0.1, group = G_FILT,
+     tooltip = "A berserk opening range means a very wide stop and a tiny position, so the trade cannot pay for its own costs.")
+trdMon = input.bool(true, "Monday",    group = G_FILT, inline = "d")
+trdTue = input.bool(true, "Tuesday",   group = G_FILT, inline = "d")
+trdWed = input.bool(true, "Wednesday", group = G_FILT, inline = "d")
+trdThu = input.bool(true, "Thursday",  group = G_FILT, inline = "d")
+trdFri = input.bool(true, "Friday",    group = G_FILT, inline = "d")
+
+// ─── 5. Session ──────────────────────────────────────────────────────────────
+rthSH  = input.int(9,  "RTH start hour (ET)",   minval = 0, maxval = 23, group = G_TIME)
+rthSM  = input.int(30, "RTH start minute (ET)", minval = 0, maxval = 59, group = G_TIME)
+eodH   = input.int(15, "Flat-by hour (ET)",     minval = 0, maxval = 23, group = G_TIME,
+     tooltip = "15:55 for equities and ETFs, which stop at 16:00. Use 16:55 on futures.")
+eodM   = input.int(55, "Flat-by minute (ET)",   minval = 0, maxval = 59, group = G_TIME)
+
+// ─── 6. Display ──────────────────────────────────────────────────────────────
+showOr    = input.bool(true, "Shade opening range", group = G_UI)
+showLines = input.bool(true, "Plot stop / target",  group = G_UI)
+showStats = input.bool(true, "Show stats table",    group = G_UI)
+orCol     = input.color(color.new(color.aqua, 88), "Opening range shading", group = G_UI)
+
+// ─── Derived ─────────────────────────────────────────────────────────────────
+atrVal  = ta.atr(atrLen)
+ptVal   = syminfo.pointvalue
+tMin    = hour(time, TZ) * 60 + minute(time, TZ)
+rthMin  = rthSH * 60 + rthSM
+eodMin  = eodH * 60 + eodM
+equity  = useClosedEq ? strategy.netprofit + strategy.initial_capital : strategy.equity
+
+dow   = dayofweek(time, TZ)
+dayOk = (dow == dayofweek.monday and trdMon) or (dow == dayofweek.tuesday and trdTue) or
+     (dow == dayofweek.wednesday and trdWed) or (dow == dayofweek.thursday and trdThu) or
+     (dow == dayofweek.friday and trdFri)
+
+// Chart bars spanned by the opening range. Rounds to whole bars, so a 5-minute
+// range on a 3m chart becomes 2 bars (6 min) — check this if you change TF.
+barMins  = math.max(1, timeframe.in_seconds() / 60)
+barsInOr = int(math.max(1, math.round(orMins / barMins)))
+
+inRth      = tMin >= rthMin and tMin < eodMin
+rthFirst   = inRth and not inRth[1]
+atEod      = tMin >= eodMin
+
+// ─── Opening range accumulation ──────────────────────────────────────────────
+var int   orBarNo = 0
+var float orH = na
+var float orL = na
+var float orO = na
+var float orC = na
+var bool  tradedToday = false
+var box   orBox = na
+
+if rthFirst
+    orBarNo := 1
+    orH := high
+    orL := low
+    orO := open
+    orC := close
+    tradedToday := false
+    if showOr
+        orBox := box.new(bar_index, high, bar_index, low, border_color = color.new(color.aqua, 40),
+             border_style = line.style_dotted, bgcolor = orCol)
+else if inRth and orBarNo > 0 and orBarNo < barsInOr
+    orBarNo := orBarNo + 1
+    orH := math.max(orH, high)
+    orL := math.min(orL, low)
+    orC := close
+    // Extend the box only while the range is still forming, otherwise it would
+    // stretch across the whole session and stop meaning anything.
+    if showOr and not na(orBox)
+        box.set_top(orBox, orH)
+        box.set_bottom(orBox, orL)
+        box.set_right(orBox, bar_index)
+
+// True on exactly the final bar of the opening range — the bar we act on.
+orComplete = inRth and orBarNo == barsInOr
+orSignalBar = orComplete and not orComplete[1]
+
+// ─── Signal ──────────────────────────────────────────────────────────────────
+orRange = na(orH) or na(orL) ? na : orH - orL
+sizeOk  = not na(orRange) and orRange > 0 and
+     (minOrAtr <= 0.0 or na(atrVal) or orRange >= minOrAtr * atrVal) and
+     (maxOrAtr <= 0.0 or na(atrVal) or orRange <= maxOrAtr * atrVal)
+
+wantLong  = orC > orO and dirMode != "Short only"
+wantShort = orC < orO and dirMode != "Long only"
+
+// Stop distance estimated from the range close, since the actual fill is next
+// bar's open. Only used to size the position; the live stop is set from the
+// real fill price once we are in.
+stopDistEst = stopMode == "ATR multiple" ? atrMult * atrVal :
+     wantLong ? orC - orL : orH - orC
+
+riskDollars = equity * riskPct / 100.0
+rawQty  = na(stopDistEst) or stopDistEst <= 0 or ptVal <= 0 ? 0.0 : riskDollars / (stopDistEst * ptVal)
+capQty  = close > 0 and ptVal > 0 ? equity * levCap / (close * ptVal) : 0.0
+// Futures need whole contracts; equities can hold fractional shares at most
+// brokers, but flooring keeps the backtest honest for both.
+qty     = math.floor(math.min(rawQty, capQty))
+
+canTrade = orSignalBar and dayOk and sizeOk and not tradedToday and
+     strategy.position_size == 0 and qty >= 1 and not atEod
+
+if canTrade and wantLong
+    strategy.entry("ORB", strategy.long, qty = qty, comment = "ORB Long")
+    tradedToday := true
+else if canTrade and wantShort
+    strategy.entry("ORB", strategy.short, qty = qty, comment = "ORB Short")
+    tradedToday := true
+
+// ─── Exits ───────────────────────────────────────────────────────────────────
+inPos  = strategy.position_size != 0
+isLong = strategy.position_size > 0
+
+var float livStop = na
+var float livTgt  = na
+var bool  beDone  = false
+
+if inPos
+    ep = strategy.position_avg_price
+    sp = stopMode == "ATR multiple" ? (isLong ? ep - atrMult * atrVal : ep + atrMult * atrVal)
+         : (isLong ? orL : orH)
+    rDist = math.abs(ep - sp)
+    // A break-even stop only ever tightens, never loosens.
+    if useBe and rDist > 0 and not beDone
+        if isLong and high >= ep + beAtR * rDist
+            beDone := true
+        else if not isLong and low <= ep - beAtR * rDist
+            beDone := true
+    effStop = beDone ? ep : sp
+    livStop := effStop
+    livTgt  := tpRMult <= 0 or rDist <= 0 ? na : (isLong ? ep + tpRMult * rDist : ep - tpRMult * rDist)
+    if na(livTgt)
+        strategy.exit("X", from_entry = "ORB", stop = livStop)
+    else
+        strategy.exit("X", from_entry = "ORB", stop = livStop, limit = livTgt)
+else
+    livStop := na
+    livTgt  := na
+    beDone  := false
+
+if atEod
+    strategy.cancel_all()
+    if strategy.position_size != 0
+        strategy.close_all(comment = "EOD Flat")
+
+// ─── Plots ───────────────────────────────────────────────────────────────────
+plot(showLines and inPos ? livStop : na, "Stop",   color = color.red,   linewidth = 2, style = plot.style_linebr)
+plot(showLines and inPos ? livTgt  : na, "Target", color = color.green, linewidth = 2, style = plot.style_linebr)
+plotshape(canTrade and wantLong,  "Long",  style = shape.triangleup,   location = location.belowbar, color = color.teal,   size = size.small)
+plotshape(canTrade and wantShort, "Short", style = shape.triangledown, location = location.abovebar, color = color.maroon, size = size.small)
+
+// ─── Stats ───────────────────────────────────────────────────────────────────
+var table st = table.new(position.top_right, 2, 7, bgcolor = color.new(color.black, 20), border_width = 1)
+stRow(int r, string k, string v, color c) =>
+    table.cell(st, 0, r, k, text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    table.cell(st, 1, r, v, text_color = c,            text_size = size.small, text_halign = text.align_right)
+
+var int nLong = 0
+var int nShort = 0
+if canTrade and wantLong
+    nLong += 1
+if canTrade and wantShort
+    nShort += 1
+
+if showStats and barstate.islast
+    ct = strategy.closedtrades
+    wr = ct > 0 ? 100.0 * strategy.wintrades / ct : na
+    pf = strategy.grossloss > 0 ? strategy.grossprofit / strategy.grossloss : na
+    stRow(0, "OR bars",      str.tostring(barsInOr) + " x " + str.tostring(barMins, "#") + "m", color.white)
+    stRow(1, "entries L/S",  str.tostring(nLong) + " / " + str.tostring(nShort), color.white)
+    stRow(2, "closed",       str.tostring(ct), color.white)
+    stRow(3, "win %",        na(wr) ? "—" : str.tostring(wr, "#.#"), color.white)
+    stRow(4, "profit factor",na(pf) ? "—" : str.tostring(pf, "#.###"),
+         na(pf) ? color.silver : pf >= 1.15 ? color.lime : pf >= 1.0 ? color.orange : color.red)
+    stRow(5, "net $",        str.tostring(strategy.netprofit, "#"),
+         strategy.netprofit >= 0 ? color.lime : color.red)
+    stRow(6, "last qty",     str.tostring(qty), color.white)

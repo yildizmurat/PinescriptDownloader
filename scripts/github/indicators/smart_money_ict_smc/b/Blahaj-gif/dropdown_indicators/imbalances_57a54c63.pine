@@ -1,0 +1,472 @@
+//@version=6
+//
+// 02-imbalances -- FVG, IFVG, NDOG, NWOG and the GS gap. TradingView / Pine v6.
+//
+// The algorithm is ../SPEC.md and, executably, ../reference.py. Where this file
+// and those disagree, this file is wrong. port.py is a transliteration of this
+// script and is what actually tests it -- see ../../docs/verification.md.
+//
+// WHAT INVERTS FROM 01-LEVELS
+//
+//   01 was a RAY package and Pine was the binding platform, because `line` has
+//   no text and a labelled ray costs two objects. 02 is a BOX package and the
+//   inversion documented in conventions.md points the other way: `box` carries
+//   `text` built in, so a labelled box is ONE object here and TWO on MotiveWave.
+//   Pine is comfortable in this package; MotiveWave binds.
+//
+//   So this declares max_boxes_count rather than max_lines_count, and the label
+//   rides the BOX. On MotiveWave it must ride the consequent-encroachment LINE
+//   instead, because Box has no text there and a third figure per object would
+//   put the package 50% over its ceiling.
+//
+//   And the constraint that does not invert: NO BOX MAY USE NATIVE
+//   RIGHT-EXTENSION. Pine's extend.right on a box appends area beside it rather
+//   than moving the right border, leaving a visible seam. Every box below
+//   carries an explicit right edge, recomputed each pass.
+//
+// STREAMING, and the order is the whole thing:
+//
+//   1. update every existing record with this bar
+//   2. THEN create whatever this bar confirms
+//
+// A record's forward scan begins at the bar AFTER the one that confirmed it, so
+// a record must never be updated by its own confirming bar. For a fair value gap
+// that is harmless by construction -- the confirming bar's own low IS the top of
+// the gap -- but for an opening gap the 18:00 bar can trade back through the
+// previous close inside its own minute, which is ordinary on a real reopen.
+// `es-gaps` holds exactly that case because mutation testing found the ordering
+// was asserted everywhere and tested nowhere.
+//
+indicator("Imbalances 02 - FVG / IFVG / LV / NDOG / NWOG / GS", "Imbalances 02",
+     overlay          = true,
+     max_boxes_count  = 200,
+     max_lines_count  = 20,
+     max_labels_count = 0,
+     max_bars_back    = 5000)
+
+TZ      = "America/New_York"
+OPEN_H  = 18                 // Globex opens 18:00 New York -- ES, NQ, CL, GC alike
+OPEN_M  = OPEN_H * 60
+CLOSE_M = 17 * 60
+DAY_MS  = 86400000
+
+// ===========================================================================
+// Settings
+// ===========================================================================
+
+gWhat = "What to draw"
+showFvg  = input.bool(true, "Fair value gaps        FVG",  group = gWhat)
+showIfvg = input.bool(true, "Inversions             IFVG", group = gWhat)
+showNdog = input.bool(true, "Overnight gaps         NDOG", group = gWhat)
+showNwog = input.bool(true, "Weekend gaps           NWOG", group = gWhat)
+showGs   = input.bool(true, "The GS gap             GS",   group = gWhat)
+showCe   = input.bool(true, "Consequent encroachment (the 50% line)", group = gWhat)
+
+gRules = "Rules"
+voidShare = input.float(3.0, "Liquidity void (share of median bar range)",
+     minval = 0.0, maxval = 20.0, step = 0.5, group = gRules,
+     tooltip = "A fair value gap this wide is a LIQUIDITY VOID: price crossed " +
+       "the band rather than traded in it. Relative to the median bar, so it " +
+       "needs no re-tuning per instrument. 3.0 selects a MINORITY -- 28 of 375 " +
+       "gaps in the test corpus -- which is the point; a rule that fires on " +
+       "everything names nothing.")
+minShare = input.float(0.30, "Minimum gap size (share of displacement bar)",
+     minval = 0.0, maxval = 1.0, step = 0.05, group = gRules,
+     tooltip = "A candidate smaller than this share of its own displacement " +
+       "bar's range is noise. Unitless on purpose: an absolute tick threshold " +
+       "is instrument-specific and would need re-tuning per symbol.")
+lookbackDays = input.int(5, "Max lookback (days)", minval = 1, maxval = 30, group = gRules)
+ndogKeep = input.int(5, "NDOG retention (count)", minval = 1, maxval = 10, group = gRules)
+nwogKeep = input.int(4, "NWOG retention (count)", minval = 1, maxval = 10, group = gRules)
+openTol = input.int(15, "Session open tolerance (minutes)", minval = 1, maxval = 120,
+     group = gRules,
+     tooltip = "How far after 18:00 New York the first bar of a session may " +
+       "fall. A MEASURED BAND rather than a measured optimum: es-gaps holds a " +
+       "session opening eight minutes late, which must be accepted, and one " +
+       "opening ninety minutes late, which must be refused. Anything in [9, 89] " +
+       "gives identical output; outside it, an outcome changes.")
+
+gStyle = "Style"
+hideMitigated = input.bool(false, "Hide once mitigated", group = gStyle)
+cBull = input.color(color.new(#26A69A, 82), "Bullish", group = gStyle, inline = "c")
+cBear = input.color(color.new(#EF5350, 82), "Bearish", group = gStyle, inline = "c")
+cNeut = input.color(color.new(#787B86, 82), "Neutral", group = gStyle, inline = "c")
+labelMode = input.string("Short", "Label", options = ["None", "Short"], group = gStyle)
+
+// ===========================================================================
+// Time. Only two clock facts live here: the 18:00 open and the 17:00 close.
+// ===========================================================================
+
+nyMinute(int t) =>
+    hour(t, TZ) * 60 + minute(t, TZ)
+
+// The 18:00 New York timestamp on the New York date of `t`.
+openBoundary(int t) =>
+    timestamp(TZ, year(t, TZ), month(t, TZ), dayofmonth(t, TZ), OPEN_H, 0)
+
+// Does the hole contain an 18:00 New York boundary?
+//
+// Walked day by day from the outgoing bar rather than computed, because the hole
+// can be days long -- a weekend, or Good Friday's 73 hours -- and because
+// stepping from a fixed 18:00 keeps every step on a wall-clock boundary rather
+// than doing millisecond arithmetic across a DST change.
+spansAnOpen(int outMs, int inMs) =>
+    y = year(outMs, TZ)
+    mo = month(outMs, TZ)
+    d = dayofmonth(outMs, TZ)
+    bool found = false
+    for i = 0 to 9
+        probe = timestamp(TZ, y, mo, d + i, OPEN_H, 0)
+        if outMs < probe and probe <= inMs
+            found := true
+            break
+    found
+
+// ===========================================================================
+// Records
+// ===========================================================================
+
+type Rec
+    string kind          // FVG | NDOG | NWOG
+    string label
+    string dir           // bullish | bearish -- the ORIGINAL polarity
+    float  bottom
+    float  top
+    float  ce
+    int    originMs
+    int    confirmedMs
+    int    extendToMs = 0
+    int    ceMs       = na
+    int    filledMs   = na
+    int    invertedMs = na
+    int    spentMs    = na
+    string state      = "live"
+    string colour     = "neutral"
+    int    rank       = 9
+    bool   pinned     = false
+    bool   isVoid     = false     // wide enough to be a liquidity void
+
+var array<float>  barRanges = array.new<float>()
+var array<Rec>    records = array.new<Rec>()
+// Dedup is over CANDIDATES, not over records. Two candidates with identical
+// geometry can have different displacement bars and so different size shares, so
+// one may pass the minimum and the other fail it -- keying off created records
+// would let a later duplicate through after the earlier one was rejected, which
+// the batch model can never produce because it deduplicates BEFORE filtering.
+var array<string> seenGeometry = array.new<string>()
+
+var array<box>  drawnBoxes = array.new<box>()
+var array<line> drawnLines = array.new<line>()
+
+var int  previousMs    = na
+var float previousClose = na
+var int  spacingMs     = na
+var int  dupes         = 0
+var int  tooSmall      = 0
+var int  refusedBreaks = 0
+var string refusal     = na
+
+// ===========================================================================
+// Accumulation. Confirmed bars only.
+// ===========================================================================
+
+advance(Rec r, int t, float h, float l, float c) =>
+    bull = r.dir == "bullish"
+    if r.state == "live" or r.state == "filled"
+        if na(r.ceMs) and (bull ? c < r.ce : c > r.ce)
+            r.ceMs := t
+        if na(r.filledMs) and (bull ? l <= r.bottom : h >= r.top)
+            r.filledMs := t
+            r.state := "filled"
+    // Opening gaps stop at `filled`. Inversion is a fair-value-gap idea in every
+    // source consulted; nothing says an overnight gap inverts into a support
+    // zone, and inventing it would put behaviour on the chart that no source and
+    // no measurement supports.
+    if r.kind == "FVG"
+        if r.state == "filled"
+            // A close, never a wick. Measured: 34 of 118 filled records are never
+            // closed beyond, so a trade-through trigger inverts 29% wrongly.
+            if bull ? c < r.bottom : c > r.top
+                r.invertedMs := t
+                r.state := "inverted"
+        else if r.state == "inverted"
+            if bull ? c > r.top : c < r.bottom
+                r.spentMs := t
+                r.state := "spent"
+                // TERMINAL. There is no transition out of `spent`, and that
+                // absence is what enforces it -- mutation testing showed the
+                // guard and the absence are each half of the mechanism.
+
+if barstate.isconfirmed
+    barRanges.push(high - low)
+    if na(spacingMs)
+        // The chart's own bar interval, from the platform. NEVER inferred as the
+        // minimum delta seen so far: a batch implementation takes that minimum
+        // over every bar and a streaming one over the bars so far, so the two
+        // disagree by construction -- and a chart opening on a weekend would seed
+        // it at 49 hours and never find a break again.
+        spacingMs := timeframe.in_seconds() * 1000
+
+    if timeframe.in_seconds() > 3600
+        refusal := "chart timeframe is " + timeframe.period +
+             "; above one hour a break leaves no detectable delta"
+
+    if na(refusal)
+        // ---- 1. update every existing record ------------------------------
+        for r in records
+            advance(r, time, high, low, close)
+
+        // ---- 2. create whatever this bar confirms -------------------------
+        if not na(previousMs) and (time - previousMs) > spacingMs
+            m = nyMinute(time)
+            atOpen = m >= OPEN_M and m < OPEN_M + openTol and previousMs < openBoundary(time)
+            if atOpen
+                isNwog = dayofweek(time, TZ) == dayofweek.sunday
+                wanted = isNwog ? showNwog : showNdog
+                gap = open - previousClose
+                if wanted and math.abs(gap) >= syminfo.mintick
+                    records.push(Rec.new(
+                         kind = isNwog ? "NWOG" : "NDOG",
+                         label = isNwog ? "NWOG" : "NDOG",
+                         dir = gap > 0 ? "bullish" : "bearish",
+                         bottom = math.min(previousClose, open),
+                         top = math.max(previousClose, open),
+                         ce = (previousClose + open) / 2.0,
+                         originMs = previousMs, confirmedMs = time))
+            else if spansAnOpen(previousMs, time)
+                // Named, not drawn and not dropped -- and NOT a whole-script
+                // refusal. This is what an RTH-filtered chart looks like, where
+                // every day boundary hits this branch; refusing outright would
+                // throw away the fair value gaps, which are perfectly findable
+                // on such a chart. Only the timeframe check refuses everything.
+                refusedBreaks += 1
+
+        if showFvg and bar_index >= 2
+            contiguous = (time[1] - time[2]) <= spacingMs and (time - time[1]) <= spacingMs
+            if contiguous
+                string dir = na
+                float bottom = na
+                float top = na
+                // STRICT. `>=` admits top == bottom; measured on es-gaps, 42
+                // windows have their two edges exactly equal. The minimum-size
+                // filter hides them at the default, but that is a SETTING, and
+                // the strict operator is the guard that does not depend on a
+                // number the user can change.
+                if low > high[2]
+                    dir := "bullish"
+                    bottom := high[2]
+                    top := low
+                else if high < low[2]
+                    dir := "bearish"
+                    bottom := high
+                    top := low[2]
+
+                if not na(dir)
+                    key = dir + "|" + str.tostring(bottom) + "|" + str.tostring(top)
+                    if seenGeometry.includes(key)
+                        dupes += 1
+                    else
+                        seenGeometry.push(key)
+                        displacement = high[1] - low[1]
+                        if displacement <= 0
+                            tooSmall += 0
+                        else if (top - bottom) / displacement < minShare
+                            tooSmall += 1
+                        else
+                            records.push(Rec.new(
+                                 kind = "FVG", label = "FVG", dir = dir,
+                                 bottom = bottom, top = top,
+                                 ce = (bottom + top) / 2.0,
+                                 originMs = time[1], confirmedMs = time))
+
+    previousMs := time
+    previousClose := close
+
+// ===========================================================================
+// Drawing, once, on the last bar.
+// ===========================================================================
+
+finish(Rec r, int lastMs) =>
+    inverted = r.state == "inverted" or r.state == "spent"
+    acting = inverted ? (r.dir == "bullish" ? "bearish" : "bullish") : r.dir
+    r.colour := r.kind == "FVG" ? acting : "neutral"
+    if r.kind == "FVG" and inverted
+        r.label := "IFVG"
+    // SIZE AND STATE ARE DIFFERENT QUESTIONS and one field cannot answer both --
+    // 01 split rank from pinned for exactly this reason. `isVoid` is a property
+    // of the geometry and never changes; the label carries state. So the void is
+    // a SUFFIX on whatever state name the record wears, using the same idiom
+    // this file already uses for the GS gap.
+    if r.isVoid
+        r.label := r.label + "·LV"
+    r.extendToMs := r.state == "live" ? lastMs :
+         r.state == "filled" ? r.filledMs :
+         r.state == "inverted" ? lastMs : r.spentMs
+    // `unfilled` is the pin test and it reads filledMs, never any notion of
+    // mitigation: conventions.md pins "an UNFILLED NDOG/NWOG".
+    r.pinned := r.kind != "FVG" and na(r.filledMs)
+    r.rank := r.kind == "NWOG" ? 0 : r.kind == "NDOG" ? 1 : 2
+
+hueOf(string role) =>
+    role == "bullish" ? cBull : role == "bearish" ? cBear : cNeut
+
+var table status = table.new(position.bottom_right, 1, 1, border_width = 0)
+
+if barstate.islast
+    for b in drawnBoxes
+        box.delete(b)
+    drawnBoxes.clear()
+    for l in drawnLines
+        line.delete(l)
+    drawnLines.clear()
+    table.clear(status, 0, 0)
+
+    if not na(refusal)
+        table.cell(status, 0, 0, "Imbalances 02: " + refusal,
+             text_color = cBear, text_size = size.small,
+             text_halign = text.align_right)
+    else
+        // THE VOID THRESHOLD IS DECIDED HERE, not when the gap forms. It is a
+        // share of the median bar range over the WHOLE loaded window, and this
+        // script does not know that median until the last bar. Deciding it at
+        // creation from the median-so-far would make this disagree with the
+        // batch reference, which is the class of defect port.py exists to catch.
+        float voidFloor = 0.0
+        if barRanges.size() > 0
+            sortedRanges = barRanges.copy()
+            sortedRanges.sort()
+            voidFloor := sortedRanges.get(sortedRanges.size() / 2) * voidShare
+        for r in records
+            if r.kind == "FVG"
+                r.isVoid := (r.top - r.bottom) >= voidFloor
+        for r in records
+            finish(r, time)
+
+        if not showIfvg
+            // Stop them at `filled` rather than deleting them: the gap was real
+            // and it filled, and removing the record hides that on the strength
+            // of a setting about what happened NEXT.
+            for r in records
+                if r.state == "inverted" or r.state == "spent"
+                    r.state := "filled"
+                    r.invertedMs := na
+                    r.spentMs := na
+                    finish(r, time)
+
+        // ---- retention and lookback ---------------------------------------
+        // Two clocks. Opening gaps by COUNT -- "the last 5 NDOGs" is a statement
+        // about the week just traded, while "the last 5 unfilled" silently
+        // reaches back months on a trending market. Fair value gaps by DAYS.
+        horizon = time - lookbackDays * DAY_MS
+        array<Rec> kept = array.new<Rec>()
+        for r in records
+            if r.kind == "FVG" and r.confirmedMs >= horizon
+                kept.push(r)
+        for kind in array.from("NDOG", "NWOG")
+            cap = kind == "NDOG" ? ndogKeep : nwogKeep
+            array<Rec> ofKind = array.new<Rec>()
+            for r in records
+                if r.kind == kind
+                    ofKind.push(r)
+            first = math.max(0, ofKind.size() - cap)
+            if ofKind.size() > 0
+                for i = first to ofKind.size() - 1
+                    kept.push(ofKind.get(i))
+
+        // ---- the GS gap ----------------------------------------------------
+        // No trend detection: an unfilled bullish FVG is by construction a gap
+        // price ran away from and never returned to, so the highest surviving
+        // one is already at the top of whatever move produced it.
+        if showGs and kept.size() > 0
+            for side in array.from("high", "low")
+                Rec winner = na
+                for r in kept
+                    if r.kind == "FVG" and na(r.filledMs)
+                        if na(winner)
+                            winner := r
+                        else
+                            better = side == "high" ? r.top > winner.top : r.bottom < winner.bottom
+                            // Ties to the OLDEST, which keeps the election a pure
+                            // function of the loaded bars.
+                            tie = side == "high" ? r.top == winner.top : r.bottom == winner.bottom
+                            if better or (tie and r.confirmedMs < winner.confirmedMs)
+                                winner := r
+                if not na(winner)
+                    winner.label := winner.label == "FVG" ? "GS-" + side :
+                         winner.label + "·GS-" + side
+                    winner.pinned := true
+                    winner.rank := -1
+
+        // ---- eviction, before Pine does it for us ---------------------------
+        // Pine's cap is garbage collection: exceeding max_boxes_count silently
+        // deletes the oldest drawings. Ours runs first, drops spent and filled
+        // before live, and never a pinned one -- and when the budget cannot be
+        // met without breaking the pin rule, the BUDGET loses and the chart says
+        // so by name.
+        int evicted = 0
+        int budget = 200
+        while kept.size() > budget
+            int worst = -1
+            for i = 0 to kept.size() - 1
+                r = kept.get(i)
+                if not r.pinned
+                    if worst == -1
+                        worst := i
+                    else
+                        w = kept.get(worst)
+                        spent = na(w.filledMs) and not na(r.filledMs)
+                        older = na(w.filledMs) == na(r.filledMs) and r.confirmedMs < w.confirmedMs
+                        if spent or older
+                            worst := i
+            if worst == -1
+                table.cell(status, 0, 0,
+                     "Imbalances 02: " + str.tostring(kept.size()) +
+                     " objects and every one is pinned; nothing can be dropped",
+                     text_color = cBear, text_size = size.small,
+                     text_halign = text.align_right)
+                break
+            kept.remove(worst)
+            evicted += 1
+
+        // ---- paint -----------------------------------------------------------
+        for r in kept
+            if not (hideMitigated and not na(r.filledMs))
+                spent = not na(r.filledMs)
+                hue = hueOf(r.colour)
+                // A labelled box is ONE Pine object -- `box` carries `text`. On
+                // MotiveWave the label has to ride the CE line instead.
+                drawnBoxes.push(box.new(r.originMs, r.top, r.extendToMs, r.bottom,
+                     xloc = xloc.bar_time,
+                     border_color = color.new(hue, spent ? 90 : 60),
+                     border_width = 1,
+                     bgcolor = color.new(hue, spent ? 92 : 82),
+                     text = labelMode == "None" ? "" : r.label,
+                     text_size = size.tiny,
+                     text_color = color.new(hue, spent ? 60 : 20),
+                     text_halign = text.align_left,
+                     text_valign = text.align_top))
+                if showCe
+                    drawnLines.push(line.new(r.originMs, r.ce, r.extendToMs, r.ce,
+                         xloc = xloc.bar_time,
+                         color = color.new(hue, spent ? 80 : 40),
+                         style = na(r.ceMs) ? line.style_dotted : line.style_dashed))
+
+        if evicted > 0
+            table.cell(status, 0, 0,
+                 "Imbalances 02: budget " + str.tostring(kept.size()) + "/" +
+                 str.tostring(budget) + " -- " + str.tostring(evicted) + " dropped",
+                 text_color = cBear, text_size = size.small,
+                 text_halign = text.align_right)
+        else if refusedBreaks > 0
+            table.cell(status, 0, 0,
+                 "Imbalances 02: " + str.tostring(refusedBreaks) +
+                 " break(s) refused -- the session open is absent, so no opening " +
+                 "gap can be placed. Fair value gaps are unaffected.",
+                 text_color = cNeut, text_size = size.small,
+                 text_halign = text.align_right)
+        else if dupes > 0 or tooSmall > 0
+            table.cell(status, 0, 0,
+                 "Imbalances 02: " + str.tostring(dupes) +
+                 " duplicate geometry, " + str.tostring(tooSmall) + " below minimum size",
+                 text_color = cNeut, text_size = size.small,
+                 text_halign = text.align_right)

@@ -1,0 +1,155 @@
+//@version=6
+strategy("NQ 10:00-10:30 Box Breakout Retest", overlay = true,
+     default_qty_type = strategy.fixed, default_qty_value = 1,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 2.25,
+     slippage = 1, initial_capital = 50000, process_orders_on_close = false,
+     margin_long = 0, margin_short = 0)   // v6 defaults to 100% margin, which blocks 1 NQ on $50k
+
+// Rules
+// 1. Box = high/low of the 10:00-10:30 ET bars (1-minute chart, NQ1!).
+// 2. After the box: first 1m close above the box high arms a LONG limit at the box high;
+//    first close below the box low arms a SHORT limit at the box low.
+// 3. Stop (pick in Inputs): beyond the opposite side of the box (long = box low - buffer,
+//    short = box high + buffer), or a fixed number of points from entry.
+//    Optional cap: if the stop is farther than "Max stop distance", it is pulled in to that distance.
+// 4. Keep the fixed stop until price reaches +1R.
+//    Then lock +0.5R and trail 0.5R behind the best price (the stop only moves in your favor).
+// 5. Unfilled orders cancel at the end of the entry window. Everything flat at 15:55 ET.
+// 6. Direction filter (set at 10:30 for the whole day, read from ETH data):
+//    HTF color = last closed 1H, 4H and 1D bars all up -> longs only, all down -> shorts only,
+//    mixed -> no trade that day. 4H EMA50 = last closed 4H close above its EMA50 -> longs only.
+
+// ---------- inputs ----------
+tz         = input.string("America/New_York", "Timezone")
+boxSess    = input.session("1000-1030", "Box window")
+entrySess  = input.session("1030-1200", "Entry window (limit orders live)")
+flatSess   = input.session("1555-1600", "Flatten window")
+slMode     = input.string("Opposite side + buffer", "Stop type", options = ["Opposite side + buffer", "Fixed points from entry"])
+slPts      = input.float(10.0, "Buffer beyond opposite side (points)", minval = 0.0, step = 0.25)
+fixedPts   = input.float(50.0, "Fixed stop (points from entry)", minval = 0.25, step = 0.25)
+maxSL      = input.float(75.0, "Max stop distance (points, 0 = no cap)", minval = 0.0, step = 0.25)
+actR       = input.float(1.0, "Start trailing at (R)", minval = 0.25, step = 0.25)
+trailR     = input.float(0.5, "Trail distance (R)", minval = 0.25, step = 0.25)
+floorR     = input.float(0.5, "Minimum locked win once trailing (R)", minval = 0.0, step = 0.25)
+oneTrade   = input.bool(true, "One trade per day")
+switchSide = input.bool(true, "Switch side if price closes through the other edge before fill")
+dirFilter  = input.string("HTF color (1H+4H+1D)", "Direction filter", options = ["None", "HTF color (1H+4H+1D)", "4H EMA50"])
+
+if barstate.isfirst and timeframe.period != "1"
+    runtime.error("Use a 1-minute chart.")
+
+// ---------- sessions ----------
+inBox   = not na(time(timeframe.period, boxSess, tz))
+inEntry = not na(time(timeframe.period, entrySess, tz))
+inFlat  = not na(time(timeframe.period, flatSess, tz))
+
+// ---------- direction bias (ETH data, last closed bars, no lookahead) ----------
+ethTicker = ticker.new(syminfo.prefix, syminfo.ticker, session.extended)
+f_prevCol() => close[1] > open[1] ? 1 : close[1] < open[1] ? -1 : 0
+c1h = request.security(ethTicker, "60",  f_prevCol(), lookahead = barmerge.lookahead_on)
+c4h = request.security(ethTicker, "240", f_prevCol(), lookahead = barmerge.lookahead_on)
+c1d = request.security(ethTicker, "D",   f_prevCol(), lookahead = barmerge.lookahead_on)
+[c4, e4] = request.security(ethTicker, "240", [close[1], ta.ema(close, 50)[1]], lookahead = barmerge.lookahead_on)
+htfColor = c1h == 1 and c4h == 1 and c1d == 1 ? 1 : c1h == -1 and c4h == -1 and c1d == -1 ? -1 : 0
+emaBias  = c4 > e4 ? 1 : c4 < e4 ? -1 : 0
+
+// ---------- state ----------
+var int   dayBias = 0      // 1 = longs only, -1 = shorts only, 0 = no trade (only used when a filter is on)
+var float bHi     = na
+var float bLo     = na
+var bool  ready   = false
+var bool  traded  = false
+var int   armed   = 0      // 1 = long armed, -1 = short armed, 0 = none
+var float ePx     = na
+var float sPx     = na
+var float risk    = na
+var float best    = na
+var float curStop = na
+
+// ---------- build the box ----------
+if inBox and not inBox[1]
+    bHi     := high
+    bLo     := low
+    ready   := false
+    traded  := false
+    armed   := 0
+    curStop := na
+else if inBox
+    bHi := math.max(bHi, high)
+    bLo := math.min(bLo, low)
+
+if not inBox and inBox[1]
+    ready   := true
+    dayBias := dirFilter == "HTF color (1H+4H+1D)" ? htfColor : dirFilter == "4H EMA50" ? emaBias : 0
+
+// ---------- fill detection (also catches fill + stop on the same bar) ----------
+totalTrades = strategy.opentrades + strategy.closedtrades
+if totalTrades > nz(totalTrades[1])
+    traded := true
+    armed  := 0
+    best   := strategy.position_size > 0 ? math.max(ePx, close) : strategy.position_size < 0 ? math.min(ePx, close) : na
+else if strategy.position_size > 0
+    best := math.max(best, high)
+else if strategy.position_size < 0
+    best := math.min(best, low)
+
+isFlat = strategy.position_size == 0
+
+// ---------- arm a limit order after a close outside the box ----------
+if ready and inEntry and isFlat and not (oneTrade and traded)
+    int sig = close > bHi ? 1 : close < bLo ? -1 : 0
+    if dirFilter != "None" and sig != dayBias
+        sig := 0
+    if sig != 0 and (armed == 0 or (switchSide and sig != armed))
+        if armed != 0
+            strategy.cancel(armed == 1 ? "L" : "S")
+        armed := sig
+        ePx   := sig == 1 ? bHi : bLo
+        float rawStop = slMode == "Opposite side + buffer" ? (sig == 1 ? bLo - slPts : bHi + slPts) : ePx - sig * fixedPts
+        if maxSL > 0 and math.abs(ePx - rawStop) > maxSL
+            rawStop := ePx - sig * maxSL
+        sPx   := rawStop
+        risk  := math.abs(ePx - sPx)
+        curStop := sPx
+        if sig == 1
+            strategy.entry("L", strategy.long, limit = ePx)
+            strategy.exit("XL", from_entry = "L", stop = sPx, comment = "SL")
+        else
+            strategy.entry("S", strategy.short, limit = ePx)
+            strategy.exit("XS", from_entry = "S", stop = sPx, comment = "SL")
+
+// ---------- cancel unfilled orders after the entry window ----------
+if not inEntry and inEntry[1] and isFlat
+    strategy.cancel("L")
+    strategy.cancel("S")
+    armed := 0
+
+// ---------- trailing stop: fixed until actR, then trail trailR behind, floor at +floorR ----------
+if strategy.position_size > 0
+    float st = sPx
+    if best >= ePx + actR * risk
+        st := math.max(st, math.max(ePx + floorR * risk, best - trailR * risk))
+    curStop := math.max(nz(curStop, st), st)
+    strategy.exit("XL", from_entry = "L", stop = curStop, comment = curStop > ePx ? "Trail" : "SL")
+else if strategy.position_size < 0
+    float st = sPx
+    if best <= ePx - actR * risk
+        st := math.min(st, math.min(ePx - floorR * risk, best + trailR * risk))
+    curStop := math.min(nz(curStop, st), st)
+    strategy.exit("XS", from_entry = "S", stop = curStop, comment = curStop < ePx ? "Trail" : "SL")
+
+// ---------- flatten ----------
+if inFlat
+    strategy.cancel_all()
+    strategy.close_all(comment = "EOD")
+    armed := 0
+
+// ---------- plots ----------
+showBox = inBox or (ready and (inEntry or strategy.position_size != 0))
+plot(showBox ? bHi : na, "Box high", color.new(color.red, 0), 1, plot.style_linebr)
+plot(showBox ? bLo : na, "Box low", color.new(color.green, 0), 1, plot.style_linebr)
+bgcolor(inBox ? color.new(color.gray, 88) : na, title = "Box window")
+// Taiwan colors: red = longs-only day, green = shorts-only day
+bgcolor(ready and inEntry and dirFilter != "None" ? (dayBias == 1 ? color.new(color.red, 92) : dayBias == -1 ? color.new(color.green, 92) : na) : na, title = "Day bias")
+plot(strategy.position_size != 0 ? curStop : na, "Stop / trail", color.orange, 2, plot.style_linebr)
+plot(strategy.position_size != 0 ? ePx + math.sign(strategy.position_size) * actR * risk : na, "Trail trigger", color.new(color.blue, 40), 1, plot.style_linebr)

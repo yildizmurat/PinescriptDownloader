@@ -1,0 +1,574 @@
+//@version=6
+// S/R Flip – Break & Retest   ·   v1.3
+// Changelog
+//  v1.3  Costs: maker/taker fees + funding (default Bybit VIP 3) — table is net of fees; liquidation check at your leverage
+//  v1.2  TP1 / TP2 as R multiples, % closed at TP1, optional breakeven after TP1
+//  v1.1  Levels from a higher timeframe (or both), merge nearby swings into zones, min-swings (strength) filter
+//  v1.0  First version: touch / rejection / sweep entries, multiple tries per level, stats table by attempt
+//
+// S/R Flip (break & retest / liquidity sweep) indicator with a built-in performance tracker.
+// Python twin: python/srflip_backtest.py (same rules, so the numbers should match).
+//
+//  1. Resistance = an unbroken swing high at least "min age" bars old (support = swing low).
+//     Levels can come from the chart, a HIGHER TIMEFRAME, or both. Nearby swings can merge into one
+//     level (each counts as a touch), and you can trade only "major" levels with N+ swings.
+//  2. Breakout   = a bar CLOSES beyond the level by at least X × ATR → the level has "flipped".
+//  3. Retest     = within the retest window price comes back to the level. Entry modes:
+//                  Touch           limit order in a small zone on the breakout side of the level
+//                  Rejection close bar trades into the zone and CLOSES back on the breakout side → enter at close
+//                  Sweep reclaim   bar wicks THROUGH the level (stop hunt) and CLOSES back → enter at close
+//  4. Stop = level ∓ X × ATR (sweep: also beyond the sweep wick). TP1 / TP2 = multiples of the risk; a chosen %
+//     closes at TP1, the rest rides to TP2, and the stop can move to breakeven after TP1 (remainder managed
+//     from the next bar). A try that finishes with a positive total R counts as "paid" and ends the level.
+//  5. Multiple tries: after a stop-out the level stays live (up to "max tries") unless a bar CLOSES
+//     beyond the stop level, the window expires, or a target is hit.
+//
+// Simulation (conservative): stop wins if stop and target are touched in the same bar; a limit fill
+// only checks its stop on the fill bar; gaps fill at the open; one trade at a time.
+indicator("S/R Flip – Break & Retest v1.3", shorttitle = "SR Flip v1.3", overlay = true,
+     max_lines_count = 500, max_labels_count = 500)
+
+// ───────────────────────────── Inputs ─────────────────────────────
+grpL = "Levels & breakout"
+pivLen   = input.int(5,     "Swing strength (bars each side)", minval = 1, group = grpL)
+minAge   = input.int(10,    "Min level age at breakout (bars)", minval = 0, group = grpL)
+maxAge   = input.int(250,   "Max level age (bars)", minval = 10, group = grpL)
+atrLen   = input.int(14,    "ATR length", minval = 1, group = grpL)
+brkAtr   = input.float(0.2, "Breakout close must clear level by (× ATR)", minval = 0.0, step = 0.05, group = grpL)
+
+grpS = "Level source & strength"
+levelSrc   = input.string("Chart timeframe", "Find levels on", options = ["Chart timeframe", "Higher timeframe", "Both"], group = grpS)
+htfIn      = input.timeframe("W", "Higher timeframe", group = grpS,
+     tooltip = "Swing levels are found on this timeframe and traded on your chart timeframe. Must be higher than the chart. A level only appears after the higher-timeframe bar that confirms it has closed (no repainting).")
+htfPivLen  = input.int(3, "HTF swing strength (HTF bars each side)", minval = 1, group = grpS)
+htfMaxAge  = input.int(100, "HTF max level age (HTF bars)", minval = 5, group = grpS)
+mergePct   = input.float(0.0, "Merge swing levels within (%)", minval = 0.0, step = 0.05, group = grpS,
+     tooltip = "Swing points this close together become one level, and each one counts as a touch. 0 = off.")
+minTouches = input.int(1, "Only trade levels with at least N swings", minval = 1, maxval = 10, group = grpS)
+
+grpE = "Retest entry"
+entryMode   = input.string("Touch", "Entry mode", options = ["Touch", "Rejection close", "Sweep reclaim"], group = grpE)
+window      = input.int(30,    "Retest window (bars after breakout)", minval = 1, group = grpE)
+minAfter    = input.int(1,     "Earliest retest (bars after breakout)", minval = 1, group = grpE)
+zoneAtr     = input.float(0.1, "Entry zone beyond level (× ATR)", minval = 0.0, step = 0.05, group = grpE)
+sweepAtr    = input.float(0.1, "Sweep: wick must pierce level by (× ATR)", minval = 0.0, step = 0.05, group = grpE)
+stopAtr     = input.float(0.5, "Stop beyond level (× ATR)", minval = 0.05, step = 0.05, group = grpE)
+maxTries    = input.int(3,     "Max tries per level", minval = 1, maxval = 10, group = grpE)
+tp1RR       = input.float(1.0, "TP1 (reward : risk)", minval = 0.1, step = 0.1, group = grpE,
+     tooltip = "TP1 distance as a multiple of the risk (entry → stop). If it would be beyond TP2 it is pulled back to TP2.")
+tp2RR       = input.float(2.0, "TP2 (reward : risk)", minval = 0.1, step = 0.1, group = grpE,
+     tooltip = "Final target as a multiple of the risk.")
+tp1Pct      = input.float(50, "% of position closed at TP1", minval = 0, maxval = 100, step = 5, group = grpE,
+     tooltip = "100 = everything exits at TP1 (TP2 unused). 0 = TP1 ignored, everything rides to TP2.")
+beOn        = input.bool(true, "Move stop to breakeven after TP1", group = grpE)
+p1          = tp1Pct / 100.0
+
+grpC = "Costs (futures)"
+feesOn     = input.bool(true, "Include trading fees & funding", group = grpC,
+     tooltip = "Results in the table are net of these costs. Entry = taker fee. Exit at a target = maker fee, at a stop / breakeven = taker fee. Funding is charged per 8 hours held (longs pay, shorts receive; negative = the reverse). Defaults: Bybit VIP 3.")
+takerPct   = input.float(0.035, "Taker fee (%)", minval = 0.0, step = 0.005, group = grpC)
+makerPct   = input.float(0.014, "Maker fee (%)", minval = 0.0, step = 0.005, group = grpC)
+funding8h  = input.float(0.01,  "Funding per 8h (%)", step = 0.005, group = grpC)
+leverage   = input.float(25, "Leverage (for the liquidation check)", minval = 1, step = 1, group = grpC)
+mmrPct     = input.float(0.5, "Maintenance margin rate (%)", minval = 0.0, step = 0.1, group = grpC,
+     tooltip = "Isolated margin: liquidation ≈ (100 / leverage − maintenance margin) % against the entry. Trades whose stop is further away than that would be liquidated before the stop.")
+liqDistPct = 100.0 / leverage - mmrPct
+var int liqCount = 0
+
+// Trading cost of one finished trade, in R (entry taker + exit maker/taker + funding while held)
+costR(int d, float ePx, float riskU, bool atTarget, int entryTime) =>
+    float hrs = (time - entryTime) / 3600000.0
+    float cf  = feesOn ? (takerPct + (atTarget ? makerPct : takerPct) + d * funding8h * hrs / 8.0) / 100.0 : 0.0
+    riskU > 0 ? cf * ePx / riskU : 0.0
+
+// Warn when the stop is beyond the liquidation distance at the chosen leverage
+liqWarn(float ePx, float stp, int d) =>
+    bool risky = math.abs(ePx - stp) / ePx * 100.0 > liqDistPct
+    if risky
+        label.new(bar_index, ePx, "⚠ stop beyond " + str.tostring(leverage) + "x liquidation", style = d == 1 ? label.style_label_up : label.style_label_down,
+             color = color.new(color.orange, 10), textcolor = color.black, size = size.tiny)
+    risky
+
+grpF = "Filters"
+tradeLongs  = input.bool(true,  "Longs (resistance → support)", group = grpF)
+tradeShorts = input.bool(true,  "Shorts (support → resistance)", group = grpF)
+trendOn     = input.bool(false, "Trend filter (longs above SMA, shorts below)", group = grpF)
+trendLen    = input.int(200, "Trend SMA length", minval = 2, group = grpF)
+
+grpV = "Visuals"
+showLevels = input.bool(true, "Show unbroken swing levels", group = grpV)
+showTrades = input.bool(true, "Label entries & exits", group = grpV)
+tblPosIn   = input.string("Top right", "Stats table position",
+     options = ["Top right", "Top left", "Bottom right", "Bottom left", "Middle right"], group = grpV)
+tblSizeIn  = input.string("Small", "Stats table text size", options = ["Tiny", "Small", "Normal"], group = grpV)
+
+atrV = ta.atr(atrLen)
+smaV = ta.sma(close, trendLen)
+
+// ─────────────────────── Performance storage ───────────────────────
+// index = (long ? 0 : 3) + try   (try 0, 1, 2 = 3rd or later)
+var array<float> aWins = array.new<float>(6, 0.0)
+var array<float> aLoss = array.new<float>(6, 0.0)
+var array<float> aSumR = array.new<float>(6, 0.0)
+var array<float> aGW   = array.new<float>(6, 0.0)
+var array<float> aGL   = array.new<float>(6, 0.0)
+var array<float> aBrk  = array.new<float>(2, 0.0)   // breakouts armed [long, short]
+var array<float> aLvl  = array.new<float>(2, 0.0)   // [levels traded, levels that paid]
+var array<float> eq    = array.new<float>(3, 0.0)   // [cum R, peak R, max DD R]
+
+recordExit(int dir, int tryIdx, float r) =>
+    int   idx = (dir == 1 ? 0 : 3) + tryIdx
+    if r > 0
+        array.set(aWins, idx, array.get(aWins, idx) + 1)
+        array.set(aGW,   idx, array.get(aGW, idx) + r)
+    else
+        array.set(aLoss, idx, array.get(aLoss, idx) + 1)
+        array.set(aGL,   idx, array.get(aGL, idx) + math.abs(r))
+    array.set(aSumR, idx, array.get(aSumR, idx) + r)
+    float cum = array.get(eq, 0) + r
+    array.set(eq, 0, cum)
+    array.set(eq, 1, math.max(array.get(eq, 1), cum))
+    array.set(eq, 2, math.max(array.get(eq, 2), array.get(eq, 1) - cum))
+    r
+
+// Advance an open trade by one bar (TP1 / TP2 scale-out).
+// Returns [stillOpen, tp1Done, stop, totalR, tp1FillPx (na = none), finalExitPx (na = none), exitTag]
+stepEntry(int d, float ePx, float riskU, float stp, float tp1, float tp2, bool done1In, float rIn, bool stopOnly) =>
+    bool   op    = true
+    bool   done1 = done1In
+    float  st    = stp
+    float  accR  = rIn
+    float  t1Px  = na
+    float  xPx   = na
+    string tag   = ""
+    float  rem   = done1 and p1 > 0 ? 1.0 - p1 : 1.0
+    bool stopHit = d == 1 ? low <= st : high >= st
+    if stopHit                                            // stop (or breakeven stop) first
+        xPx := d == 1 ? math.min(open, st) : math.max(open, st)
+        tag := done1 and beOn and p1 > 0 ? "BE" : "SL"
+    else if not stopOnly
+        if not done1 and (d == 1 ? high >= tp1 : low <= tp1)
+            t1Px  := d == 1 ? math.max(open, tp1) : math.min(open, tp1)
+            accR  += p1 * d * (t1Px - ePx) / riskU
+            done1 := true
+            rem   := 1.0 - p1
+            if rem <= 0
+                op := false                               // everything closed at TP1
+            else if beOn
+                st := ePx                                 // remainder: stop to breakeven, managed from next bar
+        else if done1 and (d == 1 ? high >= tp2 : low <= tp2)
+            xPx := d == 1 ? math.max(open, tp2) : math.min(open, tp2)
+            tag := "TP2"
+    if not na(xPx)
+        accR += rem * d * (xPx - ePx) / riskU
+        op   := false
+    [op, done1, st, accR, t1Px, xPx, tag]
+
+exitLabel(float px, string txt, float r) =>
+    if showTrades
+        label.new(bar_index, px, txt + " " + (r >= 0 ? "+" : "") + str.tostring(r, "#.##") + "R",
+             style = label.style_label_left, color = r > 0 ? color.new(color.green, 20) : color.new(color.red, 20),
+             textcolor = color.white, size = size.tiny)
+
+// ───────────────────────────── Swing levels ─────────────────────────────
+ph = ta.pivothigh(high, pivLen, pivLen)
+pl = ta.pivotlow(low, pivLen, pivLen)
+
+// Each level: price P, chart bar B, origin time T, swing count N (strength), H = came from the higher timeframe
+var array<float> resP = array.new<float>()
+var array<int>   resB = array.new<int>()
+var array<int>   resT = array.new<int>()
+var array<int>   resN = array.new<int>()
+var array<bool>  resH = array.new<bool>()
+var array<float> supP = array.new<float>()
+var array<int>   supB = array.new<int>()
+var array<int>   supT = array.new<int>()
+var array<int>   supN = array.new<int>()
+var array<bool>  supH = array.new<bool>()
+
+// Add a swing level, or merge it into an existing level within mergePct % (strength +1, keep the oldest origin)
+addLevel(array<float> P, array<int> B, array<int> T, array<int> N, array<bool> H, float price, int bar, int t, bool isHtf) =>
+    int   best  = -1
+    float bestD = na
+    if mergePct > 0 and array.size(P) > 0
+        for k = 0 to array.size(P) - 1
+            float dd = math.abs(array.get(P, k) - price)
+            if dd / price * 100 <= mergePct and (best < 0 or dd < bestD)
+                best  := k
+                bestD := dd
+    if best >= 0
+        int n = array.get(N, best)
+        array.set(P, best, (array.get(P, best) * n + price) / (n + 1))
+        array.set(N, best, n + 1)
+        array.set(B, best, math.min(array.get(B, best), bar))
+        array.set(T, best, math.min(array.get(T, best), t))
+        array.set(H, best, array.get(H, best) or isHtf)
+    else
+        array.push(P, price)
+        array.push(B, bar)
+        array.push(T, t)
+        array.push(N, 1)
+        array.push(H, isHtf)
+    true
+
+removeLevel(array<float> P, array<int> B, array<int> T, array<int> N, array<bool> H, int k) =>
+    array.remove(P, k)
+    array.remove(B, k)
+    array.remove(T, k)
+    array.remove(N, k)
+    array.remove(H, k)
+    true
+
+useChartLv = levelSrc != "Higher timeframe"
+useHtfLv   = levelSrc != "Chart timeframe"
+htfSec     = timeframe.in_seconds(htfIn)
+chartSec   = timeframe.in_seconds(timeframe.period)
+if useHtfLv and htfSec <= chartSec
+    runtime.error("S/R Flip: the higher timeframe (" + htfIn + ") must be above the chart timeframe.")
+
+// Higher-timeframe swings: [1] + lookahead_on = values of the last CLOSED HTF bar only (no repainting)
+[hPh, hPl, hT] = request.security(syminfo.tickerid, htfIn,
+     [ta.pivothigh(high, htfPivLen, htfPivLen)[1], ta.pivotlow(low, htfPivLen, htfPivLen)[1], time_close[htfPivLen + 1]],
+     lookahead = barmerge.lookahead_on)
+bool newHtfBar = timeframe.change(htfIn)
+
+if useChartLv and not na(ph)
+    addLevel(resP, resB, resT, resN, resH, ph, bar_index - pivLen, time[pivLen], false)
+if useChartLv and not na(pl)
+    addLevel(supP, supB, supT, supN, supH, pl, bar_index - pivLen, time[pivLen], false)
+if useHtfLv and newHtfBar and not na(hPh)
+    addLevel(resP, resB, resT, resN, resH, hPh, bar_index, hT, true)
+if useHtfLv and newHtfBar and not na(hPl)
+    addLevel(supP, supB, supT, supN, supH, hPl, bar_index, hT, true)
+
+levelAlive(bool isHtf, int b, int t) =>
+    isHtf ? time - t <= htfMaxAge * htfSec * 1000 : bar_index - b <= maxAge
+
+// prune old levels
+if array.size(resP) > 0
+    for k = array.size(resP) - 1 to 0
+        if not levelAlive(array.get(resH, k), array.get(resB, k), array.get(resT, k))
+            removeLevel(resP, resB, resT, resN, resH, k)
+if array.size(supP) > 0
+    for k = array.size(supP) - 1 to 0
+        if not levelAlive(array.get(supH, k), array.get(supB, k), array.get(supT, k))
+            removeLevel(supP, supB, supT, supN, supH, k)
+
+// ───────────────────────────── State ─────────────────────────────
+var bool  actOn    = false   // a flipped level is live
+var int   actDir   = 0
+var float actLvl   = na
+var int   actBrk   = na
+var float actAtr   = na
+var int   actTries = 0
+var bool  actPaid  = false
+var bool  actTraded = false
+
+var bool  inTr   = false
+var int   trD    = 0
+var float trE    = na
+var float trS    = na
+var float trT    = na      // TP2 (final target)
+var float trT1   = na      // TP1
+var bool  trDone1 = false
+var float trR    = 0.0     // running R of the open trade
+var float trRisk = na
+var int   trBar  = na
+var int   trTime = na
+var int   trTry  = 0
+
+// 1) Manage open trade
+bool exited = false
+if inTr and bar_index > trBar
+    [op, dn, st, ar, t1Fill, xPx, tag] = stepEntry(trD, trE, trRisk, trS, trT1, trT, trDone1, trR, false)
+    trDone1 := dn
+    trS     := st
+    trR     := ar
+    if not na(t1Fill) and p1 < 1
+        exitLabel(t1Fill, "TP1 " + str.tostring(tp1Pct) + "%", trD * (t1Fill - trE) / trRisk)
+    if not op
+        trR := trR - costR(trD, trE, trRisk, tag == "" or tag == "TP2", trTime)
+        recordExit(trD, trTry, trR)
+        exitLabel(na(xPx) ? t1Fill : xPx, (tag == "" ? "TP1" : tag) + " total", trR)
+        inTr   := false
+        exited := true
+        if trR > 0                                  // paid: this level is done
+            actOn := false
+            if not actPaid
+                actPaid := true
+                array.set(aLvl, 1, array.get(aLvl, 1) + 1)
+        else                                        // stopped / scratched: another try if allowed
+            actTries += 1
+            if actTries >= maxTries
+                actOn := false
+
+// 2) Entry on a retest of the flipped level
+if actOn and not inTr and not exited and bar_index >= actBrk + minAfter
+    int   d        = actDir
+    float zone     = actLvl + d * zoneAtr * actAtr
+    float baseStop = actLvl - d * stopAtr * actAtr
+    bool  inZone   = d == 1 ? low <= zone : high >= zone
+    float entry    = na
+    float plan     = na
+    float stp      = baseStop
+    bool  sameBar  = false
+    if entryMode == "Touch"
+        if inZone
+            entry   := d == 1 ? math.min(open, zone) : math.max(open, zone)
+            plan    := zone
+            sameBar := true
+    else if entryMode == "Rejection close"
+        if inZone and (d == 1 ? close > actLvl : close < actLvl)
+            entry := close
+    else
+        bool pierced = d == 1 ? low <= actLvl - sweepAtr * actAtr : high >= actLvl + sweepAtr * actAtr
+        if pierced and (d == 1 ? close > actLvl : close < actLvl)
+            entry := close
+            float wick = d == 1 ? low - 0.1 * actAtr : high + 0.1 * actAtr
+            stp := d == 1 ? math.min(baseStop, wick) : math.max(baseStop, wick)
+    if not na(entry) and (d == 1 ? entry > stp : entry < stp)
+        float ref = na(plan) ? entry : plan
+        inTr   := true
+        trD    := d
+        trE    := entry
+        trS    := stp
+        trBar  := bar_index
+        trTime := time
+        if liqWarn(trE, trS, trD)
+            liqCount += 1
+        trTry  := math.min(actTries, 2)
+        trRisk := math.abs(ref - stp)
+        trT    := ref + d * tp2RR * trRisk
+        trT1   := ref + d * tp1RR * trRisk
+        trT1   := (trT1 - trT) * d > 0 ? trT : trT1     // TP1 never beyond TP2
+        trDone1 := p1 <= 0
+        trR    := 0.0
+        if not actTraded
+            actTraded := true
+            array.set(aLvl, 0, array.get(aLvl, 0) + 1)
+        if showTrades
+            label.new(bar_index, entry, "Try " + str.tostring(actTries + 1),
+                 style = d == 1 ? label.style_label_up : label.style_label_down,
+                 color = color.new(color.blue, 10), textcolor = color.white, size = size.tiny, yloc = yloc.price)
+        alert((d == 1 ? "SR flip LONG" : "SR flip SHORT") + " try " + str.tostring(actTries + 1) + " on " + syminfo.ticker +
+             " | entry " + str.tostring(entry, format.mintick) + " | stop " + str.tostring(stp, format.mintick) +
+             " | TP1 " + str.tostring(trT1, format.mintick) + " | TP2 " + str.tostring(trT, format.mintick), alert.freq_once_per_bar)
+        if sameBar and (d == 1 ? low <= stp : high >= stp)
+            float r = recordExit(trD, trTry, trD * (stp - trE) / trRisk - costR(trD, trE, trRisk, false, time))
+            exitLabel(stp, "SL", r)
+            inTr     := false
+            actTries += 1
+            if actTries >= maxTries
+                actOn := false
+
+// 3) Invalidation / expiry of the flipped level (only while flat)
+if actOn and not inTr
+    float inval = actLvl - actDir * stopAtr * actAtr
+    if (actDir == 1 ? close < inval : close > inval) or bar_index - actBrk > window
+        actOn := false
+
+// 4) Breakouts (every broken level is removed; only old-enough, strong-enough ones arm a retest)
+int   newDir = 0
+float newLvl = na
+int   newT   = na
+int   newN   = 0
+bool  newH   = false
+if not na(atrV)
+    float bestRes = na
+    int   bestResT = na
+    int   bestResN = 0
+    bool  bestResH = false
+    if array.size(resP) > 0
+        for k = array.size(resP) - 1 to 0
+            float lv = array.get(resP, k)
+            if close > lv
+                bool isH  = array.get(resH, k)
+                bool aged = isH or bar_index - array.get(resB, k) >= minAge
+                int  nn   = array.get(resN, k)
+                if close >= lv + brkAtr * atrV and aged and nn >= minTouches and (na(bestRes) or lv > bestRes)
+                    bestRes  := lv
+                    bestResT := array.get(resT, k)
+                    bestResN := nn
+                    bestResH := isH
+                removeLevel(resP, resB, resT, resN, resH, k)
+    float bestSup = na
+    int   bestSupT = na
+    int   bestSupN = 0
+    bool  bestSupH = false
+    if array.size(supP) > 0
+        for k = array.size(supP) - 1 to 0
+            float lv = array.get(supP, k)
+            if close < lv
+                bool isH  = array.get(supH, k)
+                bool aged = isH or bar_index - array.get(supB, k) >= minAge
+                int  nn   = array.get(supN, k)
+                if close <= lv - brkAtr * atrV and aged and nn >= minTouches and (na(bestSup) or lv < bestSup)
+                    bestSup  := lv
+                    bestSupT := array.get(supT, k)
+                    bestSupN := nn
+                    bestSupH := isH
+                removeLevel(supP, supB, supT, supN, supH, k)
+    if tradeLongs and not na(bestRes)
+        newDir := 1
+        newLvl := bestRes
+        newT   := bestResT
+        newN   := bestResN
+        newH   := bestResH
+    else if tradeShorts and not na(bestSup)
+        newDir := -1
+        newLvl := bestSup
+        newT   := bestSupT
+        newN   := bestSupN
+        newH   := bestSupH
+
+if newDir != 0 and not inTr
+    bool trendPass = not trendOn or (not na(smaV) and (newDir == 1 ? close > smaV : close < smaV))
+    if trendPass
+        actOn     := true
+        actDir    := newDir
+        actLvl    := newLvl
+        actBrk    := bar_index
+        actAtr    := atrV
+        actTries  := 0
+        actPaid   := false
+        actTraded := false
+        int bi = newDir == 1 ? 0 : 1
+        array.set(aBrk, bi, array.get(aBrk, bi) + 1)
+        color lc = newDir == 1 ? color.teal : color.maroon
+        line.new(newT, newLvl, time + window * chartSec * 1000, newLvl, xloc = xloc.bar_time, color = lc, width = newH ? 3 : 2)
+        string tag = (newH ? htfIn + " " : "") + (newN > 1 ? "×" + str.tostring(newN) : "")
+        label.new(bar_index, newLvl, (newDir == 1 ? "Flip ↑" : "Flip ↓") + (tag != "" ? " " + tag : ""),
+             style = newDir == 1 ? label.style_label_up : label.style_label_down,
+             color = lc, textcolor = color.white, size = size.tiny)
+        alert((newDir == 1 ? "Resistance broken – watching for retest LONG at " : "Support broken – watching for retest SHORT at ") +
+             str.tostring(newLvl, format.mintick) + " on " + syminfo.ticker, alert.freq_once_per_bar_close)
+
+// ───────────────────────────── Plots ─────────────────────────────
+plot(actOn ? actLvl : na, "Flipped level", actDir == 1 ? color.teal : color.maroon, 2, plot.style_linebr)
+plot(actOn and not inTr ? actLvl + actDir * zoneAtr * actAtr : na, "Entry zone edge", color.new(color.blue, 40), 1, plot.style_linebr)
+plot(inTr ? trS : na, "Stop",   color.red,   1, plot.style_linebr)
+plot(inTr and p1 > 0 and not trDone1 ? trT1 : na, "TP1", color.green, 1, plot.style_linebr)
+plot(inTr and p1 < 1 ? trT : na, "TP2", color.teal, 2, plot.style_linebr)
+
+// Unbroken levels for context (strong-enough ones only; thicker = higher timeframe, label = swing count)
+var array<line>  ctx  = array.new<line>()
+var array<label> ctxL = array.new<label>()
+drawCtx(array<float> P, array<int> T, array<int> N, array<bool> H, color c) =>
+    int sz = array.size(P)
+    int drawn = 0
+    if sz > 0
+        for k = sz - 1 to 0
+            if drawn < 12 and array.get(N, k) >= minTouches
+                float lv = array.get(P, k)
+                bool  isH = array.get(H, k)
+                array.push(ctx, line.new(array.get(T, k), lv, time, lv, xloc = xloc.bar_time,
+                     color = color.new(c, isH ? 20 : 55), width = isH ? 2 : 1, style = isH ? line.style_solid : line.style_dotted))
+                string tx = (isH ? htfIn + " " : "") + "×" + str.tostring(array.get(N, k))
+                array.push(ctxL, label.new(bar_index + 2, lv, tx, style = label.style_none, textcolor = color.new(c, 20), size = size.tiny))
+                drawn += 1
+    drawn
+
+if barstate.islast and showLevels
+    while array.size(ctx) > 0
+        line.delete(array.pop(ctx))
+    while array.size(ctxL) > 0
+        label.delete(array.pop(ctxL))
+    drawCtx(resP, resT, resN, resH, color.red)
+    drawCtx(supP, supT, supN, supH, color.green)
+
+// ─────────────────────────── Stats table ───────────────────────────
+tblPos = switch tblPosIn
+    "Top left"     => position.top_left
+    "Bottom right" => position.bottom_right
+    "Bottom left"  => position.bottom_left
+    "Middle right" => position.middle_right
+    => position.top_right
+tblSize = switch tblSizeIn
+    "Tiny"   => size.tiny
+    "Normal" => size.normal
+    => size.small
+
+var table tbl = table.new(tblPos, 5, 16, bgcolor = color.new(color.black, 15),
+     border_color = color.new(color.gray, 60), border_width = 1, frame_color = color.gray, frame_width = 1)
+
+cellTxt(int c, int r, string txt, color tc = color.white, color bg = na) =>
+    table.cell(tbl, c, r, txt, text_color = tc, text_size = tblSize, bgcolor = bg,
+         text_halign = c == 0 ? text.align_left : text.align_center)
+
+sumSet(array<float> a, array<int> ids) =>
+    float s = 0.0
+    for ix in ids
+        s += array.get(a, ix)
+    s
+
+fmtR(float v) => (v >= 0 ? "+" : "") + str.tostring(v, "#.##") + "R"
+colR(float v) => v > 0 ? color.lime : v < 0 ? color.red : color.white
+fmtWR(float w, float l) => w + l > 0 ? str.tostring(w / (w + l) * 100.0, "#.#") + "%" : "–"
+fmtPF(float gw, float gl) => gl > 0 ? str.tostring(gw / gl, "#.##") : gw > 0 ? "∞" : "–"
+
+writeCol(int col, array<int> ids, array<int> longIds, array<int> shortIds) =>
+    float w  = sumSet(aWins, ids)
+    float l  = sumSet(aLoss, ids)
+    float r  = sumSet(aSumR, ids)
+    float gw = sumSet(aGW, ids)
+    float gl = sumSet(aGL, ids)
+    float n  = w + l
+    float rl = sumSet(aSumR, longIds)
+    float rs = sumSet(aSumR, shortIds)
+    cellTxt(col, 2, str.tostring(n, "#"))
+    cellTxt(col, 3, str.tostring(w, "#") + " / " + str.tostring(l, "#"))
+    cellTxt(col, 4, fmtWR(w, l))
+    cellTxt(col, 5, fmtR(r), colR(r))
+    cellTxt(col, 6, n > 0 ? fmtR(r / n) : "–", colR(r))
+    cellTxt(col, 7, fmtPF(gw, gl))
+    cellTxt(col, 8, fmtR(rl), colR(rl))
+    cellTxt(col, 9, fmtR(rs), colR(rs))
+
+if barstate.isfirst
+    table.merge_cells(tbl, 0, 0, 4, 0)
+    for row = 10 to 14
+        table.merge_cells(tbl, 1, row, 4, row)
+
+if barstate.islast
+    string cfg = entryMode + " | max " + str.tostring(maxTries) + " tries | TP1 " + str.tostring(tp1RR, "#.##") + "R (" + str.tostring(tp1Pct) + "%) / TP2 " + str.tostring(tp2RR, "#.##") + "R" + (beOn ? " BE" : "") +
+         (trendOn ? " | SMA" + str.tostring(trendLen) : "") +
+         (useHtfLv ? " | levels: " + (useChartLv ? "chart + " : "") + htfIn : "") +
+         (minTouches > 1 ? " | min " + str.tostring(minTouches) + " swings" : "")
+    cellTxt(0, 0, "S/R Flip v1.3 — Historical Performance  (" + cfg + (feesOn ? " | net of fees" : " | before fees") + ")", color.white, color.new(color.blue, 40))
+    cellTxt(0, 1, "Metric", color.silver)
+    cellTxt(1, 1, "Try 1", color.silver)
+    cellTxt(2, 1, "Try 2", color.silver)
+    cellTxt(3, 1, "Try 3+", color.silver)
+    cellTxt(4, 1, "Total", color.silver)
+    cellTxt(0, 2, "Trades")
+    cellTxt(0, 3, "Wins / Losses")
+    cellTxt(0, 4, "Win rate")
+    cellTxt(0, 5, "Net R")
+    cellTxt(0, 6, "Avg R / trade")
+    cellTxt(0, 7, "Profit factor")
+    cellTxt(0, 8, "Long net R")
+    cellTxt(0, 9, "Short net R")
+    writeCol(1, array.from(0, 3), array.from(0), array.from(3))
+    writeCol(2, array.from(1, 4), array.from(1), array.from(4))
+    writeCol(3, array.from(2, 5), array.from(2), array.from(5))
+    writeCol(4, array.from(0, 1, 2, 3, 4, 5), array.from(0, 1, 2), array.from(3, 4, 5))
+
+    float bL = array.get(aBrk, 0)
+    float bS = array.get(aBrk, 1)
+    float lt = array.get(aLvl, 0)
+    float lp = array.get(aLvl, 1)
+    cellTxt(0, 10, "Breakouts armed")
+    cellTxt(1, 10, str.tostring(bL + bS, "#") + "   (Long " + str.tostring(bL, "#") + " / Short " + str.tostring(bS, "#") + ")")
+    cellTxt(0, 11, "Levels retested / paid")
+    cellTxt(1, 11, str.tostring(lt, "#") + " retested, " + str.tostring(lp, "#") + " hit target" +
+         (lt > 0 ? "  (" + str.tostring(lp / lt * 100.0, "#") + "%)" : ""))
+    cellTxt(0, 12, "Max drawdown")
+    cellTxt(1, 12, "-" + str.tostring(array.get(eq, 2), "#.##") + "R", array.get(eq, 2) > 0 ? color.orange : color.white)
+    string cur = inTr ? (trD == 1 ? "LONG" : "SHORT") + " try " + str.tostring(trTry + 1) + " | stop " +
+         str.tostring(trS, format.mintick) + (trDone1 and p1 > 0 ? " (TP1 hit)" : " | TP1 " + str.tostring(trT1, format.mintick)) + " | TP2 " + str.tostring(trT, format.mintick) :
+         actOn ? "Watching " + (actDir == 1 ? "support" : "resistance") + " " + str.tostring(actLvl, format.mintick) +
+         " (" + str.tostring(actTries) + " tries used)" : "Flat"
+    cellTxt(0, 13, "Current")
+    cellTxt(1, 13, cur, inTr ? (trD == 1 ? color.lime : color.red) : color.white)
+    cellTxt(0, 14, "Liquidation risk @ " + str.tostring(leverage) + "x")
+    cellTxt(1, 14, str.tostring(liqCount) + " trades had a stop beyond ~" + str.tostring(liqDistPct, "#.##") + "%", liqCount > 0 ? color.orange : color.white)

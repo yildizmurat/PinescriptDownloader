@@ -1,0 +1,881 @@
+//@version=6
+indicator("PSAR Structural Gauge [KNN Engine]", overlay=true, max_bars_back=4000, max_labels_count=500, max_lines_count=500, max_boxes_count=500)
+
+// =========================================================================
+// GLOBAL SETTINGS
+// =========================================================================
+grp_global = "Global Settings"
+src         = input.source(ohlc4, title="Source", group=grp_global)
+lookback    = input.time(timestamp("21 Mar 2024 00:00 -0400"), title="Maximum Lookback", group=grp_global)
+
+grp_portfolio = "Portfolio & Risk Management"
+start_balance  = input.float(100.0, "Starting Balance ($)", group=grp_portfolio)
+base_risk      = input.float(0.01, "Base Risk Fraction (0.01 = 1%)", step=0.01, group=grp_portfolio)
+use_kelly      = input.bool(true, "Use Kelly Criterion for Bet Sizing", group=grp_portfolio, tooltip="Dynamically scales position size based on the KNN win-rate probability and Risk/Reward ratio.")
+kelly_fraction = input.float(0.5, "Kelly Multiplier (0.5 = Half Kelly)", step=0.1, group=grp_portfolio, tooltip="Dampens the aggressive Kelly formula. Half Kelly (0.5) is standard for professional risk management.")
+compound_gains = input.bool(true, "Compound Gains (Scale Bet Size with Balance)", group=grp_portfolio, tooltip="If enabled, risk is calculated based on the active growing account balance. E.g., a 2x account growth naturally doubles the dollar size of your base bets.")
+
+grp_anomaly = "Liquidity Anomaly Triggers (The Anchor)"
+vol_length      = input.int(50, "Volume Baseline Length", minval=10, group=grp_anomaly)
+vol_z_threshold = input.float(2.5, "Anomaly Z-Score Threshold", step=0.1, group=grp_anomaly)
+max_anchors     = 24
+anchor_cooldown = input.int(5, "Anchor Cooldown (Bars)", minval=1, group=grp_anomaly)
+
+grp_sar = "Parabolic SAR Core"
+sar_start = input.float(0.02, "Start", step=0.01, group=grp_sar)
+sar_inc   = input.float(0.02, "Increment", step=0.01, group=grp_sar)
+sar_max   = input.float(0.2, "Maximum", step=0.1, group=grp_sar)
+
+grp_osc = "Oscillator Visuals & Momentum"
+color_smooth   = input.int(1, "Color Smoothing (Bars)", minval=1, maxval=10, group=grp_osc)
+streak_window  = input.int(14, "Streak Lookback Window", minval=1, group=grp_osc)
+show_signal_bg = input.bool(false, "Show Signal Background Flash", group=grp_osc)
+
+grp_knn = "6D K-Nearest Neighbors (Machine Learning)"
+knn_k         = input.int(200, "K-Neighbors", minval=1, maxval=300, group=grp_knn, tooltip="How many past identical signals to evaluate.")
+knn_eval      = input.int(10, "Evaluation Window (Bars)", minval=1, group=grp_knn, tooltip="How long to wait before grading a historical signal as a win/loss.")
+knn_target    = input.float(0.1, "Scalp Target / GTP Trigger (%)", step=0.1, group=grp_knn, tooltip="Hitting this sets a Guaranteed Take Profit (GTP) stop at entry. The trade is allowed to run toward the breakout target risk-free.")
+knn_bo_target = input.float(1.5, "Breakout Target (%)", step=0.1, group=grp_knn, tooltip="Required % move to secure a Breakout Win. Hitting this converts the target into a trailing stop loss, allowing the trade to run infinitely.")
+knn_sl        = input.float(0.2, "Stop Loss Limit (%)", step=0.1, group=grp_knn, tooltip="Hard catastrophic failure limit. The AI will often dynamically time-out a trade before hitting this if trajectory degrades.")
+knn_thresh    = input.float(0.4, "Probability Threshold", step=0.1, minval=0.1, maxval=1.0, group=grp_knn, tooltip="Flashes the background if the probability of success is >= this value.")
+knn_min_cons  = input.float(40.0, "Minimum Consensus % to Evaluate", step=5.0, minval=10.0, maxval=100.0, group=grp_knn, tooltip="The KNN will evaluate setups where consensus is at or above this percentage.")
+
+grp_dash = "Diagnostic Dashboard"
+show_dash = input.bool(true, "Show Agent Dashboard", group=grp_dash)
+dash_pos  = input.string("Top Right", "Dashboard Position", options=["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group=grp_dash)
+display_since = input.time(timestamp("01 Jan 2025 00:00 -0400"), title="Tally Window PnL Since", group=grp_dash)
+show_window_only = input.bool(false, "Draw All Positions Since Window Only", group=grp_dash)
+
+// =========================================================================
+// ANOMALY DETECTION & CORE SAR LOGIC
+// =========================================================================
+bool is_within_lookback = time >= lookback
+
+float sar_val = ta.sar(sar_start, sar_inc, sar_max)
+float raw_dist = close - sar_val
+float tr = ta.tr(true)
+
+float vol_sma = ta.sma(volume, vol_length)
+float vol_sd  = ta.stdev(volume, vol_length)
+float vol_z   = vol_sd > 0 ? (volume - vol_sma) / vol_sd : 0
+
+var int bars_since_last_anchor = anchor_cooldown
+bars_since_last_anchor += 1
+bool is_anomaly = (vol_z >= vol_z_threshold) and is_within_lookback and (bars_since_last_anchor >= anchor_cooldown)
+
+// Manage 24 Anomaly Anchors (FIFO)
+var int[]   anchors = array.new_int(0)
+
+if is_anomaly
+    bars_since_last_anchor := 0
+    array.unshift(anchors, bar_index)
+    if array.size(anchors) > max_anchors
+        array.pop(anchors)
+
+var float[] active_elasticities = array.new_float(0)
+array.clear(active_elasticities)
+
+int current_cluster_size = array.size(anchors)
+if current_cluster_size > 0
+    for i = 0 to current_cluster_size - 1
+        int start_bar = array.get(anchors, i)
+        if start_bar != -1
+            int period = bar_index - start_bar + 1
+            float wave_vol = ta.sma(tr, period)
+            float elasticity = wave_vol > 0 ? raw_dist / wave_vol : 0
+            array.push(active_elasticities, elasticity)
+
+// =========================================================================
+// CLUSTER AGGREGATION & STANDARDIZATION (6D Preparation)
+// =========================================================================
+int sz = array.size(active_elasticities)
+float cluster_mean = sz > 0 ? array.avg(active_elasticities) : na
+float cluster_high = sz > 0 ? array.max(active_elasticities) : na
+float cluster_low  = sz > 0 ? array.min(active_elasticities) : na
+float cluster_sd_raw = sz > 1 ? array.stdev(active_elasticities) : 0
+
+// Standardization relative to the Meta-Mean's own movement
+float meta_sma = ta.sma(cluster_mean, 50)
+float meta_sd  = ta.stdev(cluster_mean, 50)
+float osc_val  = meta_sd > 0 ? (cluster_mean - meta_sma) / meta_sd : 0
+float env_top  = meta_sd > 0 ? (cluster_high - meta_sma) / meta_sd : 0
+float env_bot  = meta_sd > 0 ? (cluster_low - meta_sma) / meta_sd : 0
+
+bool is_expanding_up = osc_val >= 0 and ta.rising(osc_val, color_smooth)
+bool is_expanding_dn = osc_val <  0 and ta.falling(osc_val, color_smooth)
+
+// =========================================================================
+// 6-DIMENSIONAL SENSORY MATRIX CONSTRUCTION
+// =========================================================================
+int count_neg = 0, int count_pos = 0
+if sz > 0
+    for i = 0 to sz - 1
+        float val = array.get(active_elasticities, i)
+        if not na(val)
+            if val < 0
+                count_neg += 1
+            else if val > 0
+                count_pos += 1
+
+float cons_pct = sz > 0 ? (math.max(count_neg, count_pos) / float(sz)) * 100.0 : 0.0
+
+float p_sma   = ta.sma(src, 50)
+float p_sd    = ta.stdev(src, 50)
+float p_z     = p_sd > 0 ? (src - p_sma) / p_sd : 0
+float p_z_hma = ta.hma(p_z, 9)
+
+float csd_sma = ta.sma(cluster_sd_raw, 50)
+float csd_sd  = ta.stdev(cluster_sd_raw, 50)
+
+// --- THE 6 DIMENSIONS ---
+float f1_z  = osc_val                                                // Tether Deviation Z-Score
+float f2_z  = osc_val - nz(osc_val[1], osc_val)                      // Tether Velocity
+float f3_z  = p_z_hma - nz(p_z_hma[1], p_z_hma)                      // Price Velocity Z-Score
+float f4_z  = (cons_pct - 50.0) / 10.0                               // Anchor Consensus
+float f5_z  = osc_val - nz(osc_val[8], osc_val)                      // Historical RoC
+float f6_z  = csd_sd > 0 ? (cluster_sd_raw - csd_sma) / csd_sd : 0   // Compression / Pinch
+
+// =========================================================================
+// SETUP CONTEXTUALIZATION
+// =========================================================================
+bool is_bo_bull = (osc_val > 1.5 and is_expanding_up) or (f6_z < -0.5 and f2_z > 0 and osc_val > 0)
+bool is_bo_bear = (osc_val < -1.5 and is_expanding_dn) or (f6_z < -0.5 and f2_z < 0 and osc_val < 0)
+
+bool is_rev_bull = count_neg > count_pos and cons_pct >= knn_min_cons and not is_expanding_dn
+bool is_rev_bear = count_pos > count_neg and cons_pct >= knn_min_cons and not is_expanding_up
+
+int cur_setup = 0 
+int cur_dir   = 0 
+
+if is_bo_bull
+    cur_setup := 2, cur_dir := 1
+else if is_bo_bear
+    cur_setup := 2, cur_dir := -1
+else if is_rev_bull
+    cur_setup := 1, cur_dir := 1
+else if is_rev_bear
+    cur_setup := 1, cur_dir := -1
+
+// =========================================================================
+// 6D MEMORY BANKS & PENDING QUEUES
+// =========================================================================
+var float[] pend_f1 = array.new_float(0), var float[] pend_f2 = array.new_float(0), var float[] pend_f3 = array.new_float(0)
+var float[] pend_f4 = array.new_float(0), var float[] pend_f5 = array.new_float(0), var float[] pend_f6 = array.new_float(0)
+var int[] pend_dir = array.new_int(0), var int[] pend_setup = array.new_int(0), var float[] pend_price = array.new_float(0), var int[] pend_bar = array.new_int(0), var bool[] pend_count = array.new_bool(0) 
+var float[] pend_mae = array.new_float(0), var float[] pend_mfe = array.new_float(0), var float[] pend_exp_dur = array.new_float(0), var float[] pend_exp_mae = array.new_float(0) 
+var int[] pend_runner_state = array.new_int(0), var int[] pend_time = array.new_int(0), var float[] pend_bet_pct = array.new_float(0) 
+
+var float[] mem_f1 = array.new_float(0), var float[] mem_f2 = array.new_float(0), var float[] mem_f3 = array.new_float(0)
+var float[] mem_f4 = array.new_float(0), var float[] mem_f5 = array.new_float(0), var float[] mem_f6 = array.new_float(0)
+var int[] mem_dir = array.new_int(0), var int[] mem_setup = array.new_int(0), var int[] mem_res = array.new_int(0), var int[] mem_dur = array.new_int(0), var float[] mem_mae = array.new_float(0)
+
+var int recent_sl_dir = 0
+var int recent_sl_bar = -100
+
+var float session_balance = na
+if na(session_balance)
+    session_balance := start_balance
+
+var float window_balance = na
+if na(window_balance)
+    window_balance := start_balance
+
+var int session_total_signals = 0, var int session_total_wins = 0, var int window_total_signals = 0, var int window_total_wins = 0
+var float last_bet_pct = na, var float last_bet_amt = na
+if na(last_bet_pct)
+    last_bet_pct := base_risk, last_bet_amt := start_balance * base_risk
+
+// 1. Resolve Pending Signals
+if array.size(pend_bar) > 0
+    for i = array.size(pend_bar) - 1 to 0
+        int p_bar = array.get(pend_bar, i), int p_time = array.get(pend_time, i), float p_entry = array.get(pend_price, i)
+        int dir = array.get(pend_dir, i), int setup = array.get(pend_setup, i)
+        float exp_dur = array.get(pend_exp_dur, i), float exp_mae = array.get(pend_exp_mae, i)
+        float p_mae = array.get(pend_mae, i), float p_mfe = array.get(pend_mfe, i)
+        int runner_state = array.get(pend_runner_state, i), float p_bet_pct  = array.get(pend_bet_pct, i)
+        
+        int bars_held = bar_index - p_bar
+        bool time_up = bars_held >= knn_eval
+        
+        float ret_h = dir == 1 ? (high - p_entry) / p_entry * 100.0 : (p_entry - low) / p_entry * 100.0
+        float ret_l = dir == 1 ? (low - p_entry) / p_entry * 100.0 : (p_entry - high) / p_entry * 100.0
+        float curr_pnl = dir == 1 ? (close - p_entry) / p_entry * 100.0 : (p_entry - close) / p_entry * 100.0
+        
+        p_mae := math.min(p_mae, ret_l), p_mfe := math.max(p_mfe, ret_h)
+        array.set(pend_mae, i, p_mae), array.set(pend_mfe, i, p_mfe)
+
+        bool is_closed = false
+        int final_res = 0
+        float final_pnl = 0.0
+
+        float current_sl = runner_state == 2 ? knn_bo_target : (runner_state == 1 ? 0.0 : -knn_sl)
+        
+        if ret_l <= current_sl
+            is_closed := true
+            if runner_state == 2
+                final_res := 2, final_pnl := knn_bo_target
+            else if runner_state == 1
+                final_res := 1, final_pnl := knn_target
+            else
+                final_res := 0, final_pnl := -knn_sl
+                if bar_index >= p_bar
+                    recent_sl_dir := dir, recent_sl_bar := bar_index
+        
+        if not is_closed
+            if ret_h >= knn_bo_target and runner_state < 2
+                runner_state := 2, array.set(pend_runner_state, i, 2)
+            else if ret_h >= knn_target and runner_state < 1
+                runner_state := 1, array.set(pend_runner_state, i, 1)
+
+            bool is_timeout = (bars_held > math.max(10, exp_dur * 2.0)) or (p_mae < exp_mae * 1.5 and runner_state == 0) or (bars_held >= math.max(5, int(exp_dur * 0.5)) and curr_pnl < 0 and runner_state == 0)
+
+            if is_timeout or time_up
+                is_closed := true
+                if runner_state == 2
+                    final_res := 2, final_pnl := math.max(knn_bo_target, curr_pnl)
+                else if runner_state == 1
+                    final_res := 1, final_pnl := math.max(knn_target, curr_pnl)
+                else
+                    final_res := 0, final_pnl := math.max(-knn_sl, curr_pnl)
+
+        if is_closed
+            if array.get(pend_count, i)
+                session_total_signals += 1
+                if final_res > 0
+                    session_total_wins += 1
+                float r_multiple = knn_sl > 0 ? final_pnl / knn_sl : 0.0
+                float active_balance = compound_gains ? session_balance : start_balance
+                session_balance += (active_balance * p_bet_pct) * r_multiple
+                
+                if p_time >= display_since
+                    window_total_signals += 1
+                    if final_res > 0
+                        window_total_wins += 1
+                    float active_win_balance = compound_gains ? window_balance : start_balance
+                    window_balance += (active_win_balance * p_bet_pct) * r_multiple
+            
+            array.unshift(mem_f1, array.get(pend_f1, i)), array.unshift(mem_f2, array.get(pend_f2, i)), array.unshift(mem_f3, array.get(pend_f3, i))
+            array.unshift(mem_f4, array.get(pend_f4, i)), array.unshift(mem_f5, array.get(pend_f5, i)), array.unshift(mem_f6, array.get(pend_f6, i))
+            array.unshift(mem_dir, dir), array.unshift(mem_setup, setup), array.unshift(mem_res, final_res), array.unshift(mem_dur, bars_held), array.unshift(mem_mae, p_mae)
+            
+            if array.size(mem_f1) > 500
+                array.pop(mem_f1), array.pop(mem_f2), array.pop(mem_f3), array.pop(mem_f4), array.pop(mem_f5), array.pop(mem_f6)
+                array.pop(mem_dir), array.pop(mem_setup), array.pop(mem_res), array.pop(mem_dur), array.pop(mem_mae)
+            
+            array.remove(pend_f1, i), array.remove(pend_f2, i), array.remove(pend_f3, i), array.remove(pend_f4, i), array.remove(pend_f5, i), array.remove(pend_f6, i)
+            array.remove(pend_dir, i), array.remove(pend_setup, i), array.remove(pend_price, i), array.remove(pend_bar, i), array.remove(pend_count, i), array.remove(pend_mae, i), array.remove(pend_mfe, i), array.remove(pend_exp_dur, i), array.remove(pend_exp_mae, i), array.remove(pend_runner_state, i), array.remove(pend_time, i), array.remove(pend_bet_pct, i)
+
+// 2. Execute 6D KNN Search
+float prob_bo    = na
+float prob_scalp = na
+
+if cur_setup != 0 and array.size(mem_f1) > 0
+    var float[] dists = array.new_float(0), var int[] wins = array.new_int(0)
+    array.clear(dists), array.clear(wins)
+    
+    for i = 0 to array.size(mem_f1) - 1
+        if array.get(mem_dir, i) == cur_dir and array.get(mem_setup, i) == cur_setup
+            float d = math.sqrt(
+              math.pow(f1_z - array.get(mem_f1, i), 2) + math.pow(f2_z - array.get(mem_f2, i), 2) + math.pow(f3_z - array.get(mem_f3, i), 2) + 
+              math.pow(f4_z - array.get(mem_f4, i), 2) + math.pow(f5_z - array.get(mem_f5, i), 2) + math.pow(f6_z - array.get(mem_f6, i), 2))
+            array.push(dists, d)
+            array.push(wins, array.get(mem_res, i))
+    
+    if array.size(dists) > 0
+        int actual_k = math.min(array.size(dists), knn_k)
+        int[] sorted_idx = array.sort_indices(dists)
+        int win_bo = 0, int win_sc = 0
+        for j = 0 to actual_k - 1
+            int r = array.get(wins, array.get(sorted_idx, j))
+            if r == 2
+                win_bo += 1
+            else if r == 1
+                win_sc += 1
+        prob_bo    := win_bo / float(actual_k)
+        prob_scalp := (win_bo + win_sc) / float(actual_k)
+
+// 3. Risk Management & Queue Current Signal
+var int last_queue_bar = -100
+var int last_queue_dir = 0
+
+if cur_setup != 0
+    bool count_this = false
+    if (bar_index - last_queue_bar > streak_window) or (cur_dir != last_queue_dir)
+        count_this := true
+        
+    last_queue_bar := bar_index
+    last_queue_dir := cur_dir
+
+    float exp_dur = 10.0, float exp_mae = -knn_sl * 0.5 
+    
+    if array.size(mem_f1) >= knn_k
+        var float[] temp_dists = array.new_float(0), var int[] temp_idx = array.new_int(0)
+        array.clear(temp_dists), array.clear(temp_idx)
+        
+        for i = 0 to array.size(mem_f1) - 1
+            if array.get(mem_dir, i) == cur_dir and array.get(mem_setup, i) == cur_setup and array.get(mem_res, i) == 2
+                float d = math.sqrt(
+                  math.pow(f1_z - array.get(mem_f1, i), 2) + math.pow(f2_z - array.get(mem_f2, i), 2) + math.pow(f3_z - array.get(mem_f3, i), 2) + 
+                  math.pow(f4_z - array.get(mem_f4, i), 2) + math.pow(f5_z - array.get(mem_f5, i), 2) + math.pow(f6_z - array.get(mem_f6, i), 2))
+                array.push(temp_dists, d)
+                array.push(temp_idx, i)
+        
+        if array.size(temp_dists) > 0
+            int[] sorted_idx = array.sort_indices(temp_dists)
+            int actual_k = math.min(array.size(temp_dists), knn_k)
+            float sum_dur = 0.0, float sum_mae = 0.0
+            for j = 0 to actual_k - 1
+                int m_i = array.get(temp_idx, array.get(sorted_idx, j))
+                sum_dur += array.get(mem_dur, m_i)
+                sum_mae += array.get(mem_mae, m_i)
+            exp_dur := sum_dur / actual_k
+            exp_mae := sum_mae / actual_k
+
+    float win_rate = cur_setup == 2 ? prob_bo : prob_scalp
+    float reward_pct = cur_setup == 2 ? knn_bo_target : knn_target
+    float w_r_ratio = knn_sl > 0 ? reward_pct / knn_sl : 1.0
+    
+    float bet_pct = base_risk
+    if use_kelly and not na(win_rate)
+        float kelly = win_rate - ((1.0 - win_rate) / w_r_ratio)
+        float scaled_kelly = math.max(0.0, kelly * kelly_fraction)
+        bet_pct := scaled_kelly > 0 ? math.min(scaled_kelly, 0.10) : base_risk
+    
+    if count_this
+        last_bet_pct := bet_pct
+        last_bet_amt := (compound_gains ? session_balance : start_balance) * bet_pct
+
+    array.push(pend_count, count_this), array.push(pend_mae, 0.0), array.push(pend_mfe, 0.0), array.push(pend_exp_dur, exp_dur), array.push(pend_exp_mae, exp_mae), array.push(pend_runner_state, 0), array.push(pend_time, time), array.push(pend_bet_pct, bet_pct)
+    
+    array.push(pend_f1, f1_z), array.push(pend_f2, f2_z), array.push(pend_f3, f3_z), array.push(pend_f4, f4_z), array.push(pend_f5, f5_z), array.push(pend_f6, f6_z)
+    array.push(pend_dir, cur_dir), array.push(pend_setup, cur_setup), array.push(pend_price, close), array.push(pend_bar, bar_index)
+
+// =========================================================================
+// AI DASHBOARD VERDICT INTERCEPTION
+// =========================================================================
+bool knn_trigger = false
+float display_prob = na
+
+string verdict = ""
+color verdict_col = color.gray
+string knn_ctx = ""
+color knn_col = color.gray
+
+bool is_stand_corrected = (bar_index == recent_sl_bar) and (recent_sl_dir != 0)
+int sc_dir = is_stand_corrected ? (recent_sl_dir == 1 ? -1 : 1) : 0
+
+bool was_extreme_coil = f6_z < -1.5 or nz(f6_z[1]) < -1.5 or nz(f6_z[2]) < -1.5
+bool is_detonating_bull = was_extreme_coil and cur_dir == 1 and is_expanding_up and f2_z > 0.1
+bool is_detonating_bear = was_extreme_coil and cur_dir == -1 and is_expanding_dn and f2_z < -0.1
+bool is_coil_detonation = is_detonating_bull or is_detonating_bear
+
+if is_stand_corrected
+    knn_trigger := true
+    display_prob := na
+    verdict := sc_dir == 1 ? "STAND CORRECTED: BULL BREAKOUT" : "STAND CORRECTED: BEAR BREAKOUT"
+    verdict_col := color.orange
+    knn_ctx := "Stop-Loss Pivot Override"
+    knn_col := color.orange
+else if is_coil_detonation
+    knn_trigger := true
+    display_prob := not na(prob_bo) ? prob_bo : (not na(prob_scalp) ? prob_scalp : na)
+    verdict := cur_dir == 1 ? "COIL DETONATION (BULLISH)" : "COIL DETONATION (BEARISH)"
+    verdict_col := color.fuchsia
+    knn_ctx := "Explosive Volatility Override"
+    knn_col := color.fuchsia
+else if cur_setup == 2
+    if prob_bo >= knn_thresh
+        knn_trigger := true
+        display_prob := prob_bo
+        verdict := cur_dir == 1 ? "CONFIRMED BULLISH BREAKOUT" : "CONFIRMED BEARISH BREAKOUT"
+        verdict_col := cur_dir == 1 ? color.lime : color.red
+        knn_ctx := "High Probability Breakout"
+        knn_col := cur_dir == 1 ? color.lime : color.red
+    else if prob_scalp >= knn_thresh
+        knn_trigger := true
+        display_prob := prob_scalp
+        verdict := cur_dir == 1 ? "BULLISH SCALP (LOW GAIN)" : "BEARISH SCALP (LOW GAIN)"
+        verdict_col := cur_dir == 1 ? color.aqua : color.orange
+        knn_ctx := "Low Gain Scalp Expected"
+        knn_col := cur_dir == 1 ? color.aqua : color.orange
+    else if not na(prob_bo)
+        display_prob := prob_scalp
+        verdict := "BREAKOUT REJECTED BY AI"
+        verdict_col := color.gray
+        knn_ctx := "Setup Rejected (Low Win-Rate)"
+        knn_col := color.gray
+    else
+        verdict := "AI TRAINING: GATHERING DATA"
+        verdict_col := color.gray
+        knn_ctx := "Gathering Historical Data..."
+        knn_col := color.gray
+else if cur_setup == 1
+    if prob_scalp >= knn_thresh
+        knn_trigger := true
+        display_prob := prob_scalp
+        verdict := cur_dir == 1 ? "BULLISH REVERSAL PROBABLE" : "BEARISH REVERSAL PROBABLE"
+        verdict_col := cur_dir == 1 ? color.lime : color.red
+        knn_ctx := "High Probability Reversal"
+        knn_col := cur_dir == 1 ? color.lime : color.red
+    else if not na(prob_scalp)
+        display_prob := prob_scalp
+        verdict := "REVERSAL REJECTED BY AI"
+        verdict_col := color.gray
+        knn_ctx := "Setup Rejected (Low Win-Rate)"
+        knn_col := color.gray
+    else
+        verdict := "AI TRAINING: GATHERING DATA"
+        verdict_col := color.gray
+        knn_ctx := "Gathering Historical Data..."
+        knn_col := color.gray
+else if f6_z < -1.5
+    verdict := "EXPLOSIVE COIL: AWAITING DIRECTION"
+    verdict_col := color.fuchsia
+    knn_ctx := "Waiting for Breakout Trigger..."
+    knn_col := color.gray
+else if f6_z < -0.5
+    verdict := "COMPRESSING: BUILDING ENERGY"
+    verdict_col := color.yellow
+    knn_ctx := "Waiting for Breakout Trigger..."
+    knn_col := color.gray
+else
+    verdict := "NEUTRAL / CHOP / DECAY"
+    verdict_col := color.gray
+    knn_ctx := "Waiting for Setup..."
+    knn_col := color.gray
+
+// =========================================================================
+// STREAK AND BACKGROUND RENDER LOGIC
+// =========================================================================
+var int bg_streak_count = 0
+var int last_consensus_bar = -100
+
+if cur_dir != 0 or is_stand_corrected
+    if bar_index - last_consensus_bar <= streak_window
+        bg_streak_count += 1
+    else
+        bg_streak_count := 1
+    last_consensus_bar := bar_index
+else
+    if bar_index - last_consensus_bar > streak_window
+        bg_streak_count := 0
+
+float consensus_ratio = 1.0
+if knn_min_cons < 100.0
+    consensus_ratio := math.max(0.0, (cons_pct - knn_min_cons) / (100.0 - knn_min_cons))
+else
+    consensus_ratio := cons_pct >= 100.0 ? 1.0 : 0.0
+
+int dynamic_transp = int(90 - (consensus_ratio * 90))
+color base_bull = color.from_gradient(nz(display_prob, 0), knn_thresh, 1.0, color.aqua, color.lime)
+color base_bear = color.from_gradient(nz(display_prob, 0), knn_thresh, 1.0, color.orange, color.red)
+
+color final_bg = na
+if knn_trigger
+    if is_stand_corrected
+        final_bg := color.new(color.orange, 60)
+    else if is_coil_detonation
+        final_bg := color.new(color.fuchsia, dynamic_transp)
+    else if cur_setup == 2 and prob_bo < knn_thresh
+        final_bg := color.new(cur_dir == 1 ? color.aqua : color.orange, dynamic_transp)
+    else
+        final_bg := color.new(cur_dir == 1 ? base_bull : base_bear, dynamic_transp)
+
+bgcolor(show_signal_bg ? final_bg : na, title="KNN Consensus Ignition")
+
+// =========================================================================
+// AGENT DIAGNOSTIC DASHBOARD 
+// =========================================================================
+var table dash = na
+
+var pos = position.top_right
+if dash_pos == "Top Left"
+    pos := position.top_left
+else if dash_pos == "Bottom Right"
+    pos := position.bottom_right
+else if dash_pos == "Bottom Left"
+    pos := position.bottom_left
+
+if show_dash
+    dash := table.new(pos, 3, 12, border_width=1, border_color=color.gray, frame_color=color.gray, frame_width=1)
+
+if show_dash and barstate.islast
+    table.cell(dash, 0, 0, "Metric", text_color=color.white, bgcolor=color.gray, text_size=size.small)
+    table.cell(dash, 1, 0, "Value", text_color=color.white, bgcolor=color.gray, text_size=size.small)
+    table.cell(dash, 2, 0, "Agent Interpretation", text_color=color.white, bgcolor=color.gray, text_size=size.small)
+
+    string osc_ctx = ""
+    color osc_col = color.gray
+    if osc_val > 2.0
+        osc_ctx := "Extreme Positive Expansion"
+        osc_col := color.lime
+    else if osc_val < -2.0
+        osc_ctx := "Extreme Negative Expansion"
+        osc_col := color.red
+    else if is_expanding_up
+        osc_ctx := "Positive Tether Acceleration"
+        osc_col := color.aqua
+    else if is_expanding_dn
+        osc_ctx := "Negative Tether Acceleration"
+        osc_col := color.orange
+    else
+        osc_ctx := "Contracting / Equilibrium"
+        osc_col := color.gray
+
+    table.cell(dash, 0, 1, "Structural Tether (Z)", text_color=color.white, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 1, 1, str.tostring(osc_val, "#.##"), text_color=osc_col, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 2, 1, osc_ctx, text_color=osc_col, bgcolor=color.black, text_size=size.small)
+
+    string trend_ctx = ""
+    string trend_val = ""
+    color trend_col = color.gray
+    
+    if osc_val > 2.0 and is_expanding_up
+        trend_val := "BULL PURGE"
+        trend_ctx := "Aggressive Bullish Breakout"
+        trend_col := color.lime
+    else if osc_val < -2.0 and is_expanding_dn
+        trend_val := "BEAR PURGE"
+        trend_ctx := "Aggressive Bearish Breakout"
+        trend_col := color.red
+    else if is_expanding_up and osc_val > 0
+        trend_val := "UPTREND"
+        trend_ctx := "Developing Bullish Trend"
+        trend_col := color.aqua
+    else if is_expanding_dn and osc_val < 0
+        trend_val := "DOWNTREND"
+        trend_ctx := "Developing Bearish Trend"
+        trend_col := color.orange
+    else
+        trend_val := "DECAY"
+        trend_ctx := "Trend Decaying / Neutral"
+        trend_col := color.gray
+
+    table.cell(dash, 0, 2, "Tether Vector", text_color=color.white, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 1, 2, trend_val, text_color=trend_col, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 2, 2, trend_ctx, text_color=trend_col, bgcolor=color.black, text_size=size.small)
+
+    string coil_ctx = ""
+    color coil_col = color.gray
+    if f6_z < -1.5
+        coil_ctx := "Extreme Pinch (Explosive Coil)"
+        coil_col := color.fuchsia
+    else if f6_z < -0.5
+        coil_ctx := "Compressing (Building Energy)"
+        coil_col := color.yellow
+    else if f6_z > 1.5
+        coil_ctx := "Violent Expansion"
+        coil_col := color.aqua
+    else
+        coil_ctx := "Normal Volatility"
+        coil_col := color.gray
+
+    table.cell(dash, 0, 3, "Tension Compression (Z)", text_color=color.white, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 1, 3, str.tostring(f6_z, "#.##"), text_color=coil_col, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 2, 3, coil_ctx, text_color=coil_col, bgcolor=color.black, text_size=size.small)
+
+    string cons_ctx = ""
+    color cons_col = color.gray
+    int display_dir = (count_neg > count_pos) ? 1 : (count_pos > count_neg) ? -1 : 0 
+    
+    if cons_pct >= 100
+        cons_ctx := "Total Unanimous Agreement"
+        cons_col := display_dir == 1 ? color.lime : color.red
+    else if cons_pct >= knn_min_cons
+        cons_ctx := "Sufficient Directional Skew"
+        cons_col := display_dir == 1 ? color.lime : (display_dir == -1 ? color.red : color.yellow)
+    else
+        cons_ctx := "Fragmented / Conflicted"
+        cons_col := color.gray
+
+    table.cell(dash, 0, 4, "Tether Consensus", text_color=color.white, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 1, 4, str.tostring(cons_pct, "#.#") + "%", text_color=cons_col, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 2, 4, cons_ctx, text_color=cons_col, bgcolor=color.black, text_size=size.small)
+
+    string knn_val_str = is_stand_corrected ? "PIVOT" : (cur_setup == 0 and not is_coil_detonation) ? "---" : na(display_prob) ? "AI Validating" : str.tostring(math.round(display_prob * 100)) + "%"
+    
+    table.cell(dash, 0, 5, "KNN AI Probability", text_color=color.white, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 1, 5, knn_val_str, text_color=knn_col, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 2, 5, knn_ctx, text_color=knn_col, bgcolor=color.black, text_size=size.small)
+
+    float current_hit_rate = session_total_signals > 0 ? (session_total_wins / float(session_total_signals)) * 100.0 : 0.0
+    string hit_rate_str = session_total_signals > 0 ? str.tostring(session_total_wins) + "/" + str.tostring(session_total_signals) + " (" + str.tostring(math.round(current_hit_rate)) + "%)" : "0/0 (---)"
+    color hit_rate_col = session_total_signals == 0 ? color.gray : (current_hit_rate >= (knn_thresh * 100.0) ? color.lime : color.orange)
+    string hit_rate_ctx = session_total_signals == 0 ? "Awaiting Resolutions..." : "All-Time Evaluated Performance"
+
+    table.cell(dash, 0, 6, "All-Time Hit Rate", text_color=color.white, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 1, 6, hit_rate_str, text_color=hit_rate_col, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 2, 6, hit_rate_ctx, text_color=hit_rate_col, bgcolor=color.black, text_size=size.small)
+
+    float session_pnl_pct = ((session_balance - start_balance) / start_balance) * 100.0
+    string session_bal_str = "$" + str.tostring(session_balance, "#.##") + " (" + (session_pnl_pct > 0 ? "+" : "") + str.tostring(session_pnl_pct, "#.##") + "%)"
+    color session_bal_col = session_pnl_pct > 0 ? color.lime : session_pnl_pct < 0 ? color.red : color.gray
+
+    table.cell(dash, 0, 7, "All-Time Balance & PnL", text_color=color.white, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 1, 7, session_bal_str, text_color=session_bal_col, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 2, 7, "Compounded Kelly Portfolio", text_color=session_bal_col, bgcolor=color.black, text_size=size.small)
+
+    float win_hit_rate = window_total_signals > 0 ? (window_total_wins / float(window_total_signals)) * 100.0 : 0.0
+    string win_hr_str = window_total_signals > 0 ? str.tostring(window_total_wins) + "/" + str.tostring(window_total_signals) + " (" + str.tostring(math.round(win_hit_rate)) + "%)" : "0/0 (---)"
+    color win_hr_col = window_total_signals == 0 ? color.gray : (win_hit_rate >= (knn_thresh * 100.0) ? color.lime : color.orange)
+    string win_hr_ctx = window_total_signals == 0 ? "Awaiting Resolutions..." : "Window Evaluated Performance"
+
+    table.cell(dash, 0, 8, "Window Hit Rate", text_color=color.white, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 1, 8, win_hr_str, text_color=win_hr_col, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 2, 8, win_hr_ctx, text_color=win_hr_col, bgcolor=color.black, text_size=size.small)
+
+    float window_pnl_pct = ((window_balance - start_balance) / start_balance) * 100.0
+    string window_bal_str = "$" + str.tostring(window_balance, "#.##") + " (" + (window_pnl_pct > 0 ? "+" : "") + str.tostring(window_pnl_pct, "#.##") + "%)"
+    color window_bal_col = window_pnl_pct > 0 ? color.lime : window_pnl_pct < 0 ? color.red : color.gray
+
+    table.cell(dash, 0, 9, "Window Balance & PnL", text_color=color.white, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 1, 9, window_bal_str, text_color=window_bal_col, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 2, 9, "Window Net Return", text_color=window_bal_col, bgcolor=color.black, text_size=size.small)
+
+    string risk_str = str.tostring(last_bet_pct * 100.0, "#.##") + "% ($" + str.tostring(last_bet_amt, "#.##") + ")"
+    string risk_ctx = (use_kelly ? "Kelly " : "Fixed Risk ") + (compound_gains ? "Compounding" : "Flat Sizing")
+    color risk_col = use_kelly ? color.aqua : color.gray
+
+    table.cell(dash, 0, 10, "Current Agent Bet Size", text_color=color.white, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 1, 10, risk_str, text_color=risk_col, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 2, 10, risk_ctx, text_color=risk_col, bgcolor=color.black, text_size=size.small)
+
+    table.cell(dash, 0, 11, "OVERALL VERDICT", text_color=color.white, bgcolor=color.black, text_size=size.small)
+    table.cell(dash, 1, 11, "", text_color=color.white, bgcolor=color.black, text_size=size.small)
+    table.merge_cells(dash, 1, 11, 2, 11)
+    table.cell(dash, 1, 11, verdict, text_color=verdict_col, bgcolor=color.black, text_size=size.small, text_font_family=font.family_monospace)
+
+
+// =========================================================================
+// INSTITUTIONAL STREAK AGGREGATION & LEVEL PROJECTIONS (BOX EDITION)
+// =========================================================================
+show_levels = input.bool(true, "Display Signal Price Levels", group=grp_osc)
+mitigate_levels = input.bool(true, "Mitigate Signal Levels on Hit", group=grp_osc)
+level_ext   = input.int(10, "Level Extension (Bars)", minval=1, group=grp_osc)
+
+color col_scalp    = color.new(color.blue, 30)
+color col_stop     = color.new(color.red, 30)
+
+// --- LONG STREAK STATE MACHINE ---
+var bool  long_streak_active      = false
+var float long_entry              = na
+var float long_min_stop           = na
+var float long_max_scalp          = na
+
+var float long_mfe_price          = na
+var int   long_mfe_bar            = na
+var float long_lfe_price          = na
+var int   long_lfe_bar            = na
+
+var box   long_box_profit         = na
+var box   long_box_risk           = na
+
+var bool  long_scalp_active       = false
+var bool  long_stop_active        = false
+
+var line  long_line_scalp         = na
+var line  long_line_stop          = na
+
+// --- SHORT STREAK STATE MACHINE ---
+var bool  short_streak_active     = false
+var float short_entry             = na
+var float short_max_stop          = na
+var float short_min_scalp         = na
+
+var float short_mfe_price         = na
+var int   short_mfe_bar           = na
+var float short_lfe_price         = na
+var int   short_lfe_bar           = na
+
+var box   short_box_profit        = na
+var box   short_box_risk          = na
+
+var bool  short_scalp_active      = false
+var bool  short_stop_active       = false
+
+var line  short_line_scalp        = na
+var line  short_line_stop         = na
+
+// SIGNAL INTERCEPTION & AGGREGATION
+bool is_bull_sig = (cur_dir == 1 or (is_stand_corrected and sc_dir == 1)) and knn_trigger
+bool is_bear_sig = (cur_dir == -1 or (is_stand_corrected and sc_dir == -1)) and knn_trigger
+
+if knn_trigger and show_levels and (not show_window_only or time >= display_since)
+    float entry_price = close
+    int   l_end = bar_index + level_ext
+    
+    float bull_tp1 = entry_price * (1 + knn_target / 100)
+    float bull_sl  = entry_price * (1 - knn_sl / 100)
+    
+    float bear_tp1 = entry_price * (1 - knn_target / 100)
+    float bear_sl  = entry_price * (1 + knn_sl / 100)
+    
+    // --- PROCESS BULLISH STREAK ---
+    if is_bull_sig
+        // 1. Instantly kill opposing (short) streak
+        if short_streak_active
+            short_streak_active := false
+            if short_scalp_active
+                short_scalp_active := false
+                line.set_x2(short_line_scalp, bar_index)
+                line.set_style(short_line_scalp, line.style_solid)
+            if short_stop_active
+                short_stop_active := false
+                line.set_x2(short_line_stop, bar_index)
+                line.set_style(short_line_stop, line.style_solid)
+
+        // 2. Start new streak or aggregate existing
+        if not long_streak_active
+            long_streak_active := true
+            long_entry := entry_price
+            long_min_stop := bull_sl
+            long_max_scalp := bull_tp1
+            
+            long_mfe_price := high
+            long_mfe_bar := bar_index
+            long_lfe_price := low
+            long_lfe_bar := bar_index
+            
+            long_box_profit := box.new(bar_index, long_max_scalp, long_mfe_bar, long_entry, bgcolor=color.new(color.blue, 60), border_color=na)
+            long_box_risk := box.new(bar_index, long_entry, long_lfe_bar, long_min_stop, bgcolor=color.new(color.red, 60), border_color=na)
+            
+            long_scalp_active := true
+            long_stop_active := true
+            
+            long_line_scalp := line.new(bar_index, long_max_scalp, l_end, long_max_scalp, color=col_scalp, style=line.style_dashed)
+            long_line_stop := line.new(bar_index, long_min_stop, l_end, long_min_stop, color=col_stop, style=line.style_dashed)
+        else
+            if bull_tp1 > long_max_scalp
+                long_max_scalp := bull_tp1
+                box.set_top(long_box_profit, long_max_scalp)
+                line.set_y1(long_line_scalp, long_max_scalp)
+                line.set_y2(long_line_scalp, long_max_scalp)
+                if not long_scalp_active
+                    long_scalp_active := true
+                    line.set_style(long_line_scalp, line.style_dashed)
+                    line.set_x2(long_line_scalp, l_end)
+
+    // --- PROCESS BEARISH STREAK ---
+    else if is_bear_sig
+        // 1. Instantly kill opposing (long) streak
+        if long_streak_active
+            long_streak_active := false
+            if long_scalp_active
+                long_scalp_active := false
+                line.set_x2(long_line_scalp, bar_index)
+                line.set_style(long_line_scalp, line.style_solid)
+            if long_stop_active
+                long_stop_active := false
+                line.set_x2(long_line_stop, bar_index)
+                line.set_style(long_line_stop, line.style_solid)
+
+        // 2. Start new streak or aggregate existing
+        if not short_streak_active
+            short_streak_active := true
+            short_entry := entry_price
+            short_max_stop := bear_sl
+            short_min_scalp := bear_tp1
+            
+            short_mfe_price := low
+            short_mfe_bar := bar_index
+            short_lfe_price := high
+            short_lfe_bar := bar_index
+            
+            short_box_profit := box.new(bar_index, short_entry, short_mfe_bar, short_min_scalp, bgcolor=color.new(color.blue, 60), border_color=na)
+            short_box_risk := box.new(bar_index, short_max_stop, short_lfe_bar, short_entry, bgcolor=color.new(color.red, 60), border_color=na)
+            
+            short_scalp_active := true
+            short_stop_active := true
+            
+            short_line_scalp := line.new(bar_index, short_min_scalp, l_end, short_min_scalp, color=col_scalp, style=line.style_dashed)
+            short_line_stop := line.new(bar_index, short_max_stop, l_end, short_max_stop, color=col_stop, style=line.style_dashed)
+        else
+            if bear_tp1 < short_min_scalp
+                short_min_scalp := bear_tp1
+                box.set_bottom(short_box_profit, short_min_scalp)
+                line.set_y1(short_line_scalp, short_min_scalp)
+                line.set_y2(short_line_scalp, short_min_scalp)
+                if not short_scalp_active
+                    short_scalp_active := true
+                    line.set_style(short_line_scalp, line.style_dashed)
+                    line.set_x2(short_line_scalp, l_end)
+
+// --- INDEPENDENT TICK MITIGATION ENGINE ---
+
+// LONG PROCESSING
+if long_streak_active
+    // Box Extension (MFE / LFE Tracking)
+    if high >= long_mfe_price or na(long_mfe_price)
+        long_mfe_price := high
+        long_mfe_bar := bar_index
+        box.set_right(long_box_profit, long_mfe_bar)
+        
+    if low <= long_lfe_price or na(long_lfe_price)
+        long_lfe_price := low
+        long_lfe_bar := bar_index
+        box.set_right(long_box_risk, long_lfe_bar)
+
+    // Independent Mitigation
+    if mitigate_levels
+        if long_scalp_active and high >= long_max_scalp
+            long_scalp_active := false
+            line.set_x2(long_line_scalp, bar_index)
+            line.set_style(long_line_scalp, line.style_solid)
+            
+        if long_stop_active and low <= long_min_stop
+            long_stop_active := false
+            long_streak_active := false // Absolute minimum stop hit: Streak dies
+            line.set_x2(long_line_stop, bar_index)
+            line.set_style(long_line_stop, line.style_solid)
+            
+            // Solidify any remaining unmitigated lines
+            if long_scalp_active
+                long_scalp_active := false
+                line.set_x2(long_line_scalp, bar_index)
+                line.set_style(long_line_scalp, line.style_solid)
+                
+    // Forward Extension for Active Lines
+    if long_streak_active 
+        if long_scalp_active
+            line.set_x2(long_line_scalp, bar_index + level_ext)
+        if long_stop_active
+            line.set_x2(long_line_stop, bar_index + level_ext)
+
+// SHORT PROCESSING
+if short_streak_active
+    // Box Extension (MFE / LFE Tracking)
+    if low <= short_mfe_price or na(short_mfe_price)
+        short_mfe_price := low
+        short_mfe_bar := bar_index
+        box.set_right(short_box_profit, short_mfe_bar)
+        
+    if high >= short_lfe_price or na(short_lfe_price)
+        short_lfe_price := high
+        short_lfe_bar := bar_index
+        box.set_right(short_box_risk, short_lfe_bar)
+
+    // Independent Mitigation
+    if mitigate_levels
+        if short_scalp_active and low <= short_min_scalp
+            short_scalp_active := false
+            line.set_x2(short_line_scalp, bar_index)
+            line.set_style(short_line_scalp, line.style_solid)
+            
+        if short_stop_active and high >= short_max_stop
+            short_stop_active := false
+            short_streak_active := false // Absolute maximum stop hit: Streak dies
+            line.set_x2(short_line_stop, bar_index)
+            line.set_style(short_line_stop, line.style_solid)
+            
+            // Solidify any remaining unmitigated lines
+            if short_scalp_active
+                short_scalp_active := false
+                line.set_x2(short_line_scalp, bar_index)
+                line.set_style(short_line_scalp, line.style_solid)
+                
+    // Forward Extension for Active Lines
+    if short_streak_active 
+        if short_scalp_active
+            line.set_x2(short_line_scalp, bar_index + level_ext)
+        if short_stop_active
+            line.set_x2(short_line_stop, bar_index + level_ext)

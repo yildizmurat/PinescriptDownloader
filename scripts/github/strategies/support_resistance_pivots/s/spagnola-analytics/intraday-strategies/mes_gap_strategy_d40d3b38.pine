@@ -1,0 +1,484 @@
+// =============================================================================
+// MES Gap Fill Strategy — Pine Script v6
+// =============================================================================
+// Port of the MES backtest gap fill strategy for TradingView.
+// Apply to MES 1-MINUTE chart. Internally aggregates 15m candles via
+// request.security() for gap detection, while using 1m precision for
+// entry triggers.
+//
+// Supports 3 strategy modes:
+//   - Baseline:  1.0x SL, 1.0R TP
+//   - Uniform:   0.85x SL, 1.25R TP
+//   - Adaptive:  per-gap-size SL/TP (tighter SL on bigger gaps)
+//
+// Usage:
+//   1. Add to MES 1-MINUTE chart on TradingView
+//   2. Connect Tradovate broker in TradingView
+//   3. Set alerts on "Long Entry" and "Short Entry" conditions
+//   4. Configure alert actions to auto-execute via broker integration
+//
+// Or use as strategy for backtesting directly in TradingView.
+// =============================================================================
+
+//@version=6
+strategy("MES Gap Fill", overlay=true, default_qty_type=strategy.fixed,
+         default_qty_value=1, initial_capital=100000, commission_type=strategy.commission.cash_per_contract,
+         commission_value=1.04, slippage=1, calc_on_every_tick=true,
+         process_orders_on_close=false, max_bars_back=5000, max_boxes_count=500)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+
+string stratMode     = input.string("Baseline", "Strategy Mode",
+                         options=["Baseline", "Uniform", "Adaptive"],
+                         tooltip="Baseline=1:1, Uniform=0.85x/1.25R, Adaptive=per gap size")
+float  riskBudget    = input.float(150.0, "Risk Budget ($)", minval=50, step=50,
+                         tooltip="Dollar risk per trade for position sizing")
+int    maxContracts  = input.int(100, "Max Contracts", minval=1,
+                         tooltip="Hard cap on contracts per position")
+float  penetration   = input.float(3.0, "Penetration (pts)", minval=0.25, step=0.25,
+                         tooltip="Points inside body edge to trigger entry")
+float  minGapPts     = input.float(3.0, "Min Gap Size (pts)", minval=0.25, step=0.25)
+float  maxGapPts     = input.float(25.0, "Max Gap Size (pts)", minval=5.0, step=1.0)
+float  minRisk       = input.float(1.0, "Min Risk (pts)", minval=0.25, step=0.25)
+int    maxGapAge     = input.int(21, "Max Gap Age (days)", minval=1)
+int    maxGaps       = input.int(40, "Max Tracked Gaps", minval=10, maxval=100,
+                         tooltip="Maximum number of unfilled gaps to track simultaneously")
+bool   skipLunch     = input.bool(true, "Skip Lunch (12:30-14:00 ET)")
+bool   showGaps      = input.bool(true, "Show Gap Zones")
+bool   showEntries   = input.bool(true, "Show Entry Levels")
+
+// ── Constants ───────────────────────────────────────────────────────────────
+
+float MES_MULT       = 5.0        // $5 per point per contract
+float TICK           = 0.25       // MES tick size
+
+// ── 15-Minute Candle Data via request.security() ─────────────────────────
+// We run on the 1m chart but detect gaps from 15m candles.
+
+[htfO, htfH, htfL, htfC] = request.security(syminfo.tickerid, "15",
+     [open, high, low, close], lookahead=barmerge.lookahead_off)
+
+// Track when a new 15m bar completes (the htf values change)
+var float prev_htfO = na
+var float prev_htfH = na
+var float prev_htfL = na
+var float prev_htfC = na
+bool new15m = na(prev_htfO) or prev_htfO != htfO or prev_htfH != htfH or prev_htfL != htfL or prev_htfC != htfC
+
+// Store previous 15m bar data (the one that just completed)
+var float last15mO  = na
+var float last15mH  = na
+var float last15mL  = na
+var float last15mC  = na
+var float prev15mO  = na
+var float prev15mH  = na
+var float prev15mL  = na
+var float prev15mC  = na
+
+if new15m
+    prev15mO := last15mO
+    prev15mH := last15mH
+    prev15mL := last15mL
+    prev15mC := last15mC
+    last15mO := htfO
+    last15mH := htfH
+    last15mL := htfL
+    last15mC := htfC
+
+prev_htfO := htfO
+prev_htfH := htfH
+prev_htfL := htfL
+prev_htfC := htfC
+
+// ── Time Filters ────────────────────────────────────────────────────────────
+
+isTradingHours() =>
+    h = hour(time, "America/New_York")
+    m = minute(time, "America/New_York")
+    t = h * 100 + m
+    t >= 930 and t < 1555   // stop new entries at 15:55 to give trades room
+
+isLunchHour() =>
+    h = hour(time, "America/New_York")
+    m = minute(time, "America/New_York")
+    t = h * 100 + m
+    t >= 1230 and t < 1400
+
+isNewDay() =>
+    h = hour(time, "America/New_York")
+    m = minute(time, "America/New_York")
+    h_prev = hour(time[1], "America/New_York")
+    (h == 9 and m == 30 and h_prev != 9)
+
+isEOD() =>
+    h = hour(time, "America/New_York")
+    m = minute(time, "America/New_York")
+    t = h * 100 + m
+    t >= 1559    // 15:59 and beyond — close everything at market close
+
+isClosingBar() =>
+    h = hour(time, "America/New_York")
+    m = minute(time, "America/New_York")
+    h == 16 and m == 0
+
+isRTH() =>
+    h = hour(time, "America/New_York")
+    m = minute(time, "America/New_York")
+    t = h * 100 + m
+    t >= 930 and t <= 1600
+
+// ── Gap Storage (parallel arrays) ───────────────────────────────────────────
+// Pine Script doesn't have structs, so we use parallel arrays.
+// Each index represents one tracked unfilled gap.
+
+var float[] gapTop       = array.new_float(0)
+var float[] gapBot       = array.new_float(0)
+var float[] gapCandleHi  = array.new_float(0)  // candle high (for SL short)
+var float[] gapCandleLo  = array.new_float(0)  // candle low (for SL long)
+var float[] gapBodyTop   = array.new_float(0)   // body top (entry edge)
+var float[] gapBodyBot   = array.new_float(0)   // body bottom (entry edge)
+var int[]   gapBarIdx    = array.new_int(0)     // bar_index when gap was created
+var int[]   gapTraded    = array.new_int(0)     // 1 if already traded, 0 if not
+var box[]   gapBoxes     = array.new_box(0)     // live box for each gap
+
+// ── Strategy Params by Gap Size ─────────────────────────────────────────────
+
+getSlMult(float gapSize) =>
+    float result = 1.0
+    if stratMode == "Baseline"
+        result := 1.0
+    else if stratMode == "Uniform"
+        result := 0.85
+    else // Adaptive
+        if gapSize < 6
+            result := 0.70
+        else if gapSize < 9
+            result := 0.75
+        else if gapSize < 13
+            result := 0.70
+        else
+            result := 0.60
+    result
+
+getTpR(float gapSize) =>
+    float result = 1.0
+    if stratMode == "Baseline"
+        result := 1.0
+    else if stratMode == "Uniform"
+        result := 1.25
+    else // Adaptive
+        result := 1.5
+    result
+
+// ── Position Sizing ─────────────────────────────────────────────────────────
+
+calcContracts(float riskPts) =>
+    float riskDollars = riskPts * MES_MULT
+    int qty = riskDollars > 0 ? math.max(1, int(riskBudget / riskDollars)) : 1
+    math.min(qty, maxContracts)
+
+// ── Gap Detection (on each new 15m bar) ─────────────────────────────────────
+// A "gap" is the unfilled portion of a candle's body.
+// We add each completed 15m RTH candle as a potential gap, then erode over time.
+
+if new15m and isRTH() and not na(prev15mO) and not na(prev15mC)
+    float prevBodyTop = math.max(prev15mO, prev15mC)
+    float prevBodyBot = math.min(prev15mO, prev15mC)
+    float bodySize    = prevBodyTop - prevBodyBot
+
+    // Don't add gaps from the closing bar (16:00)
+    if bodySize >= 0.01
+        // Check if we have room
+        if array.size(gapTop) >= maxGaps
+            // Remove oldest gap
+            array.shift(gapTop)
+            array.shift(gapBot)
+            array.shift(gapCandleHi)
+            array.shift(gapCandleLo)
+            array.shift(gapBodyTop)
+            array.shift(gapBodyBot)
+            array.shift(gapBarIdx)
+            array.shift(gapTraded)
+            box oldBox = array.shift(gapBoxes)
+            box.delete(oldBox)
+
+        array.push(gapTop,      prevBodyTop)
+        array.push(gapBot,      prevBodyBot)
+        array.push(gapCandleHi, prev15mH)
+        array.push(gapCandleLo, prev15mL)
+        array.push(gapBodyTop,  prevBodyTop)
+        array.push(gapBodyBot,  prevBodyBot)
+        array.push(gapBarIdx,   bar_index)
+        array.push(gapTraded,   0)
+        if showGaps
+            array.push(gapBoxes, box.new(bar_index, prevBodyTop, bar_index, prevBodyBot, bgcolor=color.new(color.blue, 75), border_color=color.new(color.blue, 60), border_width=1))
+        else
+            array.push(gapBoxes, box.new(bar_index, prevBodyTop, bar_index, prevBodyBot, bgcolor=color.new(color.blue, 100), border_color=color.new(color.blue, 100), border_width=0))
+
+// ── Erode Gaps with Current Bar ─────────────────────────────────────────────
+// Each 1m bar's high/low chips away at unfilled gap ranges.
+// Skip closing auction bars.
+
+if not isClosingBar() and array.size(gapTop) > 0
+    int sz = array.size(gapTop)
+    int i = sz - 1
+    while i >= 0
+        float gt = array.get(gapTop, i)
+        float gb = array.get(gapBot, i)
+
+        // Check if current bar's range covers part or all of the gap
+        if low <= gb and high >= gt
+            // Fully covered — remove gap and finalize its box
+            box b = array.get(gapBoxes, i)
+            box.set_right(b, bar_index)
+            array.remove(gapTop, i)
+            array.remove(gapBot, i)
+            array.remove(gapCandleHi, i)
+            array.remove(gapCandleLo, i)
+            array.remove(gapBodyTop, i)
+            array.remove(gapBodyBot, i)
+            array.remove(gapBarIdx, i)
+            array.remove(gapTraded, i)
+            array.remove(gapBoxes, i)
+        else if high > gb and high < gt and low <= gb
+            // Covered from bottom — shrink gap bottom up to high
+            array.set(gapBot, i, high)
+        else if low < gt and low > gb and high >= gt
+            // Covered from top — shrink gap top down to low
+            array.set(gapTop, i, low)
+        else if low > gb and high < gt
+            // Bar is inside the gap — splits it. Keep the larger piece.
+            float topPiece = gt - high
+            float botPiece = low - gb
+            if topPiece >= botPiece
+                array.set(gapBot, i, high)
+            else
+                array.set(gapTop, i, low)
+
+        // Remove gaps that are too small
+        if i < array.size(gapTop)
+            if array.get(gapTop, i) - array.get(gapBot, i) < 0.01
+                box bSmall = array.get(gapBoxes, i)
+                box.set_right(bSmall, bar_index)
+                array.remove(gapTop, i)
+                array.remove(gapBot, i)
+                array.remove(gapCandleHi, i)
+                array.remove(gapCandleLo, i)
+                array.remove(gapBodyTop, i)
+                array.remove(gapBodyBot, i)
+                array.remove(gapBarIdx, i)
+                array.remove(gapTraded, i)
+                array.remove(gapBoxes, i)
+
+        i -= 1
+
+// ── Remove Expired Gaps (> maxGapAge days) ──────────────────────────────────
+
+if array.size(gapTop) > 0
+    int ageBars = maxGapAge * 390  // ~390 one-minute bars per RTH day (6.5 hrs)
+    int i2 = array.size(gapTop) - 1
+    while i2 >= 0
+        if bar_index - array.get(gapBarIdx, i2) > ageBars
+            box bExp = array.get(gapBoxes, i2)
+            box.set_right(bExp, bar_index)
+            array.remove(gapTop, i2)
+            array.remove(gapBot, i2)
+            array.remove(gapCandleHi, i2)
+            array.remove(gapCandleLo, i2)
+            array.remove(gapBodyTop, i2)
+            array.remove(gapBodyBot, i2)
+            array.remove(gapBarIdx, i2)
+            array.remove(gapTraded, i2)
+            array.remove(gapBoxes, i2)
+        i2 -= 1
+
+// ── Find Best Entry Signal ──────────────────────────────────────────────────
+// On each 1m bar during trading hours, check all unfilled gaps for entry triggers.
+// Priority: largest gap first (same as backtest).
+
+var float  entryPrice   = na
+var float  entrySL      = na
+var float  entryTP      = na
+var int    entryDir     = 0     // 1=long, -1=short
+var int    entryQty     = 0
+var float  entryGapSize = na
+
+bool longSignal  = false
+bool shortSignal = false
+
+if isTradingHours() and strategy.position_size == 0 and array.size(gapTop) > 0
+    // Reset entry
+    entryPrice   := na
+    entrySL      := na
+    entryTP      := na
+    entryDir     := 0
+    entryQty     := 0
+    entryGapSize := na
+
+    float bestGapSize = 0.0
+    int   bestIdx     = -1
+
+    for i = 0 to array.size(gapTop) - 1
+        if array.get(gapTraded, i) == 1
+            continue
+
+        float gt = array.get(gapTop, i)
+        float gb = array.get(gapBot, i)
+        float gapSize = gt - gb
+
+        if gapSize <= minGapPts or gapSize <= penetration
+            continue
+        if gapSize > maxGapPts
+            continue
+
+        // Only take the largest valid gap
+        if gapSize > bestGapSize
+            bestGapSize := gapSize
+            bestIdx     := i
+
+    if bestIdx >= 0
+        float bt = array.get(gapBodyTop, bestIdx)
+        float bb = array.get(gapBodyBot, bestIdx)
+        float ch = array.get(gapCandleHi, bestIdx)
+        float cl = array.get(gapCandleLo, bestIdx)
+        float gSize = array.get(gapTop, bestIdx) - array.get(gapBot, bestIdx)
+
+        // Direction: where is price relative to gap body?
+        int dir = 0
+        if close >= bt
+            dir := 1   // long
+        else if close <= bb
+            dir := -1  // short
+        else
+            float mid = (bt + bb) / 2
+            dir := close >= mid ? 1 : -1
+
+        // Entry, SL, TP
+        float ep = dir == 1 ? bt - penetration : bb + penetration
+        float rawSL = dir == 1 ? cl : ch
+
+        // Validate SL side
+        bool valid = true
+        if dir == 1 and rawSL >= ep
+            valid := false
+        if dir == -1 and rawSL <= ep
+            valid := false
+
+        float rawRisk = math.abs(rawSL - ep)
+        if rawRisk < minRisk
+            valid := false
+
+        if valid
+            // Apply strategy SL/TP multipliers
+            float slMult = getSlMult(gSize)
+            float tpR    = getTpR(gSize)
+
+            float adjRisk = rawRisk * slMult
+            float sl = dir == 1 ? ep - adjRisk : ep + adjRisk
+            float tp = dir == 1 ? ep + adjRisk * tpR : ep - adjRisk * tpR
+
+            // Check if price has reached entry level this bar
+            bool triggered = false
+            if dir == 1 and low <= ep
+                triggered := true
+            if dir == -1 and high >= ep
+                triggered := true
+
+            if triggered
+                // Skip lunch
+                if skipLunch and isLunchHour()
+                    triggered := false
+
+            if triggered
+                entryPrice   := ep
+                entrySL      := sl
+                entryTP      := tp
+                entryDir     := dir
+                entryQty     := calcContracts(adjRisk)
+                entryGapSize := gSize
+
+                // Mark gap as traded
+                array.set(gapTraded, bestIdx, 1)
+
+                if dir == 1
+                    longSignal := true
+                else
+                    shortSignal := true
+
+// ── Execute Trades ──────────────────────────────────────────────────────────
+
+if longSignal and strategy.position_size == 0
+    strategy.entry("Long", strategy.long, qty=entryQty)
+    strategy.exit("Long Exit", "Long", limit=entryTP, stop=entrySL)
+
+if shortSignal and strategy.position_size == 0
+    strategy.entry("Short", strategy.short, qty=entryQty)
+    strategy.exit("Short Exit", "Short", limit=entryTP, stop=entrySL)
+
+// ── EOD Exit (16:00 ET) ─────────────────────────────────────────────────────
+// Close all positions at or after 15:59 ET (the 1m bar that closes at 16:00).
+// Using >= 1559 ensures we catch it even if a bar is slightly delayed.
+// calc_on_every_tick=true means this evaluates intra-bar as well.
+
+if isEOD() and strategy.position_size != 0
+    strategy.close_all(comment="EOD Exit 16:00")
+
+// ── Visualization ───────────────────────────────────────────────────────────
+
+// Update gap boxes every bar — extend right edge and sync top/bottom after erosion
+if showGaps and array.size(gapBoxes) > 0
+    for i = 0 to array.size(gapBoxes) - 1
+        box b = array.get(gapBoxes, i)
+        box.set_right(b, bar_index)
+        box.set_top(b, array.get(gapTop, i))
+        box.set_bottom(b, array.get(gapBot, i))
+        bool traded = array.get(gapTraded, i) == 1
+        if traded
+            box.set_bgcolor(b, color.new(color.gray, 80))
+            box.set_border_color(b, color.new(color.gray, 70))
+
+// Plot entry markers
+plotshape(longSignal and showEntries, title="Long Entry", location=location.belowbar,
+          style=shape.triangleup, color=color.green, size=size.small, text="L")
+plotshape(shortSignal and showEntries, title="Short Entry", location=location.abovebar,
+          style=shape.triangledown, color=color.red, size=size.small, text="S")
+
+// Plot SL/TP levels on entry bars
+plot(longSignal or shortSignal ? entryTP : na, title="Take Profit",
+     color=color.new(color.green, 30), style=plot.style_cross, linewidth=2)
+plot(longSignal or shortSignal ? entrySL : na, title="Stop Loss",
+     color=color.new(color.red, 30), style=plot.style_cross, linewidth=2)
+
+// ── Info Table ──────────────────────────────────────────────────────────────
+
+var table infoTable = table.new(position.top_right, 2, 6, bgcolor=color.new(color.black, 85),
+                                 border_width=1, border_color=color.gray)
+
+if barstate.islast
+    int numGaps = array.size(gapTop)
+    int numActive = 0
+    if numGaps > 0
+        for i = 0 to numGaps - 1
+            if array.get(gapTraded, i) == 0
+                numActive += 1
+
+    table.cell(infoTable, 0, 0, "Strategy", text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 1, 0, stratMode, text_color=color.yellow, text_size=size.small)
+    table.cell(infoTable, 0, 1, "Risk/Trade", text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 1, 1, "$" + str.tostring(riskBudget, "#"), text_color=color.yellow, text_size=size.small)
+    table.cell(infoTable, 0, 2, "Active Gaps", text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 1, 2, str.tostring(numActive), text_color=color.yellow, text_size=size.small)
+    table.cell(infoTable, 0, 3, "Total Gaps", text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 1, 3, str.tostring(numGaps), text_color=color.yellow, text_size=size.small)
+    table.cell(infoTable, 0, 4, "Position", text_color=color.white, text_size=size.small)
+    string posStr = strategy.position_size > 0 ? "LONG x" + str.tostring(int(strategy.position_size)) : strategy.position_size < 0 ? "SHORT x" + str.tostring(int(math.abs(strategy.position_size))) : "FLAT"
+    color posColor = strategy.position_size > 0 ? color.green : strategy.position_size < 0 ? color.red : color.gray
+    table.cell(infoTable, 1, 4, posStr, text_color=posColor, text_size=size.small)
+    table.cell(infoTable, 0, 5, "Net P&L", text_color=color.white, text_size=size.small)
+    color pnlColor = strategy.netprofit >= 0 ? color.green : color.red
+    table.cell(infoTable, 1, 5, "$" + str.tostring(strategy.netprofit, "#,##0"), text_color=pnlColor, text_size=size.small)
+
+// ── Alert Conditions ────────────────────────────────────────────────────────
+
+alertcondition(longSignal, title="Long Entry", message="MES GAP LONG | Entry: {{close}} | Check chart for SL/TP levels")
+alertcondition(shortSignal, title="Short Entry", message="MES GAP SHORT | Entry: {{close}} | Check chart for SL/TP levels")

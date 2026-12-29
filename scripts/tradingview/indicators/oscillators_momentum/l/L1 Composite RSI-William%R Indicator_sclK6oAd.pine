@@ -1,0 +1,330 @@
+//@version=6
+// =====================================================================================
+// [blackcat] L1 Composite RSI-William%R Indicator - V2 (noise filtered)
+//
+// Core logic is identical to V1: a smoothed RSI and a Williams %R are drawn on one shared
+// 0-100 scale. A bullish composite signal fires when the RSI line crosses above the %R
+// line (on the current bar or on the previous bar). Level triggers are RSI crossing above
+// 52 (bullish) and %R crossing above 48 (bearish).
+//
+// V2 noise analysis - why the original labels were so frequent:
+//   1. In custom_rsi the denominator is the TOTAL movement, so the reading is an up-move
+//      share that oscillates around 50. The trigger level 52 sits only 2 points away from
+//      neutrality, so it is crossed constantly. The %R level 48 has the same problem.
+//   2. The composite engine returns a value for the cross bar AND the next bar, so the
+//      level test produced two labels for one event.
+//   3. There was no position memory, no cooldown, no confluence and no trend agreement,
+//      so every marginal cross printed a label.
+//
+// V2 filter chain (each stage switchable; switching them all off restores classic behaviour):
+//   - Gate 1 strength: a composite cross must separate the lines by at least the minimum gap.
+//   - Gate 2 hysteresis: a level trigger must come from at least `hysteresis` points below
+//     the level, so micro-crosses around the neutral point are ignored.
+//   - Gate 3 persistence: a trigger must be confirmed by the composite state holding for
+//     `confirmBars` consecutive bars before a label is printed.
+//   - Gate 4 context: trend agreement with an EMA, a volatility floor (minimum ATR as a
+//     percentage of price), and a minimum move away from the price of the last signal.
+//   - Gate 5 governance: bar-close confirmation, cooldown between signals, and alternating
+//     long / short states, so labels only appear when the direction actually changes.
+//   - Exit engine: every accepted signal arms ATR-based take-profit / stop-loss targets. An
+//     intrabar touch of either target prints a TP / SL exit label, flattens the position
+//     state and re-arms the cooldown gates; exit counts go to the data window.
+//   - Measurement: raw trigger count and accepted signal count are exposed to the data
+//     window so the filter effect can be verified on any chart.
+//
+// V2 also keeps the earlier fixes: unconditional ta.* evaluation (no function calls inside
+// conditional expressions), RSI and %R computed once per bar, guarded divisors, inputs for
+// every hard-coded parameter, and alert support.
+// =====================================================================================
+indicator('[blackcat] L1 Composite RSI-William%R Indicator', shorttitle = '[blackcat] L1 CRW V2', overlay = false, format = format.price, precision = 2, max_bars_back = 500, max_labels_count = 500)
+
+// ============================== 1. Inputs ==============================
+var string G_CORE  = '1. Composite Core'
+var string G_TRG   = '2. Trigger Levels'
+var string G_FILT  = '3. Noise Filters'
+var string G_EXIT  = '4. Exit Targets'
+var string G_VIS   = '5. Visualization'
+
+// Defaults are the original hard-coded V1 values.
+rsiLen    = input.int(9, 'RSI Length', minval = 1, maxval = 300, group = G_CORE)
+rsiWeight = input.float(1.0, 'RSI Smoothing Weight', minval = 0.1, maxval = 100.0, step = 0.25, group = G_CORE)
+wrLen     = input.int(14, 'Williams %R Length', minval = 1, maxval = 300, group = G_CORE)
+sigAmp    = input.float(50.0, 'Composite Signal Amplitude', minval = 1.0, maxval = 100.0, step = 1.0, group = G_CORE)
+
+rsiBullLvl = input.float(52.0, 'RSI Bullish Trigger Level', minval = 0.0, maxval = 100.0, step = 0.5, group = G_TRG)
+wrBearLvl  = input.float(48.0, '%R Bearish Trigger Level', minval = 0.0, maxval = 100.0, step = 0.5, group = G_TRG)
+
+confirmBars   = input.int(2, 'Confirmation Bars', minval = 1, maxval = 10, group = G_FILT, tooltip = 'Number of consecutive bars the composite state must hold after a trigger before a label is printed. 1 = label on the trigger bar, 2 = one extra confirmation bar.')
+lvlHyst       = input.float(2.0, 'Level Trigger Hysteresis', minval = 0.0, maxval = 20.0, step = 0.5, group = G_FILT, tooltip = 'How far below the level the previous bar must be before a new level trigger is accepted. 0 = original behaviour.')
+compositeBand = input.float(2.0, 'Composite Cross Minimum Gap', minval = 0.0, maxval = 20.0, step = 0.5, group = G_FILT, tooltip = 'Minimum distance between the RSI and %R lines for a composite cross to count. 0 = original behaviour.')
+useTrendFilter = input.bool(true, 'Require Trend Agreement (EMA)', group = G_FILT)
+trendLen    = input.int(50, 'Trend EMA Length', minval = 1, maxval = 400, group = G_FILT)
+useVolFilter = input.bool(true, 'Require Minimum Volatility', group = G_FILT)
+volLen      = input.int(14, 'ATR Length', minval = 1, maxval = 100, group = G_FILT)
+minAtrPct   = input.float(0.10, 'Minimum ATR (% of price)', minval = 0.0, maxval = 10.0, step = 0.05, group = G_FILT)
+minMoveMult = input.float(1.0, 'Minimum Move Since Last Signal (x ATR)', minval = 0.0, maxval = 10.0, step = 0.25, group = G_FILT, tooltip = 'Price must travel this many ATRs away from the price of the last signal before a new one is accepted. 0 = disabled.')
+useStateMachine = input.bool(true, 'Alternate Long / Short States', group = G_FILT)
+cooldownBars = input.int(5, 'Cooldown Bars Between Signals', minval = 0, maxval = 100, group = G_FILT)
+confirmClose = input.bool(true, 'Confirm Signals On Bar Close', group = G_FILT)
+
+useExits  = input.bool(true, 'Enable TP / SL Exit Signals', group = G_EXIT, tooltip = 'Arms ATR-based take-profit and stop-loss targets on every accepted signal. An intrabar touch of either target prints an exit label, flattens the position state and starts a new cooldown. Disable to restore entry-only behaviour.')
+slMultAtr = input.float(1.5, 'Stop Loss Distance (x ATR)', minval = 0.1, maxval = 20.0, step = 0.25, group = G_EXIT)
+tpMultAtr = input.float(3.0, 'Take Profit Distance (x ATR)', minval = 0.1, maxval = 20.0, step = 0.25, group = G_EXIT)
+
+showBg     = input.bool(true, 'Show Background Highlights', group = G_VIS)
+showLabels = input.bool(true, 'Show Buy / Sell Labels', group = G_VIS)
+
+// ============================== 2. Color semantics ==============================
+// Same colours as V1: lime = bullish, red = bearish.
+color C_BULL   = color.lime
+color C_BEAR   = color.red
+color C_BGBULL  = color.new(color.lime, 55)
+color C_BGBEAR  = color.new(color.red, 55)
+color C_BGHOLDL = color.new(color.lime, 88)
+color C_BGHOLDR = color.new(color.red, 88)
+color C_BGTP = color.new(color.aqua, 80)
+color C_BGSL = color.new(color.red, 80)
+
+// ============================== 3. Helper functions ==============================
+// Weighted accumulate-and-smooth helper (unchanged from V1).
+smoothed_average(src, length, weight) =>
+    sumf = 0.0
+    ma = 0.0
+    out = 0.0
+    sumf := nz(sumf[1]) - nz(src[length]) + src
+    ma := na(src[length]) ? na : sumf / length
+    out := na(out[1]) ? ma : (src * weight + out[1] * (length - weight)) / length
+    out
+
+// Returns the value `lookback` bars ago and falls back to the current value when that
+// history is not available yet (unchanged from V1).
+get_previous_value(values, lookback) =>
+    result = float(na)
+    if lookback >= 1
+        for i = 0 to lookback by 1
+            if na(result) or not na(values[i])
+                result := values[i]
+                result
+        result
+    result
+
+// v6: a bool can never be `na` and na()/nz() reject bool arguments, so every ta.* and
+// comparison result is already strictly true or false. Passthrough keeps it explicit.
+to_bool(bool value) => value
+
+// ============================== 4. Indicator functions ==============================
+// Smoothed RSI-style momentum reading. The divisor is the total movement, so the result is
+// an up-move share that oscillates around 50 - that is why the trigger level needs
+// hysteresis. The divisor is guarded so a flat window returns na instead of infinity.
+custom_rsi(close_price, length, weight) =>
+    previous_close = get_previous_value(close_price, 1)
+    up = math.max(close_price - previous_close, 0)
+    down = math.abs(close_price - previous_close)
+    avg_up = smoothed_average(up, length, weight)
+    avg_down = smoothed_average(down, length, weight)
+    rsi = not na(avg_down) and avg_down != 0.0 ? avg_up / avg_down * 100 : na
+    rsi
+
+// Williams %R style price-position reading: 0 = close at the range high, 100 = close at the
+// range low, so 50 is the middle of the range. The range divisor is guarded.
+custom_wr(high_price, low_price, close_price, length) =>
+    highest_high = ta.highest(high_price, length)
+    lowest_low = ta.lowest(low_price, length)
+    range_hl = highest_high - lowest_low
+    wr = not na(range_hl) and range_hl != 0.0 ? 100 * (highest_high - close_price) / range_hl : na
+    wr
+
+// ============================== 5. Core values ==============================
+rsi = custom_rsi(close, rsiLen, rsiWeight)
+wr = custom_wr(high, low, close, wrLen)
+
+// ============================== 6. Triggers (evaluated unconditionally) ==============================
+// Every ta.* call and every gap calculation below runs on every bar, and only the stored
+// variables are used inside conditional expressions. This keeps historical results
+// consistent and is what removes the compiler warning of the original version.
+rsiPrev = get_previous_value(rsi, 1)
+wrPrev = get_previous_value(wr, 1)
+
+bullGap = rsi - wr
+bearGap = wr - rsi
+bullGapPrev = rsiPrev - wrPrev
+bearGapPrev = wrPrev - rsiPrev
+
+bullCrossNow = ta.crossover(rsi, wr)
+bearCrossNow = ta.crossunder(rsi, wr)
+bullCrossPrev = ta.crossover(rsiPrev, wrPrev)
+bearCrossPrev = ta.crossunder(rsiPrev, wrPrev)
+
+// Gate 1 - strength: a marginal cross is ignored, only a decisive one counts.
+bullCompositeRaw = (bullCrossNow and bullGap >= compositeBand) or (bullCrossPrev and bullGapPrev >= compositeBand)
+bearCompositeRaw = (bearCrossNow and bearGap >= compositeBand) or (bearCrossPrev and bearGapPrev >= compositeBand)
+
+// The raw engine stays true for up to two bars, so it is collapsed to the first bar.
+// In v6 a bool history reference is `false` before the first bar, so no na guard is needed.
+bullCompositeEdge = bullCompositeRaw and not bullCompositeRaw[1]
+bearCompositeEdge = bearCompositeRaw and not bearCompositeRaw[1]
+
+// Gate 2 - hysteresis on the level triggers: the previous bar must sit at least `lvlHyst`
+// below the level, otherwise a micro-cross around the neutral point fires a signal.
+rsiBullCross = ta.crossover(rsi, rsiBullLvl) and nz(rsi[1], 0.0) <= rsiBullLvl - lvlHyst
+wrBearCross = ta.crossover(wr, wrBearLvl) and nz(wr[1], 0.0) <= wrBearLvl - lvlHyst
+
+trendMa = ta.ema(close, trendLen)
+atrVal = ta.atr(volLen)
+atrSafe = nz(atrVal, 0.0)
+
+// ============================== 7. Confirmation and governance ==============================
+// Gate 3 - persistence: a trigger is accepted only after the composite state has held for
+// `confirmBars` consecutive bars. This removes most false crosses, because a whipsaw cross
+// usually reverses on the very next bar.
+bullEvent = to_bool(bullCompositeEdge or rsiBullCross)
+bearEvent = to_bool(bearCompositeEdge or wrBearCross)
+bullPersist = to_bool(bullGap > 0)
+bearPersist = to_bool(bearGap > 0)
+
+var int bullArm = 0
+var int bearArm = 0
+
+if bearEvent and bearPersist
+    bearArm := 1
+    bullArm := 0
+else if bearArm > 0 and bearPersist
+    bearArm := bearArm + 1
+else
+    bearArm := 0
+
+if bullEvent and bullPersist
+    bullArm := 1
+    bearArm := 0
+else if bullArm > 0 and bullPersist
+    bullArm := bullArm + 1
+else
+    bullArm := 0
+
+bullConfirmEdge = bullArm >= confirmBars and nz(bullArm[1], 0) < confirmBars
+bearConfirmEdge = bearArm >= confirmBars and nz(bearArm[1], 0) < confirmBars
+
+// Gate 4 - context: trend agreement, a volatility floor, and a minimum move away from the
+// price of the last signal, so dead or chopping markets do not produce labels.
+longTrendOk = not useTrendFilter or to_bool(close > trendMa)
+shortTrendOk = not useTrendFilter or to_bool(close < trendMa)
+volFloorOK = not useVolFilter or (not na(atrVal) and close > 0.0 and atrVal / close * 100.0 >= minAtrPct)
+
+var int posState = 0
+var int lastSigBar = na
+var float lastSigPrice = na
+var int cntRaw = 0
+var int cntSig = 0
+
+moveOK = na(lastSigPrice) or math.abs(close - lastSigPrice) >= minMoveMult * atrSafe
+cooldownOK = na(lastSigBar) or bar_index - lastSigBar > cooldownBars
+confirmOK = not confirmClose or barstate.isconfirmed
+readyOK = confirmOK and cooldownOK and volFloorOK and moveOK
+
+rawBuy = readyOK and longTrendOk and bullConfirmEdge
+rawSell = readyOK and shortTrendOk and bearConfirmEdge
+
+// Gate 5 - governance: a label appears only when the direction actually changes, and
+// conflicting triggers on the same bar suppress both sides.
+buySignal = rawBuy and (not useStateMachine or posState <= 0) and not rawSell
+sellSignal = rawSell and (not useStateMachine or posState >= 0) and not rawBuy
+
+// Exit engine: ATR targets are armed on entry and checked intrabar with high / low while a
+// position is open. If both targets are touched on the same bar the stop is assumed first
+// (conservative). An exit flattens the state and re-anchors the cooldown / minimum-move
+// gates on the exit bar, so re-entry needs its own confirmed signal. A same-bar opposite
+// signal can still flip the position because the exit block runs before the entry block.
+var float tpLevel = na
+var float slLevel = na
+var int cntTp = 0
+var int cntSl = 0
+
+bool exitTp = false
+bool exitSl = false
+if useExits and posState == 1 and not na(slLevel)
+    exitSl := low <= slLevel
+    exitTp := not exitSl and high >= tpLevel
+if useExits and posState == -1 and not na(slLevel)
+    exitSl := high >= slLevel
+    exitTp := not exitSl and low <= tpLevel
+
+if exitTp or exitSl
+    posState := 0
+    lastSigBar := bar_index
+    lastSigPrice := close
+    tpLevel := na
+    slLevel := na
+    if exitTp
+        cntTp += 1
+    if exitSl
+        cntSl += 1
+
+if buySignal
+    posState := 1
+    lastSigBar := bar_index
+    lastSigPrice := close
+    if useExits and atrSafe > 0.0
+        tpLevel := close + tpMultAtr * atrSafe
+        slLevel := close - slMultAtr * atrSafe
+else if sellSignal
+    posState := -1
+    lastSigBar := bar_index
+    lastSigPrice := close
+    if useExits and atrSafe > 0.0
+        tpLevel := close - tpMultAtr * atrSafe
+        slLevel := close + slMultAtr * atrSafe
+
+// Filter effect measurement, readable in the data window.
+if (bullEvent or bearEvent) and confirmOK
+    cntRaw += 1
+if buySignal or sellSignal
+    cntSig += 1
+
+// ============================== 8. Plots ==============================
+plot(rsi, color = color.new(color.white, 0), linewidth = 2, title = 'RSI')
+plot(wr, color = color.new(color.yellow, 0), linewidth = 2, title = 'Williams %R')
+plot(bullCompositeEdge ? sigAmp : 0, color = color.new(C_BULL, 0), style = plot.style_columns, title = 'Bullish Composite')
+plot(bearCompositeEdge ? sigAmp : 0, color = color.new(C_BEAR, 0), style = plot.style_columns, title = 'Bearish Composite')
+plot(cntRaw, title = 'Raw Trigger Events (before confirmation)', display = display.data_window)
+plot(cntSig, title = 'Accepted Signals (after all filters)', display = display.data_window)
+plot(cntTp, title = 'Take Profit Exits', display = display.data_window)
+plot(cntSl, title = 'Stop Loss Exits', display = display.data_window)
+plot(tpLevel, title = 'Armed Take Profit Level', display = display.data_window)
+plot(slLevel, title = 'Armed Stop Loss Level', display = display.data_window)
+
+h1 = hline(80, color = color.red, linestyle = hline.style_dotted, title = 'Upper Band 80')
+h2 = hline(20, color = color.yellow, linestyle = hline.style_dotted, title = 'Lower Band 20')
+h3 = hline(0, color = C_BULL, linestyle = hline.style_dotted, title = 'Floor 0')
+h4 = hline(100, color = color.fuchsia, linestyle = hline.style_dotted, title = 'Ceiling 100')
+fill(h2, h3, color = color.new(color.yellow, 70), title = 'Lower Zone')
+fill(h1, h4, color = color.new(color.fuchsia, 70), title = 'Upper Zone')
+
+// ============================== 9. Background highlights ==============================
+// Strong tint on the signal bar, neutral tint while the state is held.
+bgCol = not showBg ? na : buySignal ? C_BGBULL : sellSignal ? C_BGBEAR : exitSl ? C_BGSL : exitTp ? C_BGTP : posState == 1 ? C_BGHOLDL : posState == -1 ? C_BGHOLDR : na
+bgcolor(bgCol, title = 'Signal Background')
+
+// ============================== 10. Buy / Sell labels ==============================
+if showLabels
+    if buySignal
+        label.new(bar_index, wr, 'Buy', style = label.style_label_up, color = color.green, textcolor = color.white, size = size.small)
+    else if sellSignal
+        label.new(bar_index, wr, 'Sell', style = label.style_label_down, color = C_BEAR, textcolor = color.white, size = size.small)
+    if exitTp
+        label.new(bar_index, wr, 'TP', style = label.style_label_down, color = color.new(color.aqua, 10), textcolor = color.black, size = size.small)
+    else if exitSl
+        label.new(bar_index, wr, 'SL', style = label.style_label_down, color = color.new(color.red, 10), textcolor = color.white, size = size.small)
+
+// ============================== 11. Alerts ==============================
+rsiTxt = na(rsi) ? 'n/a' : str.tostring(rsi, '#.##')
+wrTxt = na(wr) ? 'n/a' : str.tostring(wr, '#.##')
+
+if buySignal or sellSignal
+    alert('[L1 CRW V2] ' + (buySignal ? 'BUY' : 'SELL') + ' @ ' + str.tostring(close, format.mintick) + ' | RSI ' + rsiTxt + ' | %R ' + wrTxt, alert.freq_once_per_bar_close)
+if exitTp or exitSl
+    alert('[L1 CRW V2] ' + (exitTp ? 'TAKE PROFIT' : 'STOP LOSS') + ' EXIT @ ' + str.tostring(close, format.mintick) + ' | RSI ' + rsiTxt + ' | %R ' + wrTxt, alert.freq_once_per_bar_close)
+
+alertcondition(buySignal, title = 'Buy Signal', message = 'L1 CRW V2: BUY - bullish trigger confirmed by persistence, trend and volatility filters')
+alertcondition(sellSignal, title = 'Sell Signal', message = 'L1 CRW V2: SELL - bearish trigger confirmed by persistence, trend and volatility filters')
+alertcondition(exitTp, title = 'Take Profit Exit', message = 'L1 CRW V2: TAKE PROFIT target reached - position flattened')
+alertcondition(exitSl, title = 'Stop Loss Exit', message = 'L1 CRW V2: STOP LOSS hit - position flattened')

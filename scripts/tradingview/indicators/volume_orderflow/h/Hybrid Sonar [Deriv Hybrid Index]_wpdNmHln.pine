@@ -1,0 +1,498 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════
+//  HYBRID SONAR — Deriv Hybrid Indices (Vol over Boom / Vol over Crash 400/550/750)
+//
+//   • Three layers stacked: (1) Boom/Crash carry (slow drift AGAINST the spike
+//     direction), (2) constant ~20% annualised volatility noise on top,
+//     (3) memoryless spikes, one every N ticks on average (N = 400/550/750).
+//   • The noise partly buries the carry: the script measures how much, and the
+//     horizon at which the carry rises above the noise.
+//   • P(price higher after T) is computed from a mixture model: drift + noise +
+//     Poisson-timed spikes. That is the "likeliest direction", as a number.
+//   • Spikes are detected on a LOWER timeframe (default 1m) inside any chart
+//     timeframe, using robust statistics (median / MAD).
+//   • No volume, no sessions, no gaps in time, no news (24/7) → none is used.
+// ═══════════════════════════════════════════════════════════════════════════
+indicator("Hybrid Sonar [Deriv Hybrid Index]", shorttitle="HYBRID SONAR", overlay=true, max_lines_count=500, max_labels_count=500, max_polylines_count=100, max_boxes_count=50, max_bars_back=1000)
+
+// ───────────────────────────── INPUTS ─────────────────────────────
+gI = "① Instrument & detection"
+dirMode  = input.string("Auto (from symbol name)", "Hybrid type", options=["Auto (from symbol name)", "Vol over Boom", "Vol over Crash"], group=gI)
+idxMode  = input.string("Auto (from symbol name)", "Average ticks between spikes (N)", options=["Auto (from symbol name)", "400", "550", "750", "Custom"], group=gI)
+customN  = input.int(550, "Custom / fallback N", minval=20, group=gI)
+volIn    = input.float(20.0, "Spec: annualised volatility of the noise (%)", minval=1.0, step=1.0, group=gI, tooltip="Deriv spec: about 20% for all Hybrid Indices. The calibration row compares it with what your chart actually shows.")
+tickMode = input.string("Auto (measured)", "Seconds per tick", options=["Auto (measured)", "1", "2"], group=gI, tooltip="Auto = derived from how often spikes really occur (picks 1 s or 2 s). Set manually if you know your feed.")
+yearDays = input.float(365.0, "Days per year used for annualisation", minval=200.0, maxval=400.0, group=gI)
+ltfIn    = input.string("1", "Spike detection timeframe (minutes)", options=["1", "2", "5"], group=gI, tooltip="Spikes are detected on this lower timeframe inside the chart bars. If the chart is already ≤ 2× this value, chart bars are used directly.")
+robLen   = input.int(300, "Robust noise window (detection bars)", minval=50, maxval=1000, group=gI)
+spikeK   = input.float(3.5, "Spike threshold (robust σ of one detection bar)", minval=2.0, step=0.5, group=gI, tooltip="Calibration row: implied N far BELOW real N = too many false spikes → raise this. Far ABOVE = missed spikes → lower this.")
+
+gS = "② Spikes & carry tube"
+markMode  = input.string("Major only", "Spike diamonds", options=["All", "Major only", "None"], group=gS, tooltip="On coarse timeframes a large share of bars contain a spike. 'Major only' keeps the chart readable.")
+majorMult = input.float(1.3, "Major spike = × median spike size", minval=0.5, step=0.1, group=gS)
+showLast  = input.bool(true, "Label the latest spike", group=gS)
+showTube  = input.bool(true, "Carry tube (gradient regression channel)", group=gS)
+tubeLen   = input.int(90, "Tube length (chart bars)", minval=20, maxval=400, group=gS)
+tubeK     = input.float(2.0, "Tube width (× residual σ)", minval=0.5, step=0.25, group=gS)
+
+gF = "③ Forward map & hold planner"
+showMap    = input.bool(true, "Probability timeline + carry cone", group=gF)
+holdMin    = input.float(10.0, "Planned holding time (minutes)", minval=0.5, step=0.5, group=gF)
+riskBudget = input.float(20.0, "Spike-risk budget per trade (%)", minval=1.0, maxval=90.0, step=1.0, group=gF)
+measMin    = input.float(15.0, "Measurement horizon (minutes)", minval=1.0, step=1.0, group=gF, tooltip="Tests theory vs history: how often did a spike really arrive within this time?")
+
+gV = "④ Look (Forest theme)"
+cUpC    = input.color(#D6F5E4, "Up candles (pale mint)", group=gV)
+cDnC    = input.color(#1E7F5C, "Down candles (forest)", group=gV)
+cBull   = input.color(#3DDC97, "Bullish / emerald", group=gV)
+cBear   = input.color(#FF6B6B, "Bearish / coral", group=gV)
+cSp     = input.color(#FFFFFF, "Spike diamonds", group=gV)
+cAcc    = input.color(#8FEFC4, "Accent (neutral)", group=gV)
+cTxt    = input.color(#EAFBF2, "Text colour", group=gV)
+cPanel  = input.color(#06130E, "Panel colour", group=gV)
+showWater = input.bool(true, "Instrument watermark", group=gV)
+colorCandles = input.bool(true, "Forest-coloured candles", group=gV)
+showDash = input.bool(true, "Dashboard", group=gV)
+dashPos  = input.string("Auto", "Dashboard position", options=["Auto", "Top left", "Top right", "Bottom left", "Bottom right"], group=gV)
+autoTL   = input.bool(false, "Auto may use top-left", group=gV, tooltip="Off by default: the broker's BUY/SELL panel sits top-left.")
+dashW    = input.int(38, "Auto: panel footprint, % of chart width", minval=15, maxval=60, group=gV)
+dashH    = input.int(46, "Auto: panel footprint, % of chart height", minval=15, maxval=60, group=gV)
+dashSize = input.string("Small", "Dashboard text size", options=["Tiny", "Small", "Normal"], group=gV)
+
+txtSz = dashSize == "Tiny" ? size.tiny : dashSize == "Normal" ? size.normal : size.small
+color cOK   = #67E39B
+color cBad  = #FFB454
+color cNone = color.new(color.black, 100)
+
+// ───────────────────────────── INSTRUMENT ─────────────────────────────
+string nameU = str.upper(syminfo.ticker + " " + syminfo.description)
+bool isBoom  = dirMode == "Vol over Boom" ? true : dirMode == "Vol over Crash" ? false : not str.contains(nameU, "CRASH")
+int  dir     = isBoom ? 1 : -1                       // +1 spikes up (Boom-based) · -1 spikes down (Crash-based)
+
+float nDet = str.contains(nameU, "750") ? 750.0 : str.contains(nameU, "550") ? 550.0 : str.contains(nameU, "400") ? 400.0 : na
+float nIn  = idxMode == "Auto (from symbol name)" ? nz(nDet, float(customN)) : idxMode == "Custom" ? float(customN) : str.tonumber(idxMode)
+bool  autoOK = idxMode == "Auto (from symbol name)" and not na(nDet)
+
+string carryArrow = isBoom ? "▼" : "▲"
+string spikeArrow = isBoom ? "▲" : "▼"
+color  cCarry = isBoom ? cBear : cBull
+color  cSpike = isBoom ? cBull : cBear
+
+// ───────────────────────────── TIME MODEL ─────────────────────────────
+tfSec   = timeframe.in_seconds()
+barSec  = (na(tfSec) or tfSec <= 0) ? 60.0 : float(tfSec)
+ltfSec  = str.tonumber(ltfIn) * 60.0
+bool useLtf = barSec >= 2.0 * ltfSec
+baseSec = useLtf ? ltfSec : barSec
+yearSec = yearDays * 86400.0
+
+// ───────────────────────────── HELPERS ─────────────────────────────
+f_dur(float sec) =>
+    na(sec) ? "—" : sec < 90 ? str.tostring(sec, "0") + " s" : sec < 5400 ? str.tostring(sec / 60.0, "0.0") + " min" : sec < 172800 ? str.tostring(sec / 3600.0, "0.0") + " h" : str.tostring(sec / 86400.0, "0.0") + " d"
+
+f_sg(float x) => (x >= 0 ? "+" : "") + str.tostring(x, "0.00")
+f_pct(float p) => na(p) ? "—" : str.tostring(p * 100, "0") + "%"
+
+f_meter(float p) =>
+    int n = int(math.round(nz(p) * 10))
+    string s = ""
+    for i = 0 to 9
+        s := s + (i < n ? "█" : "░")
+    s
+
+f_ncdf(float x) =>
+    float t = 1.0 / (1.0 + 0.2316419 * math.abs(x))
+    float d = 0.3989423 * math.exp(-x * x / 2.0)
+    float p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))))
+    x > 0 ? 1.0 - p : p
+
+// ───────────────────────────── DETECTION DATA ─────────────────────────────
+array<float> cA = array.new<float>()
+array<int>   tA = array.new<int>()
+if useLtf
+    cA := request.security_lower_tf(syminfo.tickerid, ltfIn, close)
+    tA := request.security_lower_tf(syminfo.tickerid, ltfIn, time)
+else
+    cA.push(close)
+    tA.push(time)
+
+var array<float> win = array.new<float>()
+float winMed = na
+float winMad = na
+if win.size() >= 30
+    winMed := win.median()
+    array<float> dv = array.new<float>()
+    for i = 0 to win.size() - 1
+        dv.push(math.abs(win.get(i) - winMed))
+    winMad := dv.median()
+float sigW = na(winMad) ? na : math.max(1.4826 * winMad, 0.0000001)   // robust NOISE σ per detection bar (spike direction frame)
+
+// ───────────────────────────── SPIKE BOOKKEEPING ─────────────────────────────
+var int   lastSpT   = na
+var int   lastSpBar = na
+var int   lastMajBar = na
+var float lastPre   = na
+var float lastPost  = na
+var float lastZ     = na
+var float prevC     = na
+var int   nSpikes   = 0
+var int   nLtf      = 0
+var float sumSpike  = 0.0
+var array<float> spSizes = array.new<float>()
+
+float medPrior = spSizes.size() > 0 ? spSizes.median() : 0.0
+
+float pc = prevC
+array<float> newRd = array.new<float>()
+array<int>   sTm   = array.new<int>()
+array<float> sPre  = array.new<float>()
+array<float> sPost = array.new<float>()
+array<float> sSz   = array.new<float>()
+array<float> sZs   = array.new<float>()
+if cA.size() > 0
+    for i = 0 to cA.size() - 1
+        float cc = cA.get(i)
+        if not na(cc)
+            if not na(pc) and pc > 0 and cc > 0
+                float ri = dir * math.log(cc / pc)
+                newRd.push(ri)
+                if not na(sigW)
+                    float zi = (ri - winMed) / sigW
+                    if zi >= spikeK
+                        sTm.push(tA.get(i))
+                        sPre.push(pc)
+                        sPost.push(cc)
+                        sSz.push(ri - winMed)
+                        sZs.push(zi)
+            pc := cc
+
+int   nNew = sTm.size()
+float maxSzBar = 0.0
+if nNew > 0
+    for j = 0 to nNew - 1
+        maxSzBar := math.max(maxSzBar, sSz.get(j))
+    lastSpT   := sTm.get(nNew - 1)
+    lastSpBar := bar_index
+    lastPre   := sPre.get(nNew - 1)
+    lastPost  := sPost.get(nNew - 1)
+    lastZ     := sZs.get(nNew - 1)
+bool spike = nNew > 0
+bool major = spike and (spSizes.size() < 5 or maxSzBar >= majorMult * medPrior)
+if major
+    lastMajBar := bar_index
+
+// net edge of the whole generator in loaded history (chart-bar returns)
+var float sumRd = 0.0
+var float sumSq = 0.0
+var int   nBarsAll = 0
+float rdc = dir * math.log(close / close[1])
+
+if barstate.isconfirmed
+    prevC := pc
+    if newRd.size() > 0
+        for j = 0 to newRd.size() - 1
+            win.push(newRd.get(j))
+        while win.size() > robLen
+            win.shift()
+    nLtf += newRd.size()
+    if nNew > 0
+        for j = 0 to nNew - 1
+            float v = sSz.get(j)
+            spSizes.push(v)
+            sumSpike += v
+            nSpikes += 1
+        while spSizes.size() > 100
+            spSizes.shift()
+    if not na(rdc)
+        sumRd += rdc
+        sumSq += rdc * rdc
+        nBarsAll += 1
+
+// ───────────────────────────── TICK CALIBRATION (from spike frequency) ─────────────────────────────
+float pHatL  = nLtf > 0 ? nSpikes / float(nLtf) : 0.0
+float lamL   = pHatL < 0.95 ? -math.log(1.0 - pHatL) : 3.0
+bool  calReady = nSpikes >= 8 and nLtf > 200
+float secPerSpike = (calReady and lamL > 0) ? baseSec / lamL : na
+float tickImpl    = na(secPerSpike) ? na : secPerSpike / nIn
+float tickAuto    = na(tickImpl) ? 1.0 : (math.abs(math.log(tickImpl / 1.0)) <= math.abs(math.log(tickImpl / 2.0)) ? 1.0 : 2.0)
+bool  tickAutoMode = tickMode == "Auto (measured)"
+float tickSec     = tickAutoMode ? tickAuto : str.tonumber(tickMode)
+
+float pTick = 1.0 / nIn
+f_pT(float sec) => 1.0 - math.pow(1.0 - pTick, sec / tickSec)
+
+// ───────────────────────────── NOISE, CARRY, SPIKE SIZE ─────────────────────────────
+float sigS   = nz(sigW, 0.0000001) / math.sqrt(baseSec)                  // noise σ per √second (log)
+float muS    = dir * nz(winMed) / baseSec                                // carry per second, in PRICE direction (log)
+float sMean  = nSpikes > 0 ? sumSpike / nSpikes : 0.0                    // mean spike size (log, positive)
+float sMed   = spSizes.size() > 0 ? spSizes.median() : 0.0
+float sigN   = math.max(sigS * math.sqrt(barSec), 0.0000001)             // noise σ per CHART bar
+float carryBar = muS * barSec                                            // carry per chart bar
+
+int   nWin   = win.size()
+float seMed  = nWin >= 30 ? 1.2533 * nz(sigW) / math.sqrt(nWin) : na
+float carryT = (not na(seMed) and seMed > 0) ? nz(winMed) / seMed : na   // significance of the measured carry
+float t2Sec  = math.abs(muS) > 0 ? 4.0 * (sigS / muS) * (sigS / muS) : na // horizon at which |carry| = 2σ of the noise
+float volEst = nz(sigW) / math.sqrt(baseSec / yearSec) * 100.0
+float volRatio = volIn > 0 ? volEst / volIn : na
+
+// P(price higher after T seconds) under the mixture model: carry + noise + Poisson spikes
+f_pHigher(float T) =>
+    float lamT = T / tickSec * pTick
+    float sd   = math.max(sigS * math.sqrt(T), 0.0000001)
+    float mu   = muS * T
+    float s    = dir * sMean
+    float p    = 0.0
+    float w    = math.exp(-lamT)
+    for k = 0 to 5
+        p += w * f_ncdf((mu + k * s) / sd)
+        w := w * lamT / (k + 1)
+    p
+
+float pH5  = f_pHigher(300.0)
+float pH15 = f_pHigher(900.0)
+float pH30 = f_pHigher(1800.0)
+float pH60 = f_pHigher(3600.0)
+
+// ───────────────────────────── CLOCKS ─────────────────────────────
+int   nowTs      = barstate.isrealtime ? timenow : time_close
+float ticksSince = na(lastSpT) ? na : math.max(0.0, (nowTs - lastSpT) / 1000.0 / tickSec)
+float pQuiet     = na(ticksSince) ? na : math.pow(1.0 - pTick, ticksSince)
+bool  recentSp   = not na(ticksSince) and ticksSince <= 2.5 * nIn
+int   barsSinceMaj = na(lastMajBar) ? 9999 : bar_index - lastMajBar
+
+float uSince = na(ticksSince) ? 99.0 : ticksSince / nIn
+int   bkt    = uSince < 0.1 ? 0 : uSince < 0.5 ? 1 : uSince < 1.0 ? 2 : uSince < 2.0 ? 3 : 4
+
+// last-spike geometry
+float spSzPx = (not na(lastPre) and not na(lastPost)) ? lastPost - lastPre : na
+float retr   = (not na(spSzPx) and spSzPx != 0) ? (lastPost - close) / spSzPx : na
+
+// ───────────────────────────── MEMORYLESS TEST & NET EDGE ─────────────────────────────
+int   measBars = math.max(1, int(math.round(measMin * 60.0 / barSec)))
+var array<float> bTot = array.new<float>(5, 0.0)
+var array<float> bSp  = array.new<float>(5, 0.0)
+float spikeF = spike ? 1.0 : 0.0
+float spWin  = math.sum(spikeF, measBars)
+
+if barstate.isconfirmed and bar_index > measBars + 50
+    int bk = bkt[measBars]
+    bTot.set(bk, bTot.get(bk) + 1.0)
+    if spWin > 0
+        bSp.set(bk, bSp.get(bk) + 1.0)
+
+int   curB   = bkt
+float nB     = bTot.get(curB)
+float spMeas = nB > 0 ? bSp.get(curB) / nB : na
+float spTheo = f_pT(measBars * barSec)
+float nEff   = math.max(1.0, nB / measBars)
+float ciSp   = 1.96 * math.sqrt(math.max(spTheo * (1.0 - spTheo), 0.0001) / nEff)
+bool  spMatch = nEff >= 10 and not na(spMeas) and math.abs(spMeas - spTheo) <= ciSp
+
+float meanRd = nBarsAll > 0 ? sumRd / nBarsAll : 0.0
+float varRd  = nBarsAll > 1 ? math.max(sumSq / nBarsAll - meanRd * meanRd, 0.0) : 0.0
+float seRd   = nBarsAll > 1 ? math.sqrt(varRd / nBarsAll) : 1.0
+float tEV    = seRd > 0 ? meanRd / seRd : 0.0
+float ev1h   = dir * meanRd * (3600.0 / barSec)
+
+// ───────────────────────────── PLANNER ─────────────────────────────
+float holdSec    = holdMin * 60.0
+float pHoldHigh  = f_pHigher(holdSec)
+float pCarrySide = isBoom ? 1.0 - pHoldHigh : pHoldHigh        // wins if price ends on the carry side
+float pSpikeHold = f_pT(holdSec)
+float maxHoldMin = math.log(1.0 - riskBudget / 100.0) / math.log(1.0 - pTick) * tickSec / 60.0
+
+// ───────────────────────────── VISIBLE-RANGE SCAN (auto layout) ─────────────────────────────
+bool inView = time >= chart.left_visible_bar_time and time <= chart.right_visible_bar_time
+var array<float> vH = array.new<float>()
+var array<float> vL = array.new<float>()
+var float rHi = na
+var float rLo = na
+if inView and barstate.isconfirmed
+    vH.push(high)
+    vL.push(low)
+    rHi := na(rHi) ? high : math.max(rHi, high)
+    rLo := na(rLo) ? low : math.min(rLo, low)
+
+// ───────────────────────────── CHART ELEMENTS ─────────────────────────────
+// carry tube: regression channel, colour follows the slope (signal layer)
+float tMid   = ta.linreg(close, tubeLen, 0)
+float tRes   = ta.stdev(close - tMid, tubeLen)
+int   tl3    = math.max(2, int(tubeLen / 3))
+float slopeN = nz((tMid - tMid[tl3]) / (close * sigN * math.sqrt(tl3)))
+color tubeCol = color.from_gradient(math.max(-2.0, math.min(2.0, slopeN)), -2.0, 2.0, cBear, cBull)
+pTm = plot(showTube ? tMid : na, "Carry line", color=tubeCol, linewidth=2)
+pTu = plot(showTube ? tMid + tubeK * nz(tRes) : na, "Tube upper", color=color.new(tubeCol, 65), linewidth=1)
+pTl = plot(showTube ? tMid - tubeK * nz(tRes) : na, "Tube lower", color=color.new(tubeCol, 65), linewidth=1)
+fill(pTu, pTl, color=color.new(tubeCol, 90), title="Carry tube")
+
+bool mark = spike and markMode != "None" and (markMode == "All" or major)
+barcolor(colorCandles ? (mark ? cSp : (close >= open ? cUpC : cDnC)) : na)
+plotshape(mark ? (isBoom ? high : low) : na, "Spike", shape.diamond, location.absolute, color=cSp, size=size.small)
+
+alertcondition(spike, "Hybrid Sonar: SPIKE detected", "Hybrid Sonar: a spike just printed")
+alertcondition(major, "Hybrid Sonar: MAJOR spike detected", "Hybrid Sonar: a major spike just printed")
+
+// ───────────────────────────── FORWARD MAP (last bar only) ─────────────────────────────
+var array<polyline> pls    = array.new<polyline>()
+var array<line>     dLines = array.new<line>()
+var array<label>    dLbls  = array.new<label>()
+
+float tMaxBars = 3600.0 / barSec
+bool  coarse   = tMaxBars < 4.0
+
+if barstate.islast
+    while pls.size() > 0
+        polyline.delete(pls.pop())
+    while dLines.size() > 0
+        line.delete(dLines.pop())
+    while dLbls.size() > 0
+        label.delete(dLbls.pop())
+
+    // the one and only spike label: the latest spike
+    if showLast and not na(lastSpBar) and not na(lastPost)
+        string ago = na(ticksSince) ? "" : "  ·  " + f_dur(ticksSince * tickSec) + " ago"
+        float lblY = isBoom ? math.max(lastPre, lastPost) : math.min(lastPre, lastPost)
+        dLbls.push(label.new(lastSpBar, lblY, "SPIKE " + spikeArrow + " " + str.tostring(math.abs(lastPost / lastPre - 1) * 100, "0.00") + "%" + ago, style=isBoom ? label.style_label_down : label.style_label_up, color=cSp, textcolor=color.black, size=size.small))
+
+    // carry cone (noise-only fan around the carry path) + probability timeline
+    if showMap and not coarse
+        int nb = int(math.min(200.0, math.max(4.0, math.round(tMaxBars))))
+        pts2 = array.new<chart.point>()
+        pts1 = array.new<chart.point>()
+        for k = 0 to nb
+            float s = sigN * math.sqrt(k)
+            float c = carryBar * k
+            pts2.push(chart.point.from_index(bar_index + k, close * math.exp(c + 2.0 * s)))
+            pts1.push(chart.point.from_index(bar_index + k, close * math.exp(c + 1.0 * s)))
+        for k = nb to 0
+            float s = sigN * math.sqrt(k)
+            float c = carryBar * k
+            pts2.push(chart.point.from_index(bar_index + k, close * math.exp(c - 2.0 * s)))
+            pts1.push(chart.point.from_index(bar_index + k, close * math.exp(c - 1.0 * s)))
+        pls.push(polyline.new(pts2, closed=true, line_color=color.new(cAcc, 78), fill_color=color.new(cAcc, 96), line_width=1))
+        pls.push(polyline.new(pts1, closed=true, line_color=color.new(cAcc, 55), fill_color=color.new(cAcc, 92), line_width=1))
+        dLines.push(line.new(bar_index, close, bar_index + nb, close * math.exp(carryBar * nb), color=cCarry, style=line.style_dashed, width=2))
+        dLines.push(line.new(bar_index, close, bar_index + nb, close, color=color.new(cTxt, 70), style=line.style_dotted, width=1))
+
+        array<float>  Ts = array.from(300.0, 900.0, 1800.0, 3600.0)
+        array<string> Tn = array.from("5m", "15m", "30m", "60m")
+        for i = 0 to 3
+            float Ti = Ts.get(i)
+            float pi = f_pHigher(Ti)
+            int   xi = bar_index + int(math.max(1.0, math.round(Ti / barSec)))
+            color pc2 = pi < 0.47 ? cBear : pi > 0.53 ? cBull : cAcc
+            dLbls.push(label.new(xi, close, Tn.get(i) + " · " + str.tostring(pi * 100, "0") + "% higher", style=(i % 2 == 0) ? label.style_label_up : label.style_label_down, color=color.new(cPanel, 15), textcolor=pc2, size=size.small))
+
+// ───────────────────────────── WATERMARK ─────────────────────────────
+var table wm = table.new(position.middle_center, 1, 1)
+if barstate.islast
+    if showWater
+        table.cell(wm, 0, 0, (isBoom ? "VOL▲BOOM " : "VOL▼CRASH ") + str.tostring(nIn, "0"), text_color=color.new(cBull, 90), text_size=size.huge, bgcolor=color.new(color.black, 100))
+    else
+        table.clear(wm, 0, 0, 0, 0)
+
+// ───────────────────────────── DASHBOARD (4 anchor tables, only one is filled) ─────────────────────────────
+var table tTL = table.new(position.top_left, 2, 15, border_width=1, border_color=color.new(cBull, 80))
+var table tTR = table.new(position.top_right, 2, 15, border_width=1, border_color=color.new(cBull, 80))
+var table tBL = table.new(position.bottom_left, 2, 15, border_width=1, border_color=color.new(cBull, 80))
+var table tBR = table.new(position.bottom_right, 2, 15, border_width=1, border_color=color.new(cBull, 80))
+
+f_row(table t, int r0, string k, string v, color vCol) =>
+    table.cell(t, 0, r0, k, text_color=color.new(cTxt, 30), text_size=txtSz, text_halign=text.align_left, bgcolor=color.new(cPanel, 6))
+    table.cell(t, 1, r0, v, text_color=vCol, text_size=txtSz, text_halign=text.align_right, bgcolor=color.new(cPanel, 6))
+
+f_fill(table t) =>
+    table.cell(t, 0, 0, "◉ VOL OVER " + (isBoom ? "BOOM " : "CRASH ") + str.tostring(nIn, "0") + (autoOK ? " (auto)" : "") + "  ·  HYBRID SONAR", text_color=cTxt, text_size=txtSz, text_halign=text.align_left, bgcolor=color.new(cBull, 62))
+    table.merge_cells(t, 0, 0, 1, 0)
+
+    string clk = na(ticksSince) ? "waiting for spike data…" : "≈ " + str.tostring(ticksSince, "0") + " ticks (" + f_dur(ticksSince * tickSec) + ") · " + (na(pQuiet) ? "" : str.tostring(pQuiet * 100, "0") + "% of gaps are this long")
+    f_row(t, 1, "Spike clock", clk, (not na(pQuiet) and pQuiet < 0.05) ? cBad : cTxt)
+
+    f_row(t, 2, "P(spike) next 5 / 15 / 60 min", f_pct(f_pT(300.0)) + " / " + f_pct(f_pT(900.0)) + " / " + f_pct(f_pT(3600.0)), cTxt)
+
+    string cvTxt = carryArrow + " " + str.tostring(math.abs(muS) * 3600.0 * 100, "0.00") + "%/h vs noise ±" + str.tostring(sigS * 60.0 * 100, "0.00") + "%/h · 2σ-visible after " + f_dur(t2Sec)
+    f_row(t, 3, "Carry vs noise", cvTxt, (not na(t2Sec) and t2Sec > 21600.0) ? cBad : cCarry)
+
+    f_row(t, 4, "P(higher) 5 / 15 / 30 / 60 min", f_pct(pH5) + " / " + f_pct(pH15) + " / " + f_pct(pH30) + " / " + f_pct(pH60) + "  (model)", pH15 < 0.47 ? cBear : pH15 > 0.53 ? cBull : cTxt)
+
+    bool carrySig = not na(carryT) and math.abs(carryT) >= 2.0
+    string lkTxt = not carrySig ? "◆ UNCLEAR · carry not yet measurable (t " + (na(carryT) ? "—" : f_sg(carryT)) + ")" : pH15 < 0.47 ? "▼ BEAR drift · 15m higher only " + f_pct(pH15) : pH15 > 0.53 ? "▲ BULL drift · 15m higher " + f_pct(pH15) : "◆ NEUTRAL · carry cancels spikes"
+    f_row(t, 5, "Likeliest", lkTxt, not carrySig ? color.new(cTxt, 35) : pH15 < 0.47 ? cBear : pH15 > 0.53 ? cBull : cTxt)
+
+    f_row(t, 6, "Hold " + str.tostring(holdMin, "0.0") + " min", carryArrow + " carry side wins " + f_pct(pCarrySide) + " · " + spikeArrow + " " + f_pct(1.0 - pCarrySide) + " · spike risk " + f_pct(pSpikeHold) + " (max " + f_dur(maxHoldMin * 60.0) + " @" + str.tostring(riskBudget, "0") + "%)", pCarrySide >= 0.5 ? cOK : cBad)
+
+    string lsTxt = na(lastSpT) ? "none yet" : spikeArrow + " " + str.tostring(math.abs(lastPost / lastPre - 1) * 100, "0.00") + "% · " + str.tostring(lastZ, "0.0") + "σ · " + (recentSp ? (na(retr) ? "—" : str.tostring(retr * 100, "0") + "% retraced") : f_dur(ticksSince * tickSec) + " ago")
+    f_row(t, 7, "Last spike", lsTxt, cSp)
+
+    f_row(t, 8, "Carry measured", na(carryT) ? "collecting…" : "t = " + f_sg(carryT) + (math.abs(carryT) >= 2.0 ? "  ✓ significant" : "  ≈ buried in noise"), na(carryT) ? color.new(cTxt, 40) : math.abs(carryT) >= 2.0 ? cOK : color.new(cTxt, 30))
+
+    f_row(t, 9, "Net edge in history", f_sg(ev1h * 100) + "% / h · t=" + f_sg(tEV) + (math.abs(tEV) < 2.0 ? "  ≈ fair game" : "  ⚠ drift?"), math.abs(tEV) < 2.0 ? color.new(cTxt, 15) : cBad)
+
+    string mTxt = (na(spMeas) or nEff < 3) ? "collecting history…" : "spike " + f_pct(spMeas) + " vs " + f_pct(spTheo) + " theory" + (spMatch ? "  ✓ memoryless" : "  ≈")
+    f_row(t, 10, "Measured · next " + f_dur(measBars * barSec), mTxt, spMatch ? cOK : color.new(cTxt, 30))
+
+    bool rateOk = calReady and not na(tickImpl)
+    bool volOk  = not na(volRatio) and volRatio > 0.8 and volRatio < 1.25
+    string cal = not calReady ? "collecting… (" + str.tostring(nSpikes) + " spikes)" : "✓ 1 spike / " + f_dur(secPerSpike) + " → tick ≈ " + str.tostring(tickSec, "0") + " s · " + (volOk ? "✓" : "⚠") + " σ " + str.tostring(volEst, "0") + "% vs " + str.tostring(volIn, "0") + "%"
+    f_row(t, 11, "Calibration", cal, not calReady ? color.new(cTxt, 40) : volOk ? cOK : cBad)
+
+    f_row(t, 12, "Detection", (useLtf ? ltfIn + "m inside " + timeframe.period : "chart bars") + (coarse ? "  ⚠ TF too coarse for the timeline" : "") + "  ·  spikes are memoryless", coarse ? cBad : color.new(cTxt, 50))
+
+    f_row(t, 13, "Reality check", "model estimate, not a promise: noise can beat carry", color.new(cTxt, 50))
+
+    table.cell(t, 0, 14, " ", text_size=size.small, bgcolor=cNone)
+    table.cell(t, 1, 14, " ", text_size=size.small, bgcolor=cNone)
+
+f_show(table t, bool on) =>
+    if on
+        f_fill(t)
+    else
+        table.clear(t, 0, 0, 1, 14)
+
+if barstate.islast
+    string chosen = dashPos
+    if dashPos == "Auto"
+        chosen := "Bottom left"
+        int nV = array.size(vH)
+        if nV >= 5 and not na(rHi) and not na(rLo) and rHi > rLo
+            float rng    = rHi - rLo
+            float topLim = rHi - rng * dashH / 100.0
+            float botLim = rLo + rng * dashH / 100.0
+            int wN = math.max(1, int(math.round(nV * dashW / 100.0)))
+            int cTL = 0
+            int cTR = 0
+            int cBL = 0
+            int cBR = 0
+            for i = 0 to nV - 1
+                float hh = vH.get(i)
+                float ll = vL.get(i)
+                bool inL2 = i < wN
+                bool inR2 = i >= nV - wN
+                if hh >= topLim
+                    if inL2
+                        cTL += 1
+                    if inR2
+                        cTR += 1
+                if ll <= botLim
+                    if inL2
+                        cBL += 1
+                    if inR2
+                        cBR += 1
+            int pen = (showMap and not coarse) ? int(wN * 0.5) : 0     // the timeline lives on the right
+            cTR += pen
+            cBR += pen
+            int best = cBL
+            if cTR < best
+                best := cTR
+                chosen := "Top right"
+            if cBR < best
+                best := cBR
+                chosen := "Bottom right"
+            if autoTL and cTL < best
+                best := cTL
+                chosen := "Top left"
+    f_show(tTL, showDash and chosen == "Top left")
+    f_show(tTR, showDash and chosen == "Top right")
+    f_show(tBL, showDash and chosen == "Bottom left")
+    f_show(tBR, showDash and chosen == "Bottom right")

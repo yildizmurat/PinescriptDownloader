@@ -1,0 +1,293 @@
+// This source code is subject to the terms of the Mozilla Public License 2.0
+// © PhenLabs
+//@version=6
+//
+// Volume Acceptance Bands [PhenLabs]
+// v1.0
+//
+// Core concept:
+//   Detects statistically anomalous volume clusters (z-score spikes) and uses
+//   the price range captured during each active cluster to define an "acceptance
+//   zone". Three exclusive market states are classified on every confirmed bar:
+//
+//   ACCEPTANCE  – price is inside the cluster-defined band
+//   EXPANSION   – price closes (or wicks) beyond the band with confirming volume
+//   MEAN_REVERT – price breaches a band but closes back inside (failed breakout)
+//
+// Anti-repaint: every state assignment and signal fires inside barstate.isconfirmed.
+
+//#region ── Indicator Declaration ──────────────────────────────────────────────
+indicator(
+     title     = "Volume Acceptance Bands [PhenLabs]",
+     shorttitle = "VAB",
+     overlay   = true,
+     max_labels_count = 500,
+     max_lines_count  = 50)
+//#endregion
+
+// Label object cap — prevents unbounded chart object growth
+var label[] _label_pool = array.new<label>()
+var int MAX_LABELS = 100
+
+//#region ── Inputs ─────────────────────────────────────────────────────────────
+
+// ── Volume cluster detection
+var string GRP_CLUSTER = "Volume Cluster Detection"
+vol_lookback   = input.int   (20,    "Volume Lookback",        minval=5,   maxval=200,
+     group=GRP_CLUSTER,
+     tooltip="Number of bars used to compute the rolling volume mean and standard deviation for z-score calculation.")
+z_thresh       = input.float (2.5,   "Z-Score Threshold",      minval=0.5, maxval=6.0, step=0.1,
+     group=GRP_CLUSTER,
+     tooltip="Volume z-score required to classify a bar as an anomalous spike. Higher values = rarer, stronger clusters. Default 2.5 targets the top ~1% of volume bars.")
+min_cluster_bars = input.int (3,     "Min Cluster Duration (bars)", minval=1, maxval=20,
+     group=GRP_CLUSTER,
+     tooltip="Minimum consecutive spike bars needed to lock in an acceptance range. Higher values = rarer, more significant zones.")
+
+// ── Breakout confirmation
+var string GRP_BREAK = "Breakout Confirmation"
+breakout_on_close = input.bool(true, "Require Close Beyond Band",
+     group=GRP_BREAK,
+     tooltip="ON = breakout only triggers on a bar close beyond the band (no wick traps). OFF = a wick beyond the band is sufficient.")
+vol_confirm    = input.bool (true,  "Require Volume Confirmation for Expansion",
+     group=GRP_BREAK,
+     tooltip="When enabled, an Expansion signal also requires the breakout bar's volume z-score to be above the threshold.")
+cqs_min_signal = input.float(0.8,   "Min CQS to Enable Signals", minval=0.0, maxval=5.0, step=0.1,
+     group=GRP_BREAK,
+     tooltip="Cluster Quality Score threshold. Expansion and Mean-Revert signals are suppressed unless the current acceptance zone's CQS meets this minimum. Set to 0 to disable. Raises signal quality by filtering weak clusters.")
+signal_cooldown = input.int (5,    "Signal Cooldown (bars)",    minval=0,   maxval=50,
+     group=GRP_BREAK,
+     tooltip="Minimum bars between any two Expansion or Mean-Revert signals. Prevents consecutive-bar spam on the same move. Set to 0 to disable.")
+
+// ── Display
+var string GRP_DISPLAY = "Display"
+show_bg        = input.bool (true,  "Background Shading",
+     group=GRP_DISPLAY,
+     tooltip="Shade the chart background according to the current market state.")
+show_quality   = input.bool (true,  "Show Cluster Quality Score",
+     group=GRP_DISPLAY,
+     tooltip="Display the Cluster Quality Score (volume z-score × wick rejection ratio) as a label when a new cluster locks in.")
+show_signals   = input.bool (true,  "Show Expansion / Mean-Revert Signals",
+     group=GRP_DISPLAY,
+     tooltip="Plot triangle markers on Expansion and Mean-Revert bars.")
+
+// ── Colors
+var string GRP_COLORS = "Colors"
+col_accept     = input.color(color.new(color.gray,  85), "Acceptance Background",  group=GRP_COLORS)
+col_expand     = input.color(color.new(color.teal,  80), "Expansion Background",   group=GRP_COLORS)
+col_revert     = input.color(color.new(color.red,   82), "Mean-Revert Background", group=GRP_COLORS)
+col_band_up    = input.color(color.new(color.teal,  20), "Upper Band",             group=GRP_COLORS)
+col_band_dn    = input.color(color.new(color.red,   20), "Lower Band",             group=GRP_COLORS)
+col_fill       = input.color(color.new(color.gray,  88), "Band Fill",              group=GRP_COLORS)
+col_sig_expand = input.color(color.teal,                 "Expansion Signal",       group=GRP_COLORS)
+col_sig_revert = input.color(color.red,                  "Mean-Revert Signal",     group=GRP_COLORS)
+//#endregion
+
+//#region ── Volume Z-Score ─────────────────────────────────────────────────────
+// Compute a rolling z-score for the current bar's volume.
+// Uses ta.sma / ta.stdev over vol_lookback bars.
+
+vol_mean   = ta.sma  (volume, vol_lookback)
+vol_stdev  = ta.stdev(volume, vol_lookback)
+
+// Guard against zero stdev (flat volume environments)
+vol_zscore = vol_stdev > 0 ? (volume - vol_mean) / vol_stdev : 0.0
+
+// True when this bar's volume qualifies as an anomalous spike
+is_spike = vol_zscore >= z_thresh
+//#endregion
+
+//#region ── Cluster Tracker ────────────────────────────────────────────────────
+// Track consecutive spike bars.
+// When a cluster reaches min_cluster_bars the acceptance range is locked in.
+// The range continues to expand (wider high/low) while the cluster remains active.
+// A non-spike bar ends the cluster.
+
+var int   cluster_count  = 0      // consecutive spike bars in the current cluster
+var float cluster_hi     = na     // highest high seen during the active cluster
+var float cluster_lo     = na     // lowest  low  seen during the active cluster
+var bool  cluster_active = false  // true once cluster has met min_cluster_bars
+
+// Persistent acceptance bands (survive after the cluster ends)
+var float accept_hi = na
+var float accept_lo = na
+
+// Reset cluster on non-spike bars
+if not is_spike
+    cluster_count  := 0
+    cluster_active := false
+    cluster_hi     := na
+    cluster_lo     := na
+
+// Accumulate on spike bars
+if is_spike
+    cluster_count := cluster_count + 1
+
+    // Initialise or expand the cluster price range
+    cluster_hi := na(cluster_hi) ? high : math.max(cluster_hi, high)
+    cluster_lo := na(cluster_lo) ? low  : math.min(cluster_lo, low)
+
+    // Lock the acceptance range once the minimum cluster duration is met
+    if cluster_count >= min_cluster_bars
+        cluster_active := true
+        accept_hi      := cluster_hi
+        accept_lo      := cluster_lo
+//#endregion
+
+//#region ── Cluster Quality Score ──────────────────────────────────────────────
+// Cluster Quality Score = volume z-score × wick rejection ratio
+// Wick rejection ratio = (close proximity to opposite extreme) / total range
+//   A bar that closes near its own extreme after spiking volume scores higher.
+//
+// Score is calculated the moment a new cluster locks in (cluster_count == min_cluster_bars).
+
+bar_range      = high - low
+// Upper wick rejection: close near the high (bullish close inside spike bar)
+wick_rej_bull  = bar_range > 0 ? (close - low)  / bar_range : 0.5
+// Lower wick rejection: close near the low (bearish close inside spike bar)
+wick_rej_bear  = bar_range > 0 ? (high - close) / bar_range : 0.5
+// Take the stronger of the two directions
+wick_rej_ratio = math.max(wick_rej_bull, wick_rej_bear)
+
+quality_score  = vol_zscore * wick_rej_ratio
+
+// Flag the exact bar where the cluster qualifies
+new_cluster_lock = cluster_count == min_cluster_bars and is_spike
+
+// Track the CQS of the most recently locked cluster so the signal gate
+// can reference it on every subsequent bar (not just the lock bar).
+var float locked_cqs = 0.0
+if new_cluster_lock
+    locked_cqs := quality_score
+//#endregion
+
+//#region ── State Machine ──────────────────────────────────────────────────────
+// All state assignments are gated on barstate.isconfirmed to prevent repainting.
+// States are mutually exclusive; evaluated in priority order:
+//   1. Expansion  (price escapes the band, optional volume confirmation)
+//   2. Mean-Revert (price touched outside but closed back in)
+//   3. Acceptance  (price is fully inside the band)
+
+var int STATE_ACCEPT = 0
+var int STATE_EXPAND = 1
+var int STATE_REVERT = 2
+
+var int market_state  = STATE_ACCEPT
+var int bars_since_sig = 999  // bars elapsed since last Expansion or Mean-Revert signal
+
+// Increment cooldown counter every bar; reset to 0 when a signal fires
+bars_since_sig := bars_since_sig + 1
+
+// Only classify when we have a valid acceptance range
+has_range = not na(accept_hi) and not na(accept_lo)
+
+// Quality gate: signals only fire when the current zone's CQS meets the minimum
+cqs_ok        = locked_cqs >= cqs_min_signal
+// Cooldown gate: suppress signals until enough bars have elapsed
+cooldown_ok   = bars_since_sig >= signal_cooldown
+
+// Determine whether price has crossed beyond the band
+// "breakout_on_close" toggle: use close vs wick
+price_ref_hi = breakout_on_close ? close : high   // reference for upside breakout
+price_ref_lo = breakout_on_close ? close : low    // reference for downside breakout
+
+above_band = price_ref_hi > accept_hi
+below_band = price_ref_lo < accept_lo
+
+// Volume confirmation for Expansion: the breakout bar must also be a spike
+vol_ok_for_expand = vol_confirm ? is_spike : true
+
+// Mean-Revert: a wick that went outside but closed back inside
+// (regardless of vol_confirm — failed breakouts need no volume gate)
+wick_above_closed_in = high > accept_hi and close <= accept_hi
+wick_below_closed_in = low  < accept_lo and close >= accept_lo
+
+if barstate.isconfirmed and has_range
+    if (above_band or below_band) and vol_ok_for_expand and cqs_ok and cooldown_ok
+        market_state   := STATE_EXPAND
+        bars_since_sig := 0
+    else if (wick_above_closed_in or wick_below_closed_in) and cqs_ok and cooldown_ok
+        market_state   := STATE_REVERT
+        bars_since_sig := 0
+    else
+        market_state := STATE_ACCEPT
+//#endregion
+
+//#region ── Plotting ───────────────────────────────────────────────────────────
+
+// ── Acceptance bands
+p_upper = plot(has_range ? accept_hi : na, "Upper Band",
+     color=col_band_up, linewidth=2, style=plot.style_line)
+p_lower = plot(has_range ? accept_lo : na, "Lower Band",
+     color=col_band_dn, linewidth=2, style=plot.style_line)
+
+// Filled channel between the two bands
+fill(p_upper, p_lower, color=has_range ? col_fill : na, title="Band Fill")
+
+// ── Background shading per market state
+bg_color = switch market_state
+    STATE_EXPAND => col_expand
+    STATE_REVERT => col_revert
+    =>              col_accept
+
+bgcolor(show_bg ? bg_color : na, title="State Background")
+
+// ── Signal markers on Expansion and Mean-Revert bars
+// plotshape must live at global scope — pass pre-computed boolean series as the condition.
+is_expand_up   = show_signals and barstate.isconfirmed and market_state == STATE_EXPAND and close > accept_hi
+is_expand_dn   = show_signals and barstate.isconfirmed and market_state == STATE_EXPAND and close <= accept_hi
+is_revert_abv  = show_signals and barstate.isconfirmed and market_state == STATE_REVERT and wick_above_closed_in
+is_revert_blw  = show_signals and barstate.isconfirmed and market_state == STATE_REVERT and wick_below_closed_in
+
+// Upside expansion: triangle below the bar
+plotshape(is_expand_up,  title="Expansion Up",
+     style=shape.triangleup,   location=location.belowbar,
+     color=col_sig_expand, size=size.small)
+
+// Downside expansion: triangle above the bar
+plotshape(is_expand_dn,  title="Expansion Down",
+     style=shape.triangledown, location=location.abovebar,
+     color=col_sig_expand, size=size.small)
+
+// Rejection from above: triangle above the bar
+plotshape(is_revert_abv, title="Revert From Above",
+     style=shape.triangledown, location=location.abovebar,
+     color=col_sig_revert, size=size.small)
+
+// Rejection from below: triangle below the bar
+plotshape(is_revert_blw, title="Revert From Below",
+     style=shape.triangleup,   location=location.belowbar,
+     color=col_sig_revert, size=size.small)
+
+// ── Cluster Quality Score label (fires once when cluster locks in)
+if show_quality and new_cluster_lock and barstate.isconfirmed
+    score_str = "★ CQS: " + str.tostring(quality_score, "#.##")
+    lbl = label.new(
+         x      = bar_index,
+         y      = accept_hi,
+         text   = score_str,
+         color  = color.new(color.orange, 15),
+         textcolor = color.white,
+         style  = label.style_label_down,
+         size   = size.small)
+    array.push(_label_pool, lbl)
+    // Prune oldest labels once the pool exceeds the cap
+    if array.size(_label_pool) > MAX_LABELS
+        label.delete(array.shift(_label_pool))
+//#endregion
+
+//#region ── Alerts ─────────────────────────────────────────────────────────────
+alertcondition(
+     barstate.isconfirmed and market_state == STATE_EXPAND,
+     title   = "VAB — Expansion Breakout",
+     message = "Volume Acceptance Bands: Expansion breakout confirmed on {{ticker}} {{interval}}")
+
+alertcondition(
+     barstate.isconfirmed and market_state == STATE_REVERT,
+     title   = "VAB — Mean-Revert Rejection",
+     message = "Volume Acceptance Bands: Mean-revert rejection confirmed on {{ticker}} {{interval}}")
+
+alertcondition(
+     barstate.isconfirmed and new_cluster_lock,
+     title   = "VAB — New Cluster Locked",
+     message = "Volume Acceptance Bands: New acceptance zone locked on {{ticker}} {{interval}}")
+//#endregion

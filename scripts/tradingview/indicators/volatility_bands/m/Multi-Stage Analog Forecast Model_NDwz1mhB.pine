@@ -1,0 +1,753 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © federalTacos5392b
+
+//@version=6
+indicator("Multi-Stage Analog Forecast Model", overlay = true, max_bars_back = 3000, max_polylines_count = 100)
+
+// --- Constants ---
+color BULL_COLOR = #089981
+color BEAR_COLOR = #f23645
+color NEUT_COLOR = #5b9cf6
+
+// --- Inputs ---
+string benchmarkTicker = input.symbol("SPY", "Benchmark Ticker", tooltip = "Used for Relative Strength calculations.")
+int segLen             = input.int(14, "Segment Length", minval = 5, group = "Model Settings", tooltip = "Number of bars in the pattern to match.")
+int forecastH          = input.int(10, "Forecast Horizon", minval = 1, group = "Model Settings", tooltip = "Number of bars to project into the future.")
+int maxLookback        = input.int(1000, "Max Lookback Segments", minval = 100, maxval = 3000, group = "Model Settings")
+bool holdForecast      = input.bool(true, "Hold Forecast Until Horizon Ends", group = "Model Settings", tooltip = "When enabled, forecast stays fixed for the full forecast horizon before recalculating.")
+
+// Stage Filter Thresholds
+int topShapeN          = input.int(100, "Top Shape N", group = "Filtering")
+int topStatN           = input.int(50, "Top Stat N", group = "Filtering")
+int topApdN            = input.int(30, "Top APD N", group = "Filtering")
+int topCosN            = input.int(10, "Top Cosine N", group = "Filtering")
+int finalN             = input.int(6, "Final Analogs (N)", minval = 2, group = "Filtering")
+
+// Composite score weights (used ONLY for final analog ranking / selection)
+float wShape           = input.float(0.35, "Shape Weight", minval = 0, maxval = 1, group = "Weights")
+float wStat            = input.float(0.25, "Stat Weight", minval = 0, maxval = 1, group = "Weights")
+float wCtx             = input.float(0.25, "Context Weight", minval = 0, maxval = 1, group = "Weights")
+float wCos             = input.float(0.15, "Cosine Weight", minval = 0, maxval = 1, group = "Weights")
+
+// Forecast weighting after analogs are frozen
+string weightMode      = input.string("Adaptive Focus Softmax", "Forecast Weighting Mode",
+     options = ["Composite Linear", "Composite Softmax", "Adaptive Focus Softmax"], group = "Weights")
+
+string focusMetric     = input.string("Range", "Adaptive Focus Metric",
+     options = ["CV", "Range"], group = "Weights")
+
+float softmaxLambda    =  2 * math.log(finalN) + 1
+ 
+// --- Types ---
+type AnalogCandidate
+    int   endIdx
+    float dist   = 0.0
+    float rho    = 0.0
+    float apd    = 0.0
+    float cosSim = 0.0
+    float score  = 0.0
+
+// --- Utilities ---
+method rank(float[] src) =>
+    int size = src.size()
+    float[] sortedArr = src.copy()
+    sortedArr.sort()
+    float[] ranks = array.new<float>(size)
+    for i = 0 to size - 1
+        float val = src.get(i)
+        int firstIdx = sortedArr.indexof(val)
+        int lastIdx = sortedArr.lastindexof(val)
+        ranks.set(i, (firstIdx + lastIdx) / 2.0 + 1.0)
+    ranks
+
+corrArrays(float[] x, float[] y) =>
+    int n = x.size()
+    float sumX = 0.0
+    float sumY = 0.0
+    float sumXY = 0.0
+    float sumX2 = 0.0
+    float sumY2 = 0.0
+    for i = 0 to n - 1
+        float xi = x.get(i)
+        float yi = y.get(i)
+        sumX += xi
+        sumY += yi
+        sumXY += xi * yi
+        sumX2 += xi * xi
+        sumY2 += yi * yi
+    float num = n * sumXY - sumX * sumY
+    float den = math.sqrt((n * sumX2 - sumX * sumX) * (n * sumY2 - sumY * sumY))
+    den == 0 ? 0.0 : num / den
+
+spearmanCorr(float[] x, float[] y) =>
+    float res = 0.0
+    if x.size() >= 2
+        float[] rx = x.rank()
+        float[] ry = y.rank()
+        res := corrArrays(rx, ry)
+    res
+
+symmetricPctDiff(float a, float b) =>
+    float eps = 1e-6
+    float denom = math.max(math.abs(a), math.max(math.abs(b), eps))
+    math.abs(a - b) / denom
+
+minMaxNorm(float[] src) =>
+    float mn = src.min()
+    float mx = src.max()
+    float valRange = math.max(1e-9, mx - mn)
+    float[] res = array.new<float>(0)
+    for val in src
+        res.push((val - mn) / valRange)
+    res
+
+normalizeWeights4(float a, float b, float c, float d) =>
+    float n1 = na
+    float n2 = na
+    float n3 = na
+    float n4 = na
+    float s = a + b + c + d
+    if s <= 0
+        n1 := 0.25
+        n2 := 0.25
+        n3 := 0.25
+        n4 := 0.25
+    else
+        n1 := a / s
+        n2 := b / s
+        n3 := c / s
+        n4 := d / s
+    [n1, n2, n3, n4]
+
+// Stable descending sort: score first, then earlier endIdx as deterministic tie-breaker
+sortCandidatesByScoreDesc(AnalogCandidate[] arr) =>
+    int n = array.size(arr)
+    if n > 1
+        for i = 0 to n - 2
+            int best = i
+            for j = i + 1 to n - 1
+                AnalogCandidate cj = array.get(arr, j)
+                AnalogCandidate cb = array.get(arr, best)
+                bool better = cj.score > cb.score or (cj.score == cb.score and cj.endIdx < cb.endIdx)
+                if better
+                    best := j
+            if best != i
+                AnalogCandidate tmpI = array.get(arr, i)
+                AnalogCandidate tmpB = array.get(arr, best)
+                array.set(arr, i, tmpB)
+                array.set(arr, best, tmpI)
+
+avgArray(float[] arr) =>
+    int n = array.size(arr)
+    float s = 0.0
+    if n > 0
+        for i = 0 to n - 1
+            s += array.get(arr, i)
+    n > 0 ? s / n : na
+
+stdevArray(float[] arr) =>
+    int n = array.size(arr)
+    float m = avgArray(arr)
+    float s2 = 0.0
+    if n > 0 and not na(m)
+        for i = 0 to n - 1
+            float v = array.get(arr, i)
+            s2 += math.pow(v - m, 2)
+    n > 0 ? math.sqrt(s2 / n) : na
+
+rangeArray(float[] arr) =>
+    int n = array.size(arr)
+    n > 0 ? array.max(arr) - array.min(arr) : 0.0
+
+cvArray(float[] arr) =>
+    float mu = avgArray(arr)
+    float sd = stdevArray(arr)
+    math.abs(mu) > 1e-9 ? sd / math.abs(mu) : 0.0
+
+softmaxWeights(float[] src, float lambda) =>
+    int n = array.size(src)
+    float[] w = array.new<float>(n, 0.0)
+    if n > 0
+        float mx = array.max(src)
+        float s = 0.0
+        for i = 0 to n - 1
+            float e = math.exp(lambda * (array.get(src, i) - mx))
+            array.set(w, i, e)
+            s += e
+        if s > 0
+            for i = 0 to n - 1
+                array.set(w, i, array.get(w, i) / s)
+        else
+            for i = 0 to n - 1
+                array.set(w, i, 1.0 / n)
+    w
+
+// --- STAGE 4 HELPERS: COSINE SIMILARITY (SEGMENT-LOCKED FLOW) ---
+f_get_flow(src, len) =>
+    float _sum_change = 0.0
+    for i = 0 to len - 1
+        _sum_change += (src[i] - src[i + 1])
+    _sum_change / len
+
+f_zscore(val, lookback) =>
+    float _m = ta.sma(val, lookback)
+    float _s = ta.stdev(val, lookback)
+    _s == 0 or na(_s) ? 0.0 : (val - _m) / _s
+
+f_cosine(a1, a2, a3, a4, a5, b1, b2, b3, b4, b5) =>
+    float dot = a1 * b1 + a2 * b2 + a3 * b3 + a4 * b4 + a5 * b5
+    float na_ = math.sqrt(a1 * a1 + a2 * a2 + a3 * a3 + a4 * a4 + a5 * a5)
+    float nb_ = math.sqrt(b1 * b1 + b2 * b2 + b3 * b3 + b4 * b4 + b5 * b5)
+    na_ == 0 or nb_ == 0 ? 0.0 : dot / (na_ * nb_)
+
+// --- Core Indicators & Features ---
+float stockHl2 = hl2
+float c = close
+
+[bHigh, bLow, _, bAtr14] = request.security(
+     benchmarkTicker,
+     timeframe.period,
+     [high, low, close, ta.atr(14)],
+     ignore_invalid_symbol = true)
+
+float benchHl2 = (nz(bHigh) + nz(bLow)) / 2.0
+
+float ema14    = ta.ema(stockHl2, 14)
+float ema21    = ta.ema(stockHl2, 21)
+float ema50    = ta.ema(stockHl2, 50)
+float ema200   = ta.ema(stockHl2, 200)
+
+float atr14    = ta.atr(14)
+float atr55    = ta.atr(55)
+float rsi14    = ta.rsi(stockHl2, 14)
+float volSma55 = ta.sma(volume, 55)
+
+float meanZ    = ta.sma(stockHl2, 14)[1]
+float stdZ     = ta.stdev(stockHl2, 14)[1]
+float zScore   = (stockHl2 - meanZ) / math.max(1e-6, stdZ)
+
+float benchEma14 = ta.ema(benchHl2, 14)
+float aStock     = (ema14 - ema14[14]) / math.max(1e-6, atr14)
+float aBench     = (benchEma14 - benchEma14[14]) / math.max(1e-6, nz(bAtr14, 1e-6))
+
+float sStock     = (aStock - ta.lowest(aStock, 252)) / math.max(1e-6, ta.highest(aStock, 252) - ta.lowest(aStock, 252))
+float sBench     = (aBench - ta.lowest(aBench, 252)) / math.max(1e-6, ta.highest(aBench, 252) - ta.lowest(aBench, 252))
+float relStr     = sStock - sBench
+
+float volRegime        = atr14 / math.max(1e-6, atr55)
+float volPart          = volume / math.max(1e-6, volSma55)
+float trendStretch     = (ema14 - stockHl2) / math.max(1e-6, atr14)
+float trendMove        = (ema14 - ema14[segLen]) / math.max(1e-6, atr14)
+float ema200_50_spread = (ema200 - ema50) / math.max(1e-6, atr14)
+float ema50_21_spread  = (ema50 - ema21) / math.max(1e-6, atr14)
+
+// --- Stage 4 feature series ---
+// Candle-based buying pressure
+float buyWeight = (high != low) ? (close - low) / (high - low) : 0.5
+
+// Signed pressure volume per bar
+float signedVol = volume * (2.0 * buyWeight - 1.0)
+
+// Segment-local sentiment (sum of signed volume inside the segment)
+float sentBase = 0.0
+for i = 0 to segLen - 1
+    sentBase += signedVol[i]
+
+// Other cosine features
+float volatBase  = ta.atr(14)
+float noiseBase  = ta.stdev(ta.tr, 14)
+float structBase = (ta.ema(hl2, 13) - ta.ema(hl2, 34)) / math.max(ta.atr(14), 1e-6)
+float momBase    = ta.rsi(c, 14)
+
+// Segment flow
+float flowSent   = f_get_flow(sentBase, segLen)
+float flowVolat  = f_get_flow(volatBase, segLen)
+float flowNoise  = f_get_flow(noiseBase, segLen)
+float flowStruct = f_get_flow(structBase, segLen)
+float flowMom    = f_get_flow(momBase, segLen)
+
+// Z-score normalization
+float zSent   = f_zscore(flowSent, 252)
+float zVolat  = f_zscore(flowVolat, 252)
+float zNoise  = f_zscore(flowNoise, 252)
+float zStruct = f_zscore(flowStruct, 252)
+float zMom    = f_zscore(flowMom, 252)
+
+// --- Persistent objects / held forecast state ---
+var polyline meanLine  = na
+var polyline upperLine = na
+var polyline lowerLine = na
+var table info = table.new(position.top_right, 2, 15, bgcolor = color.new(chart.bg_color, 10), border_width = 1, border_color = NEUT_COLOR)
+
+var int heldForecastStartBar = na
+var float heldBasePrice = na
+
+var float heldBestScore = na
+var float heldAvgScore = na
+var float heldScoreStd = na
+var float heldEffN = na
+
+var float heldAvgShapeSim = na
+var float heldAvgStatSim = na
+var float heldAvgCtxSim = na
+var float heldAvgCosSim = na
+var string heldWeightDriver = "na"
+var float heldLambda = na
+
+var array<float> heldMean  = array.new<float>(0)
+var array<float> heldUpper = array.new<float>(0)
+var array<float> heldLower = array.new<float>(0)
+
+// --- Forecast accuracy tracking (flat storage) ---
+var array<int>   forecastStartBars   = array.new<int>(0)
+var array<float> forecastPredFlat    = array.new<float>(0)
+var array<float> segmentErrorsLast10 = array.new<float>(0)
+
+var float lastSegmentPathError = na
+var float avgLast10PathError   = na
+var float sdLast10PathError    = na
+
+// --- Main logic ---
+bool enoughBars = bar_index > segLen + forecastH + 20
+bool forecastActive = holdForecast and not na(heldForecastStartBar) and (bar_index - heldForecastStartBar < forecastH)
+bool shouldRefresh = enoughBars and (not holdForecast or not forecastActive)
+
+if barstate.islast and shouldRefresh
+    [nwShape, nwStat, nwCtx, nwCos] = normalizeWeights4(wShape, wStat, wCtx, wCos)
+
+    float[] curShapeNorm = array.new<float>(0)
+    float[] curZ = array.new<float>(0)
+
+    for i = 0 to segLen - 1
+        curShapeNorm.unshift(stockHl2[i])
+        curZ.unshift(zScore[i])
+
+    curShapeNorm := minMaxNorm(curShapeNorm)
+
+    float cf1 = 0.0
+    float cf2 = 0.0
+    float cf3 = 0.0
+    float cf4 = trendMove
+    float cf5 = 0.0
+    float cf6 = 0.0
+    float cf7 = ema200_50_spread
+    float cf8 = ema50_21_spread
+
+    for i = 0 to segLen - 1
+        cf1 += volRegime[i]
+        cf2 += rsi14[i]
+        cf3 += volPart[i]
+        cf5 += trendStretch[i]
+        cf6 += relStr[i]
+
+    cf1 /= segLen
+    cf2 /= segLen
+    cf3 /= segLen
+    cf5 /= segLen
+    cf6 /= segLen
+
+    // Current stage-4 target vector
+    float curCos1 = zSent
+    float curCos2 = zVolat
+    float curCos3 = zNoise
+    float curCos4 = zStruct
+    float curCos5 = zMom
+
+    AnalogCandidate[] candidates = array.new<AnalogCandidate>(0)
+    float[] stage1Dists = array.new<float>(0)
+
+    int lookbackLimit = math.min(maxLookback, bar_index - segLen - forecastH - 10)
+
+    for i = forecastH + 1 to lookbackLimit
+        float[] histShape = array.new<float>(0)
+        for j = 0 to segLen - 1
+            histShape.unshift(stockHl2[i + j])
+        histShape := minMaxNorm(histShape)
+
+        float distSq = 0.0
+        for k = 0 to segLen - 1
+            distSq += math.pow(curShapeNorm.get(k) - histShape.get(k), 2)
+
+        float d = math.sqrt(distSq)
+        array.push(candidates, AnalogCandidate.new(i, d))
+        array.push(stage1Dists, d)
+
+    AnalogCandidate[] stage1Pool = array.new<AnalogCandidate>(0)
+    AnalogCandidate[] stage2Pool = array.new<AnalogCandidate>(0)
+    AnalogCandidate[] stage3Pool = array.new<AnalogCandidate>(0)
+    AnalogCandidate[] stage4Pool = array.new<AnalogCandidate>(0)
+
+    if stage1Dists.size() > 0
+        float[] sortedDists = stage1Dists.copy()
+        sortedDists.sort()
+        float shapeThreshold = sortedDists.get(math.min(topShapeN, stage1Dists.size()) - 1)
+
+        float[] stage2Rhos = array.new<float>(0)
+
+        for cnd in candidates
+            if cnd.dist <= shapeThreshold
+                float[] histZ = array.new<float>(0)
+                for j = 0 to segLen - 1
+                    histZ.unshift(zScore[cnd.endIdx + j])
+                cnd.rho := spearmanCorr(curZ, histZ)
+                array.push(stage1Pool, cnd)
+                array.push(stage2Rhos, cnd.rho)
+
+        if stage2Rhos.size() > 0
+            float[] sortedRhos = stage2Rhos.copy()
+            sortedRhos.sort(order.descending)
+            float rhoThreshold = sortedRhos.get(math.min(topStatN, stage2Rhos.size()) - 1)
+
+            float[] stage3Apds = array.new<float>(0)
+
+            for cnd in stage1Pool
+                if cnd.rho >= rhoThreshold
+                    float hf1 = 0.0
+                    float hf2 = 0.0
+                    float hf3 = 0.0
+                    float hf4 = trendMove[cnd.endIdx]
+                    float hf5 = 0.0
+                    float hf6 = 0.0
+                    float hf7 = ema200_50_spread[cnd.endIdx]
+                    float hf8 = ema50_21_spread[cnd.endIdx]
+
+                    for j = 0 to segLen - 1
+                        hf1 += volRegime[cnd.endIdx + j]
+                        hf2 += rsi14[cnd.endIdx + j]
+                        hf3 += volPart[cnd.endIdx + j]
+                        hf5 += trendStretch[cnd.endIdx + j]
+                        hf6 += relStr[cnd.endIdx + j]
+
+                    hf1 /= segLen
+                    hf2 /= segLen
+                    hf3 /= segLen
+                    hf5 /= segLen
+                    hf6 /= segLen
+
+                    cnd.apd := (
+                         symmetricPctDiff(cf1, hf1) +
+                         symmetricPctDiff(cf2, hf2) +
+                         symmetricPctDiff(cf3, hf3) +
+                         symmetricPctDiff(cf4, hf4) +
+                         symmetricPctDiff(cf5, hf5) +
+                         symmetricPctDiff(cf6, hf6) +
+                         symmetricPctDiff(cf7, hf7) +
+                         symmetricPctDiff(cf8, hf8)
+                         ) / 8.0
+
+                    array.push(stage2Pool, cnd)
+                    array.push(stage3Apds, cnd.apd)
+
+            if stage3Apds.size() > 0
+                float[] sortedApds = stage3Apds.copy()
+                sortedApds.sort()
+                float apdThreshold = sortedApds.get(math.min(topApdN, stage3Apds.size()) - 1)
+
+                for cnd in stage2Pool
+                    if cnd.apd <= apdThreshold
+                        array.push(stage3Pool, cnd)
+
+    // --- Stage 4: cosine funnel from top APD pool -> top cosine pool ---
+    if stage3Pool.size() > 0
+        float[] cosVals = array.new<float>(0)
+
+        for cnd in stage3Pool
+            float h1 = zSent[cnd.endIdx]
+            float h2 = zVolat[cnd.endIdx]
+            float h3 = zNoise[cnd.endIdx]
+            float h4 = zStruct[cnd.endIdx]
+            float h5 = zMom[cnd.endIdx]
+
+            cnd.cosSim := f_cosine(curCos1, curCos2, curCos3, curCos4, curCos5, h1, h2, h3, h4, h5)
+            array.push(cosVals, cnd.cosSim)
+
+        if cosVals.size() > 0
+            float[] sortedCos = cosVals.copy()
+            sortedCos.sort(order.descending)
+            float cosThreshold = sortedCos.get(math.min(topCosN, cosVals.size()) - 1)
+
+            for cnd in stage3Pool
+                if cnd.cosSim >= cosThreshold
+                    float shapeSim = 1.0 / (1.0 + cnd.dist / math.sqrt(segLen))
+                    float statSim  = (cnd.rho + 1.0) / 2.0
+                    float ctxSim   = 1.0 / (1.0 + cnd.apd)
+                    float cosSim01 = (cnd.cosSim + 1.0) / 2.0
+
+                    // Composite score used ONLY to rank and freeze final analogs
+                    cnd.score := nwShape * shapeSim + nwStat * statSim + nwCtx * ctxSim + nwCos * cosSim01
+                    array.push(stage4Pool, cnd)
+
+    // --- Freeze final analogs by composite score; diagnostics come from these frozen matches only ---
+    if stage4Pool.size() > 0
+        sortCandidatesByScoreDesc(stage4Pool)
+
+        AnalogCandidate[] matches = array.new<AnalogCandidate>(0)
+        int takeN = math.min(finalN, stage4Pool.size())
+
+        for i = 0 to takeN - 1
+            AnalogCandidate cnd = array.get(stage4Pool, i)
+            array.push(matches, cnd)
+
+        if matches.size() > 0
+            int mSize = matches.size()
+            float basePrice = stockHl2
+            float[] muArr = array.new<float>(forecastH, 0.0)
+            float[] sdArr = array.new<float>(forecastH, 0.0)
+
+            // Frozen diagnostic arrays — never changed by forecast weighting choice
+            float[] scoreArr = array.new<float>(0)
+            float[] shapeArr = array.new<float>(0)
+            float[] statArr  = array.new<float>(0)
+            float[] ctxArr   = array.new<float>(0)
+            float[] cosArr   = array.new<float>(0)
+
+            for i = 0 to mSize - 1
+                AnalogCandidate m = array.get(matches, i)
+                float shapeSim = 1.0 / (1.0 + m.dist / math.sqrt(segLen))
+                float statSim  = (m.rho + 1.0) / 2.0
+                float ctxSim   = 1.0 / (1.0 + m.apd)
+                float cosSim01 = (m.cosSim + 1.0) / 2.0
+
+                array.push(scoreArr, m.score)
+                array.push(shapeArr, shapeSim)
+                array.push(statArr, statSim)
+                array.push(ctxArr, ctxSim)
+                array.push(cosArr, cosSim01)
+
+            // Diagnostics based ONLY on frozen matches
+            float avgScore    = avgArray(scoreArr)
+            float bestScore   = array.max(scoreArr)
+            float scoreStd    = stdevArray(scoreArr)
+            float avgShapeSim = avgArray(shapeArr)
+            float avgStatSim  = avgArray(statArr)
+            float avgCtxSim   = avgArray(ctxArr)
+            float avgCosSim   = avgArray(cosArr)
+
+            // Select weighting driver ONLY for return averaging
+            float shapeDisp = focusMetric == "CV" ? cvArray(shapeArr) : rangeArray(shapeArr)
+            float statDisp  = focusMetric == "CV" ? cvArray(statArr)  : rangeArray(statArr)
+            float ctxDisp   = focusMetric == "CV" ? cvArray(ctxArr)   : rangeArray(ctxArr)
+            float cosDisp   = focusMetric == "CV" ? cvArray(cosArr)   : rangeArray(cosArr)
+
+            string driver = "Composite"
+            float[] weightBasis = array.new<float>(0)
+
+            if weightMode == "Composite Linear"
+                weightBasis := scoreArr.copy()
+                driver := "Composite"
+            else if weightMode == "Composite Softmax"
+                weightBasis := scoreArr.copy()
+                driver := "Composite"
+            else
+                float bestDisp = shapeDisp
+                driver := "Shape"
+                weightBasis := shapeArr.copy()
+
+                if statDisp > bestDisp
+                    bestDisp := statDisp
+                    driver := "Stat"
+                    weightBasis := statArr.copy()
+
+                if ctxDisp > bestDisp
+                    bestDisp := ctxDisp
+                    driver := "Context"
+                    weightBasis := ctxArr.copy()
+
+                if cosDisp > bestDisp
+                    bestDisp := cosDisp
+                    driver := "Cosine"
+                    weightBasis := cosArr.copy()
+
+            // Forecast weights only
+            float[] matchWeights = array.new<float>(0)
+
+            if weightMode == "Composite Linear"
+                float totalScore = 0.0
+                for i = 0 to mSize - 1
+                    totalScore += array.get(scoreArr, i)
+                for i = 0 to mSize - 1
+                    float wi = totalScore > 0 ? array.get(scoreArr, i) / totalScore : 1.0 / mSize
+                    array.push(matchWeights, wi)
+            else
+                matchWeights := softmaxWeights(weightBasis, softmaxLambda)
+
+            float sumW2 = 0.0
+            for i = 0 to mSize - 1
+                float wi = array.get(matchWeights, i)
+                sumW2 += wi * wi
+            float effN = sumW2 > 0 ? 1.0 / sumW2 : na
+
+            // --- Forecast mean ---
+            for h = 1 to forecastH
+                float wMeanRet = 0.0
+                for i = 0 to mSize - 1
+                    AnalogCandidate m = array.get(matches, i)
+                    float wi = array.get(matchWeights, i)
+                    float ret = (stockHl2[m.endIdx - h] / stockHl2[m.endIdx]) - 1.0
+                    wMeanRet += ret * wi
+                muArr.set(h - 1, wMeanRet)
+
+            // --- Forecast dispersion ---
+            for h = 1 to forecastH
+                float wVar = 0.0
+                float mu = muArr.get(h - 1)
+                for i = 0 to mSize - 1
+                    AnalogCandidate m = array.get(matches, i)
+                    float wi = array.get(matchWeights, i)
+                    float ret = (stockHl2[m.endIdx - h] / stockHl2[m.endIdx]) - 1.0
+                    wVar += math.pow(ret - mu, 2) * wi
+                sdArr.set(h - 1, math.sqrt(wVar))
+
+            array.clear(heldMean)
+            array.clear(heldUpper)
+            array.clear(heldLower)
+
+            heldForecastStartBar := bar_index
+            heldBasePrice := basePrice
+
+            // These are now fully insulated from adaptive forecast weighting changes
+            heldBestScore := bestScore
+            heldAvgScore := avgScore
+            heldScoreStd := scoreStd
+            heldEffN := effN
+
+            heldAvgShapeSim := avgShapeSim
+            heldAvgStatSim := avgStatSim
+            heldAvgCtxSim := avgCtxSim
+            heldAvgCosSim := avgCosSim
+            heldWeightDriver := driver
+            heldLambda := weightMode == "Composite Linear" ? na : softmaxLambda
+
+            for h = 0 to forecastH - 1
+                float mVal = basePrice * (1.0 + muArr.get(h))
+                float uVal = basePrice * (1.0 + muArr.get(h) + sdArr.get(h))
+                float lVal = basePrice * (1.0 + muArr.get(h) - sdArr.get(h))
+                array.push(heldMean, mVal)
+                array.push(heldUpper, uVal)
+                array.push(heldLower, lVal)
+
+            array.push(forecastStartBars, bar_index)
+            for h = 0 to array.size(heldMean) - 1
+                array.push(forecastPredFlat, array.get(heldMean, h))
+
+// --- Evaluate completed forecasts ---
+if barstate.islast and array.size(forecastStartBars) > 0
+    int i = 0
+    while i < array.size(forecastStartBars)
+        int fBar = array.get(forecastStartBars, i)
+
+        if bar_index >= fBar + forecastH
+            float segErrSum = 0.0
+            int segCount = 0
+            int baseIdx = i * forecastH
+
+            for h = 1 to forecastH
+                int barsAgo = bar_index - (fBar + h)
+                int predIdx = baseIdx + (h - 1)
+
+                if barsAgo >= 0 and predIdx < array.size(forecastPredFlat)
+                    float predPrice = array.get(forecastPredFlat, predIdx)
+                    float actPrice  = stockHl2[barsAgo]
+
+                    if not na(predPrice) and not na(actPrice) and math.abs(atr55) > 1e-6
+                        float ptErr = math.abs((predPrice - actPrice) / (math.sqrt(h) * atr55))
+                        segErrSum += ptErr
+                        segCount += 1
+
+            float segErr = segCount > 0 ? segErrSum / segCount : na
+
+            if not na(segErr)
+                lastSegmentPathError := segErr
+                array.push(segmentErrorsLast10, segErr)
+
+                if array.size(segmentErrorsLast10) > 30
+                    array.shift(segmentErrorsLast10)
+
+                avgLast10PathError := avgArray(segmentErrorsLast10)
+                sdLast10PathError  := stdevArray(segmentErrorsLast10)
+
+            array.remove(forecastStartBars, i)
+
+            for k = 0 to forecastH - 1
+                if baseIdx < array.size(forecastPredFlat)
+                    array.remove(forecastPredFlat, baseIdx)
+        else
+            i += 1
+
+// --- Draw held/current forecast ---
+if barstate.islast and not na(heldForecastStartBar) and array.size(heldMean) > 0
+    array<chart.point> meanPts = array.new<chart.point>(0)
+    array<chart.point> upperPts = array.new<chart.point>(0)
+    array<chart.point> lowerPts = array.new<chart.point>(0)
+
+    meanPts.push(chart.point.new(time = na, index = heldForecastStartBar, price = heldBasePrice))
+    upperPts.push(chart.point.new(time = na, index = heldForecastStartBar, price = heldBasePrice))
+    lowerPts.push(chart.point.new(time = na, index = heldForecastStartBar, price = heldBasePrice))
+
+    for i = 0 to array.size(heldMean) - 1
+        int x = heldForecastStartBar + i + 1
+        meanPts.push(chart.point.new(time = na, index = x, price = array.get(heldMean, i)))
+        upperPts.push(chart.point.new(time = na, index = x, price = array.get(heldUpper, i)))
+        lowerPts.push(chart.point.new(time = na, index = x, price = array.get(heldLower, i)))
+
+    if not na(meanLine)
+        polyline.delete(meanLine)
+    if not na(upperLine)
+        polyline.delete(upperLine)
+    if not na(lowerLine)
+        polyline.delete(lowerLine)
+
+    meanLine  := polyline.new(meanPts, line_color = BULL_COLOR, line_width = 3)
+    upperLine := polyline.new(upperPts, line_color = NEUT_COLOR, line_width = 1, line_style = line.style_dashed)
+    lowerLine := polyline.new(lowerPts, line_color = NEUT_COLOR, line_width = 1, line_style = line.style_dashed)
+
+    color errColor = array.size(segmentErrorsLast10) >= 30 ? BULL_COLOR : chart.fg_color
+
+    table.cell(info, 0, 0, "Forecast Summary", text_color = chart.fg_color, text_size = size.small)
+    table.cell(info, 1, 0, "Value", text_color = chart.fg_color, text_size = size.small)
+
+    table.cell(info, 0, 1, "Avg Match Score", text_color = chart.fg_color, text_halign = text.align_left)
+    table.cell(info, 1, 1, str.tostring(heldAvgScore, "#.####"), text_color = BULL_COLOR)
+
+    table.cell(info, 0, 2, "Best Match Score", text_color = chart.fg_color, text_halign = text.align_left)
+    table.cell(info, 1, 2, str.tostring(heldBestScore, "#.####"), text_color = BULL_COLOR)
+
+    table.cell(info, 0, 3, "Score Dispersion", text_color = chart.fg_color, text_halign = text.align_left)
+    table.cell(info, 1, 3, str.tostring(heldScoreStd, "#.####"), text_color = chart.fg_color)
+
+    table.cell(info, 0, 4, "Effective N", text_color = chart.fg_color, text_halign = text.align_left)
+    table.cell(info, 1, 4, str.tostring(heldEffN, "#.##"), text_color = chart.fg_color)
+
+    table.cell(info, 0, 5, "Avg Shape Similarity", text_color = chart.fg_color, text_halign = text.align_left)
+    table.cell(info, 1, 5, str.tostring(heldAvgShapeSim, "#.####"), text_color = BULL_COLOR)
+
+    table.cell(info, 0, 6, "Avg Stat Similarity", text_color = chart.fg_color, text_halign = text.align_left)
+    table.cell(info, 1, 6, str.tostring(heldAvgStatSim, "#.####"), text_color = BULL_COLOR)
+
+    table.cell(info, 0, 7, "Avg Context Similarity", text_color = chart.fg_color, text_halign = text.align_left)
+    table.cell(info, 1, 7, str.tostring(heldAvgCtxSim, "#.####"), text_color = BULL_COLOR)
+
+    table.cell(info, 0, 8, "Avg Cosine Similarity", text_color = chart.fg_color, text_halign = text.align_left)
+    table.cell(info, 1, 8, str.tostring(heldAvgCosSim, "#.####"), text_color = BULL_COLOR)
+
+    float horizonExp = na
+    if array.size(heldMean) > 0 and not na(heldBasePrice) and heldBasePrice != 0
+        horizonExp := (array.get(heldMean, array.size(heldMean) - 1) / heldBasePrice - 1.0) * 100.0
+
+    table.cell(info, 0, 9, "Horizon Exp.", text_color = chart.fg_color, text_halign = text.align_left)
+    table.cell(info, 1, 9, str.tostring(horizonExp, "#.##") + "%", text_color = horizonExp >= 0 ? BULL_COLOR : BEAR_COLOR)
+
+    table.cell(info, 0, 10, "Last Segment Err", text_color = chart.fg_color, text_halign = text.align_left)
+    table.cell(info, 1, 10, na(lastSegmentPathError) ? "na" : str.tostring(lastSegmentPathError, "#.##") + "ATR", text_color = chart.fg_color)
+
+    table.cell(info, 0, 11, "Last 30 Avg Err", text_color = chart.fg_color, text_halign = text.align_left)
+    table.cell(info, 1, 11, na(avgLast10PathError) ? "na" : str.tostring(avgLast10PathError, "#.##") + "ATR", text_color = errColor)
+
+    table.cell(info, 0, 12, "Last 30 Err SD", text_color = chart.fg_color, text_halign = text.align_left)
+    table.cell(info, 1, 12, na(sdLast10PathError) ? "na" : str.tostring(sdLast10PathError, "#.##") + "ATR", text_color = errColor)
+
+    table.cell(info, 0, 13, "Weight Driver", text_color = chart.fg_color, text_halign = text.align_left)
+    table.cell(info, 1, 13, heldWeightDriver, text_color = BULL_COLOR)
+
+    table.cell(info, 0, 14, "Softmax λ", text_color = chart.fg_color, text_halign = text.align_left)
+    table.cell(info, 1, 14, na(heldLambda) ? "na" : str.tostring(heldLambda, "#.##"), text_color = chart.fg_color)

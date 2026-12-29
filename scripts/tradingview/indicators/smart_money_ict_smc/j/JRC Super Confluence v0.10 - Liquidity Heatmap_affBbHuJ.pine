@@ -1,0 +1,981 @@
+//@version=6
+// =====================================================================================
+// JRC Super Confluence v0.12 — Liquidity Heatmap + self-measuring signal ledger
+//
+// v0.12 reliability fixes: minute-accurate session levels; correct sweep keys;
+// session-close ledger ordering; rounded-target R; active-guide synchronization;
+// prior-bar-only dashboard RVOL; explicit setup blockers.
+// Historical measurements below describe v0.4, not validation of v0.12.
+//
+// v0.4 is a rewrite of the decision layer of v0.3. What changed and why:
+//
+//  FIXES
+//  1. Prior-day high/low no longer comes from request.security() with lookahead. The
+//     regular-session daily bar has not started during premarket, so v0.3's
+//     `[high[1], low[1]]` returned the day-BEFORE-yesterday until 09:30 and then
+//     silently jumped to yesterday. PDH/PDL are now tracked from the 1-minute series.
+//  2. Relative volume is measured against the last N *regular-session* bars and
+//     EXCLUDES the current bar. v0.3 averaged premarket bars into the baseline and
+//     let each bar dilute its own average, so RVOL read 3-5x at the open by
+//     construction and the volume gate was meaningless in the first 20 minutes.
+//  3. Volume no longer adds score points by default. Inside the v0.3 stack the
+//     RVOL >= 2 slice was the WORST of any slice (-0.29R, n=55) — the +15 was paying
+//     to chase climax bars. RVOL is now a veto above `maxRvol` plus an optional
+//     floor. Honest caveat: once the veto is in place, putting the 15 points back
+//     measured +0.33R vs +0.31R — a paired per-session t of 0.8, i.e. no measurable
+//     difference. 0 is the default for parsimony, not because 15 was proven worse.
+//  4. Signal discipline. v0.3 fired ~4.1 signals/day/symbol in a 2-hour window and
+//     the 3rd+ signal of a day averaged -0.18R. v0.4 caps signals per session, fires
+//     once per level per session, and requires a sweep to close as a reclaim.
+//  5. Targets come from the heatmap instead of a fixed R multiple: the next opposing
+//     zone edge, clamped to [minTargetR, maxTargetR]. The zone map was only ever used
+//     as a veto in v0.3.
+//  6. Runs on 1-5 minute charts. v0.3 hard-errored on anything but 1m; bar-count
+//     inputs are now scaled by the chart's multiplier.
+//  7. Every signal is tracked to stop / target / session end, and the dashboard shows
+//     sample count, win rate with a Wilson 95% lower bound, the breakeven win rate
+//     implied by the average target, and expectancy in R.
+//
+//  MEASURED (this exact logic ported to Python and run on Webull 1-minute bars
+//  incl. premarket: META/SPY/QQQ/TSLA, 2026-08-20..2026-09-21, 81 symbol-sessions
+//  available, 67 of them traded)
+//     v0.3 as shipped : 334 signals, 32% hit 2R, expectancy -0.04R/trade
+//     v0.4 defaults   : 113 signals, 45% hit target (46% closed positive),
+//                       average target 1.90R -> breakeven 34.4%,
+//                       expectancy +0.31R/trade, Wilson 95% lower bound 36.3%,
+//                       +35R cumulative, max drawdown -9R, both halves positive
+//  Concentration, verified independently: one session (2026-09-18) produced 26% of
+//  the profit and SPY produced 48% of it. Drop the best day -> +0.24R; drop SPY ->
+//  +0.22R; drop both -> +0.14R. META was +0.002R over 29 trades.
+//  That is ~5 weeks, 4 correlated names, and the parameters were chosen on the same
+//  data. Treat this as a hypothesis with a measuring rig attached, not a validated
+//  edge — the ledger at the bottom of the dashboard is the rig.
+//
+//  Zones are pivot/volume clusters, NOT order-book liquidity. Scores are heuristic
+//  ranks, not probabilities. Nothing here places an order.
+// =====================================================================================
+indicator("JRC Super Confluence v0.12 - Liquidity Heatmap", "JRC SC v0.12", overlay = true, max_boxes_count = 60, max_labels_count = 200)
+
+// ------------------------------------------------------------------ line labels
+labelGroup = "Level / Line Labels"
+showLineLabels = input.bool(true, "Show level / line labels", group = labelGroup)
+labelLevels = input.bool(true, "Key levels (PD / PM / ORB)", group = labelGroup)
+labelAverages = input.bool(true, "VWAP and EMA labels", group = labelGroup)
+labelGuides = input.bool(true, "Active risk-guide labels", group = labelGroup)
+labelContent = input.string("Name + price", "Label content", options = ["Name", "Name + price"], group = labelGroup)
+labelDistance = input.int(6, "Distance right of latest bar", minval = 0, maxval = 100, group = labelGroup)
+labelFont = input.string("Small", "Label size", options = ["Tiny", "Small", "Normal"], group = labelGroup)
+labelSpacingATR = input.float(0.50, "Minimum label spacing (ATR)", minval = 0.10, maxval = 2.0, step = 0.05, group = labelGroup, tooltip = "Automatically separates nearby label boxes while keeping the exact line price in each caption.")
+
+// ------------------------------------------------------------------ inputs: levels
+groupLevels = "Key Levels (New York time)"
+showPD   = input.bool(true,  "Previous regular-session high/low", group = groupLevels)
+showPM   = input.bool(true,  "Premarket high/low", group = groupLevels)
+showORB  = input.bool(true,  "Opening range", group = groupLevels)
+showVWAP = input.bool(true,  "VWAP", group = groupLevels)
+showEMAs = input.bool(true,  "Fast/slow EMA", group = groupLevels)
+vwapRTH  = input.bool(false, "Anchor VWAP at the open instead of the chart session", group = groupLevels, tooltip = "Off = TradingView's session VWAP (includes premarket). Measured difference was inside noise; off matches what v0.3 plotted.")
+pmSession  = input.session("0400-0930", "Premarket session", group = groupLevels)
+orbSession = input.session("0930-0935", "Opening-range session", group = groupLevels)
+
+groupSess = "Signal Windows"
+sess1     = input.session("0930-1100", "Primary window", group = groupSess, tooltip = "Measured best window. v0.3 used 0930-1130; the 11:00-11:30 slice averaged -0.14R.")
+useSess2  = input.bool(false, "Enable second window", group = groupSess, tooltip = "Power hour measured +0.20R vs +0.31R for the morning alone — dilutive but not negative.")
+sess2     = input.session("1400-1600", "Second window", group = groupSess)
+
+// ------------------------------------------------------------- inputs: trend/structure
+groupTrend = "Trend & Structure"
+contextTF   = input.timeframe("15", "Context timeframe (above chart TF)", group = groupTrend, tooltip = "Use 15m or higher so the confirmed bias remains higher-timeframe on every supported 1-5m chart.")
+pivotLen    = input.int(3, "Swing pivot strength", minval = 2, maxval = 10, group = groupTrend)
+emaFastLen  = input.int(9, "Fast EMA", minval = 2, group = groupTrend)
+emaSlowLen  = input.int(20, "Slow EMA", minval = 3, group = groupTrend)
+
+// ---------------------------------------------------------------- inputs: confirmation
+groupConfirm = "Confirmation"
+volLen     = input.int(20, "Relative-volume length (regular-session bars)", minval = 5, group = groupConfirm, tooltip = "Baseline is the last N REGULAR-SESSION bars and excludes the current bar.")
+minRvol    = input.float(0.0, "Minimum RVOL to allow a signal", minval = 0.0, maxval = 3.0, step = 0.05, group = groupConfirm, tooltip = "0 disables the floor. A 1.00-1.25 floor changed nothing once the other filters were in place.")
+maxRvol    = input.float(2.5, "Exhaustion veto: block above this RVOL", minval = 1.0, maxval = 10.0, step = 0.1, group = groupConfirm)
+volPoints  = input.int(0, "Score points for RVOL", minval = 0, maxval = 20, step = 5, group = groupConfirm, tooltip = "Paying points for volume measured clearly negative inside the v0.3 rule set. With the exhaustion veto in place the difference between 0 and 15 is inside noise (paired t = 0.8), so 0 is the parsimonious default, not a proven winner.")
+atrLen     = input.int(14, "ATR length", minval = 5, group = groupConfirm)
+minAtrPct  = input.float(0.03, "Dead-tape veto: minimum ATR as % of price", minval = 0.0, maxval = 1.0, step = 0.01, group = groupConfirm)
+retestATR  = input.float(0.20, "Retest tolerance (ATR)", minval = 0.05, maxval = 1.0, step = 0.05, group = groupConfirm)
+retestBars = input.int(12, "Retest expires after bars (1m-equivalent)", minval = 1, maxval = 60, group = groupConfirm)
+cooldownB  = input.int(5, "Bars between same-direction signals (1m-equivalent)", minval = 1, maxval = 60, group = groupConfirm)
+signalScore= input.int(70, "Minimum signal score", minval = 40, maxval = 95, step = 5, group = groupConfirm)
+needReclaim= input.bool(true, "Sweeps must close as a reclaim", group = groupConfirm, tooltip = "Close in the far half of the bar and in the trade's direction.")
+sweepRev   = input.bool(false, "Score sweeps as reversion (trend only has to not oppose)", group = groupConfirm, tooltip = "Tested: +0.21R vs +0.31R for scoring sweeps the same way as continuation, and it turned one symbol negative. Off by default; the hypothesis that sweeps were unreachable under the strict model did not survive measurement.")
+
+groupDisc = "Signal Discipline"
+maxSigsDay = input.int(2, "Maximum signals per session (0 = unlimited)", minval = 0, maxval = 20, group = groupDisc, tooltip = "Largest single effect in testing: unlimited -0.04R -> cap 2 +0.15R, consistent across all four symbols.")
+onePerLvl  = input.bool(true, "One signal per level per session", group = groupDisc)
+tierLock   = input.bool(false, "Don't let a swing BOS replace a pending PDH/PM/ORB level", group = groupDisc, tooltip = "Measured slightly negative. Off by default; here so you can retest it.")
+
+// ------------------------------------------------------------------- inputs: heatmap
+groupHeat = "Liquidity Heatmap"
+showHeatmap     = input.bool(true, "Show liquidity zones", group = groupHeat)
+maxZones        = input.int(12, "Maximum tracked zones", minval = 4, maxval = 24, group = groupHeat)
+zoneWidthATR    = input.float(0.12, "Zone half-width (ATR)", minval = 0.03, maxval = 0.50, step = 0.01, group = groupHeat)
+mergeATR        = input.float(0.30, "Cluster distance (ATR)", minval = 0.05, maxval = 1.0, step = 0.05, group = groupHeat)
+minHeatStrength = input.int(45, "Minimum zone strength for display/filter", minval = 20, maxval = 80, step = 5, group = groupHeat)
+zoneMaxAge      = input.int(390, "Zone lifetime (1m-equivalent bars)", minval = 30, maxval = 5000, group = groupHeat)
+zoneDecay       = input.float(0.0, "Strength decay per untouched bar", minval = 0.0, maxval = 1.0, step = 0.05, group = groupHeat, tooltip = "Measured neutral-to-negative. 0 by default.")
+minRoomATR      = input.float(0.75, "Minimum room to opposing zone edge (ATR)", minval = 0.0, maxval = 3.0, step = 0.25, group = groupHeat)
+
+// ---------------------------------------------------------------------- inputs: risk
+groupRisk = "Risk Guide (illustrative — no orders are placed)"
+showRisk   = input.bool(true, "Show entry/stop/target of open guides", group = groupRisk)
+stopATR    = input.float(0.35, "Stop buffer beyond the signal bar (ATR)", minval = 0.1, maxval = 2.0, step = 0.05, group = groupRisk)
+zoneTarget = input.bool(true, "Take the target from the next opposing zone edge", group = groupRisk)
+minTargetR = input.float(1.0, "Minimum target (R)", minval = 0.5, maxval = 3.0, step = 0.25, group = groupRisk)
+maxTargetR = input.float(2.0, "Maximum target (R)", minval = 1.0, maxval = 5.0, step = 0.25, group = groupRisk)
+
+groupDisplay = "Display"
+showSignals = input.bool(true, "Signal labels", group = groupDisplay)
+showSweeps  = input.bool(true, "Confirmed liquidity sweeps", group = groupDisplay)
+showDashboards     = input.bool(true, "Show dashboards", group = groupDisplay, tooltip = "Turn this off to remove every dashboard from the chart.")
+showLiveDashboard  = input.bool(true, "Show live setup dashboard", group = groupDisplay)
+showStatsDashboard = input.bool(true, "Show performance dashboard", group = groupDisplay)
+dashboardLayout = input.string("Horizontal Bottom", "Dashboard layout", options = ["Horizontal Top", "Horizontal Bottom", "Vertical"], group = groupDisplay)
+dashboardPos = input.string("Top Right", "Vertical dashboard position", options = ["Top Left", "Top Center", "Top Right", "Middle Left", "Middle Center", "Middle Right", "Bottom Left", "Bottom Center", "Bottom Right"], group = groupDisplay)
+dashboardDetail = input.string("Minimal", "Dashboard detail", options = ["Minimal", "Compact"], group = groupDisplay, tooltip = "Minimal uses 6 rows. Compact adds a 4-row performance ledger.")
+
+groupColors = "Colors"
+bullColor       = input.color( color.lime, "Bull / demand", group = groupColors)
+bearColor       = input.color( color.red, "Bear / supply", group = groupColors)
+warnColor       = input.color( color.orange, "Warning / mixed", group = groupColors)
+accentColor     = input.color( color.aqua, "Accent", group = groupColors)
+textColor       = input.color( color.white, "Primary text", group = groupColors)
+mutedColor      = input.color( color.silver, "Muted text", group = groupColors)
+pdhColor        = input.color( color.red, "Previous-day high", group = groupColors)
+pdlColor        = input.color( color.green, "Previous-day low", group = groupColors)
+pmColor         = input.color( color.orange, "Premarket levels", group = groupColors)
+orbColor        = input.color( color.aqua, "Opening range", group = groupColors)
+vwapColor       = input.color( color.purple, "VWAP", group = groupColors)
+emaFastColor    = input.color( color.rgb(215, 163, 0), "Fast EMA", group = groupColors)
+emaSlowColor    = input.color( color.blue, "Slow EMA", group = groupColors)
+guideEntryColor = input.color( color.white, "Guide entry", group = groupColors)
+panelBgColor    = input.color( color.new(color.rgb(20, 24, 32), 8), "Dashboard background", group = groupColors)
+
+// ------------------------------------------------------------------ chart-type guard
+// Higher intraday charts keep the display; entry logic is limited to 1-5m.
+bool chartOK = chart.is_standard and timeframe.isminutes and timeframe.multiplier <= 60
+bool signalChartOK = chartOK and timeframe.multiplier <= 5
+bool contextOK = timeframe.in_seconds(contextTF) > timeframe.in_seconds() and timeframe.in_seconds(contextTF) <= 86400
+if barstate.isfirst
+    if emaFastLen >= emaSlowLen
+        runtime.error("Fast EMA length must be shorter than slow EMA length.")
+    if maxTargetR < minTargetR
+        runtime.error("Maximum target R must be >= minimum target R.")
+
+// bar-count inputs are written in 1-minute units and scaled to the chart
+float tfMult   = math.max(1.0, timeframe.multiplier)
+int retestBarsE = int(math.max(1, math.round(retestBars / tfMult)))
+int cooldownE   = int(math.max(1, math.round(cooldownB / tfMult)))
+int zoneAgeE    = int(math.max(10, math.round(zoneMaxAge / tfMult)))
+
+// --------------------------------------------------------------------- time & session
+string tz = "America/New_York"
+int dayKey = year(time, tz) * 10000 + month(time, tz) * 100 + dayofmonth(time, tz)
+bool newDay = barstate.isfirst or dayKey != dayKey[1]
+bool inPM    = not na(time(timeframe.period, pmSession  + ":23456", tz))
+bool inORB   = not na(time(timeframe.period, orbSession + ":23456", tz))
+bool inS1    = not na(time(timeframe.period, sess1 + ":23456", tz))
+bool inS2    = useSess2 and not na(time(timeframe.period, sess2 + ":23456", tz))
+bool inTrade = inS1 or inS2
+bool inRTH   = not na(time(timeframe.period, "0930-1600:23456", tz))
+
+// ------------------------------------------------------------------------ indicators
+emaFast = ta.ema(close, emaFastLen)
+emaSlow = ta.ema(close, emaSlowLen)
+atr     = ta.atr(atrLen)
+
+// VWAP: chart-session anchored (default) or re-anchored at the regular-session open
+var float pvSum = 0.0
+var float vSum  = 0.0
+bool vwapReset = vwapRTH ? (inRTH and (newDay or not inRTH[1])) : newDay
+if vwapReset
+    pvSum := 0.0
+    vSum  := 0.0
+bool vwapCount = vwapRTH ? inRTH : true
+if vwapCount and not na(volume)
+    pvSum += hlc3 * volume
+    vSum  += volume
+float vwapV = vSum > 0 ? pvSum / vSum : na
+
+// RVOL against the last volLen REGULAR-SESSION bars, current bar excluded
+var float[] rthVols = array.new_float()
+float rvolBase = array.size(rthVols) >= volLen ? array.avg(rthVols) : na
+float rvol = not na(rvolBase) and rvolBase > 0 and not na(volume) ? volume / rvolBase : na
+if barstate.isconfirmed and inRTH and not na(volume)
+    array.push(rthVols, volume)
+    if array.size(rthVols) > volLen
+        array.shift(rthVols)
+
+// context-timeframe bias, read from the last CLOSED higher-timeframe bar
+[htfClose, htfFast, htfSlow] = request.security(syminfo.tickerid, contextOK ? contextTF : timeframe.period, [close[1], ta.ema(close, emaFastLen)[1], ta.ema(close, emaSlowLen)[1]], lookahead = barmerge.lookahead_on)
+bool htfBull = contextOK and not na(htfSlow) and htfClose > htfFast and htfFast > htfSlow
+bool htfBear = contextOK and not na(htfSlow) and htfClose < htfFast and htfFast < htfSlow
+
+// ------------------------------------------------- prior regular-session high / low
+// Calculate inside the 1-minute context BEFORE returning its last intrabar.
+// This keeps a 09:30-09:35 OR from accidentally including 09:35 on 2/3/4m charts.
+f_sessionLevels() =>
+    int key = year(time, tz) * 10000 + month(time, tz) * 100 + dayofmonth(time, tz)
+    bool reset = barstate.isfirst or key != key[1]
+    bool regular = not na(time("1", "0930-1600:23456", tz))
+    bool premkt = not na(time("1", pmSession + ":23456", tz))
+    bool opening = not na(time("1", orbSession + ":23456", tz))
+    var float rHigh = na
+    var float rLow = na
+    var float prevHigh = na
+    var float prevLow = na
+    var float preHigh = na
+    var float preLow = na
+    var float orHigh = na
+    var float orLow = na
+    var bool orSeenStart = false
+    var bool orComplete = false
+    var bool rSeenStart = false
+    if reset
+        if rSeenStart and not na(rHigh)
+            prevHigh := rHigh
+            prevLow := rLow
+        rHigh := na
+        rLow := na
+        preHigh := na
+        preLow := na
+        orHigh := na
+        orLow := na
+        orSeenStart := false
+        orComplete := false
+        rSeenStart := false
+    if regular
+        if hour(time, tz) == 9 and minute(time, tz) == 30
+            rSeenStart := true
+        rHigh := math.max(nz(rHigh, high), high)
+        rLow := math.min(nz(rLow, low), low)
+    if premkt
+        preHigh := math.max(nz(preHigh, high), high)
+        preLow := math.min(nz(preLow, low), low)
+    if opening
+        int orStartHour = int(str.tonumber(str.substring(orbSession, 0, 2)))
+        int orStartMinute = int(str.tonumber(str.substring(orbSession, 2, 4)))
+        if hour(time, tz) == orStartHour and minute(time, tz) == orStartMinute
+            orSeenStart := true
+        orHigh := math.max(nz(orHigh, high), high)
+        orLow := math.min(nz(orLow, low), low)
+    if not opening and opening[1] and orSeenStart and not reset
+        orComplete := true
+    [prevHigh, prevLow, preHigh, preLow, orHigh, orLow, orComplete, not premkt and not na(preHigh)]
+
+[pdh, pdl, pmHigh, pmLow, orbHigh, orbLow, orbReady, pmReady] = request.security(syminfo.tickerid, "1", f_sessionLevels(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+
+bool dataReady = not na(atr) and atr > 0 and not na(rvol) and not na(vwapV) and not na(htfSlow) and not na(pdh)
+
+// ----------------------------------------------------------------------- swing pivots
+ph = ta.pivothigh(high, pivotLen, pivotLen)
+pl = ta.pivotlow(low, pivotLen, pivotLen)
+var float swingHigh = na
+var float swingLow  = na
+if barstate.isconfirmed
+    if not na(ph)
+        swingHigh := ph
+    if not na(pl)
+        swingLow := pl
+
+// ------------------------------------------------------------------- liquidity zones
+type Zone
+    float price
+    float half
+    float strength
+    int   side
+    int   born
+    int   touched
+    box   drawing
+
+var zones = array.new<Zone>()
+
+f_zoneColor(int side, float strength) =>
+    color.new(side == 1 ? bearColor : bullColor, int(math.max(18, 88 - math.min(strength, 100) * 0.70)))
+
+f_addZone(float price, int side, float pivotRvol, float pivotAtr) =>
+    float half  = math.max(syminfo.mintick * 3, pivotAtr * zoneWidthATR)
+    float mergeDistance = pivotAtr * mergeATR
+    float volumeBonus = math.min(20.0, math.max(0.0, (nz(pivotRvol, 1.0) - 1.0) * 15.0))
+    float levelBonus  = (not na(pdh) and (math.abs(price - pdh) <= half or math.abs(price - pdl) <= half)) ? 15.0 : 0.0
+    int found = -1
+    float closest = mergeDistance
+    if array.size(zones) > 0
+        for i = 0 to array.size(zones) - 1
+            Zone z = array.get(zones, i)
+            float distance = math.abs(z.price - price)
+            if z.side == side and distance <= closest
+                closest := distance
+                found := i
+    if found >= 0
+        Zone z = array.get(zones, found)
+        float weight = 12.0 + volumeBonus
+        z.price := (z.price * z.strength + price * weight) / (z.strength + weight)
+        z.strength := math.min(100.0, z.strength + volumeBonus * 0.35 + 12.0 + levelBonus)
+        z.half := math.max(z.half, half)
+        box.set_top(z.drawing, z.price + z.half)
+        box.set_bottom(z.drawing, z.price - z.half)
+    else
+        float strength = math.min(100.0, 35.0 + volumeBonus + levelBonus)
+        box b = box.new(bar_index - pivotLen, price + half, bar_index - pivotLen + 1, price - half, extend = extend.right)
+        array.push(zones, Zone.new(price, half, strength, side, bar_index, bar_index, b))
+        if array.size(zones) > maxZones
+            Zone oldest = array.shift(zones)
+            box.delete(oldest.drawing)
+
+if barstate.isconfirmed
+    if array.size(zones) > 0
+        for i = array.size(zones) - 1 to 0
+            Zone z = array.get(zones, i)
+            bool swept  = z.side == 1 ? high > z.price + z.half and close < z.price : low < z.price - z.half and close > z.price
+            bool broken = z.side == 1 ? close > z.price + z.half : close < z.price - z.half
+            if swept or broken or bar_index - z.born > zoneAgeE
+                box.delete(z.drawing)
+                array.remove(zones, i)
+            else if high >= z.price - z.half and low <= z.price + z.half and bar_index - z.touched > 2
+                z.strength := math.min(100.0, z.strength + 5.0 + (not na(rvol) and rvol >= 1.25 ? 3.0 : 0.0))
+                z.touched  := bar_index
+            else if zoneDecay > 0
+                z.strength := math.max(0.0, z.strength - zoneDecay)
+    float pivotAtr = atr[pivotLen]
+    float pivotRvol = rvol[pivotLen]
+    if not na(pivotAtr) and pivotAtr > 0
+        if not na(ph)
+            f_addZone(ph, 1, pivotRvol, pivotAtr)
+        if not na(pl)
+            f_addZone(pl, -1, pivotRvol, pivotAtr)
+
+// nearest eligible zone edge on each side of price
+float nearestAbove = na
+float nearestBelow = na
+if array.size(zones) > 0
+    for i = 0 to array.size(zones) - 1
+        Zone z = array.get(zones, i)
+        bool eligible = z.strength >= minHeatStrength
+        box.set_bgcolor(z.drawing, showHeatmap and eligible ? f_zoneColor(z.side, z.strength) : na)
+        box.set_border_color(z.drawing, showHeatmap and eligible ? color.new(z.side == 1 ? bearColor : bullColor, 45) : na)
+        if eligible and z.side == 1 and z.price + z.half >= close
+            float edge = math.max(close, z.price - z.half)
+            nearestAbove := na(nearestAbove) ? edge : math.min(nearestAbove, edge)
+        if eligible and z.side == -1 and z.price - z.half <= close
+            float edge = math.min(close, z.price + z.half)
+            nearestBelow := na(nearestBelow) ? edge : math.max(nearestBelow, edge)
+bool roomLongOK  = na(nearestAbove) or minRoomATR == 0 or nearestAbove - close >= atr * minRoomATR
+bool roomShortOK = na(nearestBelow) or minRoomATR == 0 or close - nearestBelow >= atr * minRoomATR
+int heatLongBonus  = not na(nearestBelow) and close - nearestBelow <= atr * 0.50 ? 5 : 0
+int heatShortBonus = not na(nearestAbove) and nearestAbove - close <= atr * 0.50 ? 5 : 0
+
+// ------------------------------------------------------------- breaks, retests, sweeps
+f_crossUp(float level)   => not na(level) and close > level and close[1] <= level
+f_crossDown(float level) => not na(level) and close < level and close[1] >= level
+f_sweepLow(float level)  => not na(level) and low  < level and close > level
+f_sweepHigh(float level) => not na(level) and high > level and close < level
+
+bool bosBull = f_crossUp(swingHigh)
+bool bosBear = f_crossDown(swingLow)
+
+// tier 3 = prior-day level, 2 = premarket/opening range, 1 = swing break of structure
+float breakUpLevel = na
+int   breakUpTier  = 0
+if f_crossUp(pdh)
+    breakUpLevel := pdh
+    breakUpTier  := 3
+else if pmReady and f_crossUp(pmHigh)
+    breakUpLevel := pmHigh
+    breakUpTier  := 2
+else if orbReady and f_crossUp(orbHigh)
+    breakUpLevel := orbHigh
+    breakUpTier  := 2
+else if bosBull
+    breakUpLevel := swingHigh
+    breakUpTier  := 1
+float breakDnLevel = na
+int   breakDnTier  = 0
+if f_crossDown(pdl)
+    breakDnLevel := pdl
+    breakDnTier  := 3
+else if pmReady and f_crossDown(pmLow)
+    breakDnLevel := pmLow
+    breakDnTier  := 2
+else if orbReady and f_crossDown(orbLow)
+    breakDnLevel := orbLow
+    breakDnTier  := 2
+else if bosBear
+    breakDnLevel := swingLow
+    breakDnTier  := 1
+
+var float bullBreakLevel = na
+var float bearBreakLevel = na
+var float bullTolerance  = na
+var float bearTolerance  = na
+var int   bullBreakBar   = na
+var int   bearBreakBar   = na
+var int   bullTier       = 0
+var int   bearTier       = 0
+if barstate.isconfirmed
+    if newDay or not inTrade
+        bullBreakLevel := na
+        bearBreakLevel := na
+    else
+        if not na(bullBreakLevel) and (bar_index - bullBreakBar > retestBarsE or close < bullBreakLevel - bullTolerance)
+            bullBreakLevel := na
+        if not na(bearBreakLevel) and (bar_index - bearBreakBar > retestBarsE or close > bearBreakLevel + bearTolerance)
+            bearBreakLevel := na
+    if inTrade and dataReady
+        if not na(breakUpLevel) and (not tierLock or na(bullBreakLevel) or breakUpTier >= bullTier)
+            bullBreakLevel := breakUpLevel
+            bullTolerance  := atr * retestATR
+            bullBreakBar   := bar_index
+            bullTier       := breakUpTier
+        if not na(breakDnLevel) and (not tierLock or na(bearBreakLevel) or breakDnTier >= bearTier)
+            bearBreakLevel := breakDnLevel
+            bearTolerance  := atr * retestATR
+            bearBreakBar   := bar_index
+            bearTier       := breakDnTier
+
+bool bullRetest = not na(bullBreakLevel) and bar_index > bullBreakBar and bar_index - bullBreakBar <= retestBarsE and low  >= bullBreakLevel - bullTolerance and low  <= bullBreakLevel + bullTolerance and close > bullBreakLevel and close > open
+bool bearRetest = not na(bearBreakLevel) and bar_index > bearBreakBar and bar_index - bearBreakBar <= retestBarsE and high <= bearBreakLevel + bearTolerance and high >= bearBreakLevel - bearTolerance and close < bearBreakLevel and close < open
+
+// which level got swept (used for the one-signal-per-level rule)
+float sweptLow = f_sweepLow(pdl) ? pdl : (pmReady and f_sweepLow(pmLow)) ? pmLow : (orbReady and f_sweepLow(orbLow)) ? orbLow : f_sweepLow(swingLow) ? swingLow : na
+float sweptHigh = f_sweepHigh(pdh) ? pdh : (pmReady and f_sweepHigh(pmHigh)) ? pmHigh : (orbReady and f_sweepHigh(orbHigh)) ? orbHigh : f_sweepHigh(swingHigh) ? swingHigh : na
+bool reclaimUp = not needReclaim or (close > open and close >= low + (high - low) * 0.5)
+bool reclaimDn = not needReclaim or (close < open and close <= high - (high - low) * 0.5)
+bool bullSweep = not na(sweptLow) and reclaimUp
+bool bearSweep = not na(sweptHigh) and reclaimDn
+
+// ------------------------------------------------------------------------- scoring
+bool trendBull = close > vwapV and emaFast > emaSlow
+bool trendBear = close < vwapV and emaFast < emaSlow
+bool momBull = close > open and close >= high - (high - low) * 0.35
+bool momBear = close < open and close <= low + (high - low) * 0.35
+bool volOK   = not na(rvol) and rvol >= 1.25
+
+int longSetupPts  = bullRetest ? 30 : bullSweep ? 25 : bosBull ? 15 : 0
+int shortSetupPts = bearRetest ? 30 : bearSweep ? 25 : bosBear ? 15 : 0
+// continuation setups need trend WITH them; a sweep is a reversion setup, so it only
+// needs the trend not to be against it (in v0.3 a sweep at the low had to be above
+// VWAP to score, which is close to impossible and left the setup unreachable)
+bool longRev  = sweepRev and bullSweep and not bullRetest
+bool shortRev = sweepRev and bearSweep and not bearRetest
+int longTrendPts  = longRev  ? (trendBear ? 0 : 20) : (trendBull ? 20 : 0)
+int shortTrendPts = shortRev ? (trendBull ? 0 : 20) : (trendBear ? 20 : 0)
+int longHtfPts    = longRev  ? (htfBear ? 0 : 20)   : (htfBull ? 20 : 0)
+int shortHtfPts   = shortRev ? (htfBull ? 0 : 20)   : (htfBear ? 20 : 0)
+
+int maxScore = 30 + 5 + 20 + 20 + volPoints + 10 + 5
+float longScore  = math.min(maxScore, longSetupPts  + heatLongBonus  + longTrendPts  + longHtfPts  + (volOK ? volPoints : 0) + (momBull ? 10 : 0) + (inTrade ? 5 : 0))
+float shortScore = math.min(maxScore, shortSetupPts + heatShortBonus + shortTrendPts + shortHtfPts + (volOK ? volPoints : 0) + (momBear ? 10 : 0) + (inTrade ? 5 : 0))
+
+// --------------------------------------------------------------------------- vetoes
+bool exhausted = not na(rvol) and rvol > maxRvol
+bool deadTape  = minAtrPct > 0 and not na(atr) and atr / close * 100 < minAtrPct
+bool rvolFloorOK = minRvol == 0 or (not na(rvol) and rvol >= minRvol)
+bool lastRthBar = inRTH and time_close >= timestamp(tz, year(time, tz), month(time, tz), dayofmonth(time, tz), 16, 0)
+bool tradable = signalChartOK and contextOK and dataReady and inTrade and not lastRthBar and not exhausted and not deadTape and rvolFloorOK
+
+bool longSignal  = tradable and roomLongOK  and longScore  >= signalScore and longScore  > shortScore and (bullRetest or bullSweep)
+bool shortSignal = tradable and roomShortOK and shortScore >= signalScore and shortScore > longScore  and (bearRetest or bearSweep)
+
+var int lastLong  = na
+var int lastShort = na
+var int sigsToday = 0
+var float[] usedLong  = array.new_float()
+var float[] usedShort = array.new_float()
+if newDay
+    sigsToday := 0
+    array.clear(usedLong)
+    array.clear(usedShort)
+
+float longKey  = bullRetest ? bullBreakLevel : sweptLow
+float shortKey = bearRetest ? bearBreakLevel : sweptHigh
+f_levelUsed(arr, key) =>
+    bool hit = false
+    if not na(key) and array.size(arr) > 0
+        for i = 0 to array.size(arr) - 1
+            if math.abs(array.get(arr, i) - key) <= syminfo.mintick * 2
+                hit := true
+    hit
+
+bool capOK = maxSigsDay == 0 or sigsToday < maxSigsDay
+bool newLong  = barstate.isconfirmed and longSignal  and not longSignal[1]  and (na(lastLong)  or bar_index - lastLong  >= cooldownE) and capOK and not (onePerLvl and f_levelUsed(usedLong, longKey))
+bool newShort = barstate.isconfirmed and shortSignal and not shortSignal[1] and (na(lastShort) or bar_index - lastShort >= cooldownE) and capOK and not (onePerLvl and f_levelUsed(usedShort, shortKey))
+if newLong and newShort
+    newShort := false
+
+// ------------------------------------------------------------- risk guide + ledger
+type Trade
+    int   side
+    float entry
+    float stop
+    float target
+    float risk
+    float tgtR
+    int   born
+    string kind
+
+var openTrades = array.new<Trade>()
+var int   nSamples = 0
+var int   nWins    = 0
+var int   nLosses  = 0
+var int   nScratch = 0
+var int   nAmbig   = 0
+var float sumR     = 0.0
+var float sumTgtR  = 0.0
+var int   nRetest    = 0
+var int   nRetestWin = 0
+var float sumRRetest = 0.0
+var int   nSweep     = 0
+var int   nSweepWin  = 0
+var float sumRSweep  = 0.0
+var string lastState = "Waiting"
+var float lastEntry = na
+var float lastStop = na
+var float lastT1 = na
+var float lastTarget = na
+
+f_targetDistance(int side, float entry, float risk) =>
+    float edge = side == 1 ? nearestAbove : nearestBelow
+    float dist = (zoneTarget and not na(edge)) ? math.abs(edge - entry) : maxTargetR * risk
+    math.min(math.max(dist, minTargetR * risk), maxTargetR * risk)
+
+if barstate.isconfirmed
+    // resolve open guides first, so a signal on this bar is not resolved by its own bar
+    if array.size(openTrades) > 0
+        for i = array.size(openTrades) - 1 to 0
+            Trade t = array.get(openTrades, i)
+            if bar_index > t.born
+                // Prior-session exits take precedence over this bar's range.
+                bool priorSessionOver = (not inRTH and inRTH[1]) or newDay
+                bool hitStop = not priorSessionOver and (t.side == 1 ? low <= t.stop : high >= t.stop)
+                bool hitTarget = not priorSessionOver and (t.side == 1 ? high >= t.target : low <= t.target)
+                bool sessionOver = priorSessionOver or lastRthBar
+                bool resolved = hitStop or hitTarget or sessionOver
+                if resolved
+                    // a bar that contains both levels is scored as the stop: the
+                    // 1-minute bar cannot say which came first
+                    float r = hitStop ? -1.0 : hitTarget ? t.tgtR : ((priorSessionOver ? close[1] : close) - t.entry) * t.side / t.risk
+                    bool won = not hitStop and (hitTarget or r > 0)
+                    if hitStop and hitTarget
+                        nAmbig += 1
+                    nSamples += 1
+                    sumR     += r
+                    sumTgtR  += t.tgtR
+                    nWins    += won ? 1 : 0
+                    nLosses  += hitStop ? 1 : 0
+                    nScratch += (not hitStop and not hitTarget) ? 1 : 0
+                    if t.kind == "retest"
+                        nRetest    += 1
+                        nRetestWin += won ? 1 : 0
+                        sumRRetest += r
+                    else
+                        nSweep    += 1
+                        nSweepWin += won ? 1 : 0
+                        sumRSweep += r
+                    lastState := hitStop ? "Stop hit" + (hitTarget ? " (target same bar)" : "") : hitTarget ? "Target hit +" + str.tostring(t.tgtR, "#.##") + "R" : "Session close " + (r >= 0 ? "+" : "-") + str.tostring(math.abs(r), "#.##") + "R"
+                    array.remove(openTrades, i)
+    if newLong or newShort
+        int side = newLong ? 1 : -1
+        float entry = close
+        float stop = side == 1 ? math.round_to_mintick(low - atr * stopATR) : math.round_to_mintick(high + atr * stopATR)
+        float risk = math.max(syminfo.mintick, math.abs(entry - stop))
+        float dist = f_targetDistance(side, entry, risk)
+        float target = math.round_to_mintick(entry + side * dist)
+        array.push(openTrades, Trade.new(side, entry, stop, target, risk, math.abs(target - entry) / risk, bar_index, newLong ? (bullRetest ? "retest" : "sweep") : (bearRetest ? "retest" : "sweep")))
+        sigsToday += 1
+        lastEntry := entry
+        lastStop  := stop
+        lastT1    := math.round_to_mintick(entry + side * risk)
+        lastTarget := target
+        lastState := (side == 1 ? "Long" : "Short") + " guide active, target " + str.tostring(math.abs(target - entry) / risk, "#.##") + "R"
+        if newLong
+            lastLong := bar_index
+            bullBreakLevel := na
+            if not na(longKey)
+                array.push(usedLong, longKey)
+        else
+            lastShort := bar_index
+            bearBreakLevel := na
+            if not na(shortKey)
+                array.push(usedShort, shortKey)
+
+// Display the latest guide that is STILL open, even if a newer guide closed first.
+if barstate.isconfirmed and array.size(openTrades) > 0
+    Trade active = array.get(openTrades, array.size(openTrades) - 1)
+    lastEntry := active.entry
+    lastStop := active.stop
+    lastT1 := math.round_to_mintick(active.entry + active.side * active.risk)
+    lastTarget := active.target
+    lastState := (active.side == 1 ? "Long" : "Short") + " guide active, target " + str.tostring(active.tgtR, "#.##") + "R"
+
+// Wilson 95% lower bound on the win rate
+f_wilsonLow(k, n) =>
+    float out = 0.0
+    if n > 0
+        float z = 1.96
+        float p = k * 1.0 / n
+        float den = 1.0 + z * z / n
+        float c = (p + z * z / (2 * n)) / den
+        float hw = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / den
+        out := math.max(0.0, c - hw)
+    out
+
+float avgTgtR = nSamples > 0 ? sumTgtR / nSamples : na
+float beWin   = not na(avgTgtR) and avgTgtR > 0 ? 1.0 / (1.0 + avgTgtR) : na
+float winRate = nSamples > 0 ? nWins * 1.0 / nSamples : na
+float expR    = nSamples > 0 ? sumR / nSamples : na
+float wLow    = f_wilsonLow(nWins, nSamples)
+
+// ----------------------------------------------------------------------------- plots
+plot(showPD and not newDay ? pdh : na, "PDH", color.new(pdhColor, 15), 1, plot.style_linebr)
+plot(showPD and not newDay ? pdl : na, "PDL", color.new(pdlColor, 15), 1, plot.style_linebr)
+plot(showPM and pmReady and not newDay ? pmHigh : na, "PMH", color.new(pmColor, 15), 1, plot.style_linebr)
+plot(showPM and pmReady and not newDay ? pmLow  : na, "PML", color.new(pmColor, 15), 1, plot.style_linebr)
+plot(showORB and orbReady ? orbHigh : na, "ORB High", color.new(orbColor, 20), 1, plot.style_linebr)
+plot(showORB and orbReady ? orbLow  : na, "ORB Low",  color.new(orbColor, 20), 1, plot.style_linebr)
+plot(showVWAP ? vwapV : na, "VWAP", vwapColor, 2)
+plot(showEMAs ? emaFast : na, "Fast EMA", emaFastColor, 2)
+plot(showEMAs ? emaSlow : na, "Slow EMA", color.new(emaSlowColor, 15), 1)
+
+bool guideOpen = array.size(openTrades) > 0
+plot(showRisk and guideOpen ? lastEntry  : na, "Guide entry",  guideEntryColor, 2, plot.style_circles)
+plot(showRisk and guideOpen ? lastStop   : na, "Guide stop",   bearColor, 2, plot.style_circles)
+plot(showRisk and guideOpen ? lastT1     : na, "Guide 1R",     color.new(bullColor, 40), 1, plot.style_circles)
+plot(showRisk and guideOpen ? lastTarget : na, "Guide target", bullColor, 2, plot.style_circles)
+
+plotshape(showSweeps and signalChartOK and barstate.isconfirmed and inTrade and bullSweep, "Bull liquidity sweep", shape.circle, location.belowbar, color.new(bullColor, 20), size = size.tiny, text = "LS")
+plotshape(showSweeps and signalChartOK and barstate.isconfirmed and inTrade and bearSweep, "Bear liquidity sweep", shape.circle, location.abovebar, color.new(bearColor, 20), size = size.tiny, text = "LS")
+plotshape(showSignals and newLong,  "Long setup",  shape.labelup,   location.belowbar, bullColor, textcolor =  color.black, size = size.small, text = "LONG")
+plotshape(showSignals and newShort, "Short setup", shape.labeldown, location.abovebar, bearColor,  textcolor = textColor, size = size.small, text = "SHORT")
+
+// ----------------------------------------------------------- optional line-end labels
+var lineLabels = array.new<label>(13, na)
+var labelY = array.new_float(13, na)
+f_lineLabel(int slot, int clusterStart, bool visible, float price, string name, color lineColor) =>
+    label item = array.get(lineLabels, slot)
+    if showLineLabels and visible and not na(price)
+        float displayPrice = price
+        float spacing = math.max(syminfo.mintick * 10, nz(atr, close * 0.001) * labelSpacingATR)
+        if slot > clusterStart
+            for priorSlot = clusterStart to slot - 1
+                float priorY = array.get(labelY, priorSlot)
+                if not na(priorY) and math.abs(displayPrice - priorY) < spacing
+                    bool placeAbove = price > priorY or (price == priorY and slot % 2 == 0)
+                    displayPrice := priorY + (placeAbove ? spacing : -spacing)
+        array.set(labelY, slot, displayPrice)
+        string caption = name + (labelContent == "Name + price" ? "  " + str.tostring(price, format.mintick) : "")
+        string fontSize = labelFont == "Tiny" ? size.tiny : labelFont == "Normal" ? size.normal : size.small
+        if na(item)
+            item := label.new(bar_index + labelDistance, displayPrice, caption, xloc = xloc.bar_index, yloc = yloc.price, style = label.style_label_right, color = color.new(lineColor, 82), textcolor = lineColor, size = fontSize)
+            array.set(lineLabels, slot, item)
+        else
+            label.set_xy(item, bar_index + labelDistance, displayPrice)
+            label.set_text(item, caption)
+            label.set_color(item, color.new(lineColor, 82))
+            label.set_textcolor(item, lineColor)
+            label.set_size(item, fontSize)
+    else
+        array.set(labelY, slot, na)
+        if not na(item)
+            label.delete(item)
+            array.set(lineLabels, slot, na)
+
+if barstate.islast
+    f_lineLabel(0, 0, labelLevels and showPD and not newDay, pdh, "PDH", pdhColor)
+    f_lineLabel(1, 0, labelLevels and showPD and not newDay, pdl, "PDL", pdlColor)
+    f_lineLabel(2, 0, labelLevels and showPM and pmReady and not newDay, pmHigh, "PMH", pmColor)
+    f_lineLabel(3, 0, labelLevels and showPM and pmReady and not newDay, pmLow, "PML", pmColor)
+    f_lineLabel(4, 0, labelLevels and showORB and orbReady, orbHigh, "ORB High", orbColor)
+    f_lineLabel(5, 0, labelLevels and showORB and orbReady, orbLow, "ORB Low", orbColor)
+    f_lineLabel(6, 6, labelAverages and showVWAP, vwapV, "VWAP", vwapColor)
+    f_lineLabel(7, 6, labelAverages and showEMAs, emaFast, "EMA " + str.tostring(emaFastLen), emaFastColor)
+    f_lineLabel(8, 6, labelAverages and showEMAs, emaSlow, "EMA " + str.tostring(emaSlowLen), emaSlowColor)
+    f_lineLabel(9, 9, labelGuides and showRisk and guideOpen, lastEntry, "Entry", guideEntryColor)
+    f_lineLabel(10, 9, labelGuides and showRisk and guideOpen, lastStop, "Stop", bearColor)
+    f_lineLabel(11, 9, labelGuides and showRisk and guideOpen, lastT1, "1R", bullColor)
+    f_lineLabel(12, 9, labelGuides and showRisk and guideOpen, lastTarget, "Target", bullColor)
+
+// ------------------------------------------------------------------------- dashboard
+f_dashboardPosition(string selected) =>
+    switch selected
+        "Top Left"      => position.top_left
+        "Top Center"    => position.top_center
+        "Middle Left"   => position.middle_left
+        "Middle Center" => position.middle_center
+        "Middle Right"  => position.middle_right
+        "Bottom Left"   => position.bottom_left
+        "Bottom Center" => position.bottom_center
+        "Bottom Right"  => position.bottom_right
+        => position.top_right
+
+bool isHorizontal = dashboardLayout != "Vertical"
+string mainPosition = dashboardLayout == "Horizontal Top" ? position.top_center : dashboardLayout == "Horizontal Bottom" ? position.bottom_center : f_dashboardPosition(dashboardPos)
+var table dashMain = table.new(mainPosition, isHorizontal ? 6 : 2, isHorizontal ? 3 : 10, bgcolor = na, border_width = 0)
+var table dashStats = table.new(dashboardLayout == "Horizontal Bottom" ? position.top_center : position.bottom_center, 5, 3, bgcolor = na, border_width = 0)
+f_vrow(int row, string labelText, string valueText, color valueColor) =>
+    table.cell(dashMain, 0, row, labelText, text_color = mutedColor, text_size = size.small, bgcolor = panelBgColor)
+    table.cell(dashMain, 1, row, valueText, text_color = valueColor, text_size = size.small, bgcolor = panelBgColor)
+f_hcell(table target, int col, string labelText, string valueText, color valueColor, int offset = 0) =>
+    table.cell(target, col, offset, labelText, text_color = textColor, text_size = size.small, bgcolor = panelBgColor)
+    table.cell(target, col, offset + 1, valueText, text_color = valueColor, text_size = size.normal, bgcolor = panelBgColor)
+
+if barstate.islast
+    table.clear(dashMain, 0, 0, isHorizontal ? 5 : 1, isHorizontal ? 2 : 9)
+    table.clear(dashStats, 0, 0, 4, 2)
+    bool liveVisible = showDashboards and showLiveDashboard
+    bool statsVisible = showDashboards and showStatsDashboard
+    if liveVisible or statsVisible
+        string biasText = not contextOK ? "HTF N/A" : htfBull ? "BULL" : htfBear ? "BEAR" : "MIXED"
+        color biasColor = htfBull ? bullColor : htfBear ? bearColor : warnColor
+        string setupText = bullRetest ? "Bull retest T" + str.tostring(bullTier) : bearRetest ? "Bear retest T" + str.tostring(bearTier) : bullSweep ? "Bull sweep" : bearSweep ? "Bear sweep" : "Waiting"
+        string sessionText = not chartOK ? "USE STANDARD 1-60m" : not signalChartOK ? "SIGNALS: 1-5m ONLY" : not contextOK ? "RAISE CONTEXT TF" : not dataReady ? "WARMING" : not inTrade ? "OUTSIDE WINDOW" : lastRthBar ? "SESSION CLOSE" : exhausted ? "RVOL TOO HIGH" : deadTape ? "LOW ATR" : not rvolFloorOK ? "RVOL TOO LOW" : not capOK ? "SIGNAL CAP" : "ACTIVE"
+        string rvolText = na(rvol) ? "—" : str.tostring(rvol, "#.##") + "x" + (exhausted ? "!" : "")
+        string capText = str.tostring(sigsToday) + (maxSigsDay > 0 ? "/" + str.tostring(maxSigsDay) : "")
+        string roomText = (na(nearestAbove) ? "—" : str.tostring(nearestAbove, format.mintick)) + " / " + (na(nearestBelow) ? "—" : str.tostring(nearestBelow, format.mintick))
+        string stateText = rvolText + " • " + sessionText
+        string readinessText = (pmReady ? "✓" : "…") + " • " + (orbReady ? "✓" : "…") + " • " + capText
+        color stateColor = exhausted or deadTape ? bearColor : tradable and capOK ? bullColor : warnColor
+        if isHorizontal
+            if liveVisible
+                int mainOffset = dashboardLayout == "Horizontal Top" ? 1 : 0
+                if dashboardLayout == "Horizontal Top"
+                    table.cell(dashMain, 0, 0, "", height = 7, bgcolor = na)
+                f_hcell(dashMain, 0, "JRC v0.12", biasText + " • " + str.tostring(longScore, "#") + "/" + str.tostring(shortScore, "#"), biasColor, mainOffset)
+                f_hcell(dashMain, 1, "Setup", setupText, textColor, mainOffset)
+                f_hcell(dashMain, 2, "RVOL • Session", stateText, stateColor, mainOffset)
+                f_hcell(dashMain, 3, "Room ↑ / ↓", roomText, roomLongOK and roomShortOK ? textColor : warnColor, mainOffset)
+                f_hcell(dashMain, 4, "PM • ORB • Signals", readinessText, sigsToday >= maxSigsDay and maxSigsDay > 0 ? warnColor : textColor, mainOffset)
+                f_hcell(dashMain, 5, "Guide", lastState, textColor, mainOffset)
+                if dashboardLayout == "Horizontal Bottom"
+                    table.cell(dashMain, 0, 2, "", height = 10, bgcolor = na)
+            if statsVisible
+                int statsOffset = dashboardLayout == "Horizontal Bottom" ? 1 : 0
+                if dashboardLayout == "Horizontal Bottom"
+                    table.cell(dashStats, 0, 0, "", height = 7, bgcolor = na)
+                f_hcell(dashStats, 0, "LEDGER • Samples", str.tostring(nSamples) + " closed / " + str.tostring(array.size(openTrades)) + " open", textColor, statsOffset)
+                f_hcell(dashStats, 1, "Win / Wilson low", (na(winRate) ? "—" : str.tostring(winRate * 100, "#.#") + "%") + " / " + (nSamples == 0 ? "—" : str.tostring(wLow * 100, "#.#") + "%"), textColor, statsOffset)
+                f_hcell(dashStats, 2, "Gross expectancy", na(expR) ? "—" : str.tostring(expR, "#.###") + "R", na(expR) ? textColor : expR > 0 ? bullColor : bearColor, statsOffset)
+                f_hcell(dashStats, 3, "Retest / Sweep R", (nRetest == 0 ? "—" : str.tostring(sumRRetest / nRetest, "#.##")) + " / " + (nSweep == 0 ? "—" : str.tostring(sumRSweep / nSweep, "#.##")), textColor, statsOffset)
+                f_hcell(dashStats, 4, "Ambiguous / HTF", str.tostring(nAmbig) + " / " + contextTF, mutedColor, statsOffset)
+                if dashboardLayout == "Horizontal Top"
+                    table.cell(dashStats, 0, 2, "", height = 10, bgcolor = na)
+        else
+            if liveVisible
+                f_vrow(0, "JRC v0.12", biasText + " • " + str.tostring(longScore, "#") + "/" + str.tostring(shortScore, "#"), biasColor)
+                f_vrow(1, "Setup", setupText, textColor)
+                f_vrow(2, "RVOL • Session", stateText, stateColor)
+                f_vrow(3, "Room ↑ / ↓", roomText, roomLongOK and roomShortOK ? textColor : warnColor)
+                f_vrow(4, "PM • ORB • Signals", readinessText, sigsToday >= maxSigsDay and maxSigsDay > 0 ? warnColor : textColor)
+                f_vrow(5, "Guide", lastState, textColor)
+            if statsVisible
+                int statsRow = liveVisible ? 6 : 0
+                f_vrow(statsRow, "Ledger", str.tostring(nSamples) + " closed • " + str.tostring(array.size(openTrades)) + " open", nSamples >= 50 ? bullColor : nSamples >= 20 ? warnColor : mutedColor)
+                f_vrow(statsRow + 1, "Win • Low • BE", (na(winRate) ? "—" : str.tostring(winRate * 100, "#.#") + "%") + " • " + (na(wLow) ? "—" : str.tostring(wLow * 100, "#.#") + "%") + " • " + (na(beWin) ? "—" : str.tostring(beWin * 100, "#.#") + "%"), na(beWin) or na(wLow) ? textColor : wLow > beWin ? bullColor : warnColor)
+                f_vrow(statsRow + 2, "Expectancy", na(expR) ? "—" : (expR >= 0 ? "+" : "-") + str.tostring(math.abs(expR), "#.###") + "R • " + str.tostring(nWins) + "W/" + str.tostring(nLosses) + "L/" + str.tostring(nScratch) + "S", na(expR) ? textColor : expR > 0 ? bullColor : bearColor)
+                f_vrow(statsRow + 3, "Retest • Sweep", (nRetest > 0 ? str.tostring(sumRRetest / nRetest, "#.##") + "R n" + str.tostring(nRetest) : "—") + " • " + (nSweep > 0 ? str.tostring(sumRSweep / nSweep, "#.##") + "R n" + str.tostring(nSweep) : "—") + " • A" + str.tostring(nAmbig), textColor)
+
+// ---------------------------------------------------------------------------- alerts
+if newLong or newShort
+    float e = lastEntry
+    float s = lastStop
+    float t = lastTarget
+    alert("JRC " + (newLong ? "LONG" : "SHORT") + " | " + syminfo.tickerid + " | " + timeframe.period + "m | Score " + str.tostring(newLong ? longScore : shortScore, "#") + "/" + str.tostring(maxScore) + " | Entry " + str.tostring(e, format.mintick) + " | Stop " + str.tostring(s, format.mintick) + " | Target " + str.tostring(t, format.mintick) + " | RVOL " + str.tostring(rvol, "#.##"), alert.freq_once_per_bar_close)
+alertcondition(newLong,  "JRC Long setup",  "JRC confirmed LONG setup on {{ticker}} at {{close}}")
+alertcondition(newShort, "JRC Short setup", "JRC confirmed SHORT setup on {{ticker}} at {{close}}")
+
+
+// Optional display-only dashboard adapted from PRB. Existing JRC signals and ledger are unchanged.
+// ---- Multi-timeframe top-down analysis ----
+string jrc_tdaGroup = "PRB-style Top-Down Dashboard"
+bool jrc_tdaShow = input.bool(true, "Show PRB-style dashboard", group = jrc_tdaGroup, tooltip = "Fixed bias model: close-based EMA 9/20, SMA 50, RSI 14; independent of overlay settings. Context readiness is not a breakout/retest entry. Use a chart timeframe no higher than the profile execution timeframe. Displays five aligned timeframes for the selected trading profile, including the 5-minute execution context. This is directional context, not an automatic trade signal.")
+string jrc_tdaLayout = input.string("Vertical", "Dashboard layout", options = ["Vertical", "Horizontal"], group = jrc_tdaGroup)
+string jrc_tdaPosition = input.string("Middle Right", "Dashboard position", options = ["Top Left", "Top Center", "Top Right", "Middle Left", "Middle Center", "Middle Right", "Bottom Left", "Bottom Center", "Bottom Right"], group = jrc_tdaGroup)
+string jrc_tdaSize = input.string("Tiny", "Dashboard text size", options = ["Tiny", "Small", "Normal"], group = jrc_tdaGroup)
+bool jrc_tdaRequirePM = input.bool(true, "Require premarket data for context readiness", group = jrc_tdaGroup, tooltip = "Turn off only for instruments with no premarket session. Prior-day and completed opening-range levels are always required.")
+string jrc_tdaFont = jrc_tdaSize == "Tiny" ? size.tiny : jrc_tdaSize == "Small" ? size.small : size.normal
+string jrc_tdaAnchor = switch jrc_tdaPosition
+    "Top Left" => position.top_left
+    "Top Center" => position.top_center
+    "Top Right" => position.top_right
+    "Middle Left" => position.middle_left
+    "Middle Center" => position.middle_center
+    "Middle Right" => position.middle_right
+    "Bottom Left" => position.bottom_left
+    "Bottom Right" => position.bottom_right
+    => position.bottom_center
+jrc_tdaCell(table panel, int column, int row, string txt, color text_color, color bgcolor, string text_size) =>
+    table.cell(panel, jrc_tdaLayout == "Vertical" ? column : row, jrc_tdaLayout == "Vertical" ? row : column, txt, text_color = text_color, bgcolor = bgcolor, text_size = jrc_tdaFont)
+string jrc_tdaProfile = input.string("Day Trade", "Trading profile", options = ["Scalp", "Day Trade", "Swing"], group = jrc_tdaGroup)
+color jrc_tdaBullColor = input.color(  color.new(color.green, 10), "Bull color", group = jrc_tdaGroup, inline = "tdaColors")
+color jrc_tdaBearColor = input.color(  color.new(color.red, 10), "Bear color", group = jrc_tdaGroup, inline = "tdaColors")
+color jrc_tdaNeutralColor = input.color(  color.new(color.gray, 25), "Neutral color", group = jrc_tdaGroup, inline = "tdaColors")
+color jrc_tdaHeaderColor = input.color(  color.rgb(35, 35, 35), "Header color", group = jrc_tdaGroup, inline = "tdaStyle")
+color jrc_tdaTextColor = input.color(  color.white, "Text color", group = jrc_tdaGroup, inline = "tdaStyle")
+int jrc_tdaAlignmentRequired = input.int(4, "Required aligned timeframes", minval = 3, maxval = 5, group = jrc_tdaGroup, tooltip = "Higher values reduce signals and demand stronger top-down agreement.")
+float jrc_tdaMinRoomAtr = input.float(0.75, "Minimum room to key level (ATR)", minval = 0.0, step = 0.25, group = jrc_tdaGroup)
+bool jrc_tdaUseVolume = input.bool(true, "Require execution-volume confirmation", group = jrc_tdaGroup, inline = "tdaVolume")
+float jrc_tdaMinRvol = input.float(1.0, "Minimum RVOL", minval = 0.0, step = 0.1, group = jrc_tdaGroup, inline = "tdaVolume")
+
+string jrc_tdaTf1 = jrc_tdaProfile == "Scalp" ? "240" : jrc_tdaProfile == "Day Trade" ? "D" : "W"
+string jrc_tdaTf2 = jrc_tdaProfile == "Scalp" ? "60" : jrc_tdaProfile == "Day Trade" ? "240" : "D"
+string jrc_tdaTf3 = jrc_tdaProfile == "Scalp" ? "15" : jrc_tdaProfile == "Day Trade" ? "60" : "240"
+string jrc_tdaTf4 = jrc_tdaProfile == "Scalp" ? "5" : jrc_tdaProfile == "Day Trade" ? "15" : "60"
+string jrc_tdaTf5 = jrc_tdaProfile == "Scalp" ? "1" : jrc_tdaProfile == "Day Trade" ? "5" : "15"
+string jrc_tdaTfLabel1 = jrc_tdaProfile == "Scalp" ? "4H" : jrc_tdaProfile == "Day Trade" ? "1D" : "1W"
+string jrc_tdaTfLabel2 = jrc_tdaProfile == "Scalp" ? "1H" : jrc_tdaProfile == "Day Trade" ? "4H" : "1D"
+string jrc_tdaTfLabel3 = jrc_tdaProfile == "Scalp" ? "15m" : jrc_tdaProfile == "Day Trade" ? "1H" : "4H"
+string jrc_tdaTfLabel4 = jrc_tdaProfile == "Scalp" ? "5m" : jrc_tdaProfile == "Day Trade" ? "15m" : "1H"
+string jrc_tdaTfLabel5 = jrc_tdaProfile == "Scalp" ? "1m" : jrc_tdaProfile == "Day Trade" ? "5m" : "15m"
+
+// Bias uses fixed close-based EMA 9/20, SMA 50 and RSI 14; overlay inputs affect plots only.
+bool jrc_tdaRowValid1 = timeframe.in_seconds() <= timeframe.in_seconds(jrc_tdaTf1)
+bool jrc_tdaRowValid2 = timeframe.in_seconds() <= timeframe.in_seconds(jrc_tdaTf2)
+bool jrc_tdaRowValid3 = timeframe.in_seconds() <= timeframe.in_seconds(jrc_tdaTf3)
+bool jrc_tdaRowValid4 = timeframe.in_seconds() <= timeframe.in_seconds(jrc_tdaTf4)
+bool jrc_tdaRowValid5 = timeframe.in_seconds() <= timeframe.in_seconds(jrc_tdaTf5)
+bool jrc_tdaTfValid = timeframe.isintraday and timeframe.in_seconds() <= timeframe.in_seconds(jrc_tdaTf5)
+jrc_tdaSnapshot() =>
+    float jrc_tdaEma9 = ta.ema(close, 9)
+    float jrc_tdaEma20 = ta.ema(close, 20)
+    float jrc_tdaSma50 = ta.sma(close, 50)
+    float jrc_tdaRsi = ta.rsi(close, 14)
+    int jrc_tdaScore = na(jrc_tdaSma50) or na(jrc_tdaRsi) ? 2 : (close > jrc_tdaEma20 ? 1 : 0) + (jrc_tdaEma9 > jrc_tdaEma20 ? 1 : 0) + (jrc_tdaEma20 > jrc_tdaEma20[1] ? 1 : 0) + (close > jrc_tdaSma50 ? 1 : 0) + (jrc_tdaRsi >= 50 ? 1 : 0)
+    [close[1], jrc_tdaEma20[1], jrc_tdaRsi[1], jrc_tdaScore[1]]
+
+[jrc_tdaClose1, jrc_tdaEma201, jrc_tdaRsi1, jrc_tdaScore1] = request.security(syminfo.tickerid, jrc_tdaRowValid1 ? jrc_tdaTf1 : timeframe.period, jrc_tdaSnapshot(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+[jrc_tdaClose2, jrc_tdaEma202, jrc_tdaRsi2, jrc_tdaScore2] = request.security(syminfo.tickerid, jrc_tdaRowValid2 ? jrc_tdaTf2 : timeframe.period, jrc_tdaSnapshot(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+[jrc_tdaClose3, jrc_tdaEma203, jrc_tdaRsi3, jrc_tdaScore3] = request.security(syminfo.tickerid, jrc_tdaRowValid3 ? jrc_tdaTf3 : timeframe.period, jrc_tdaSnapshot(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+[jrc_tdaClose4, jrc_tdaEma204, jrc_tdaRsi4, jrc_tdaScore4] = request.security(syminfo.tickerid, jrc_tdaRowValid4 ? jrc_tdaTf4 : timeframe.period, jrc_tdaSnapshot(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+[jrc_tdaClose5, jrc_tdaEma205, jrc_tdaRsi5, jrc_tdaScore5] = request.security(syminfo.tickerid, jrc_tdaRowValid5 ? jrc_tdaTf5 : timeframe.period, jrc_tdaSnapshot(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+jrc_tdaExecutionSnapshot() =>
+    float dailyVwap = ta.vwap(hlc3)
+    float weeklyVwap = ta.vwap(hlc3, timeframe.change("W"))
+    float selectedVwap = jrc_tdaProfile == "Swing" ? weeklyVwap : dailyVwap
+    float executionAtr = ta.atr(14)
+    float meanVolume = ta.sma(volume[1], 20)
+    [selectedVwap[1], executionAtr[1], meanVolume[1] > 0 ? volume[1] / meanVolume[1] : na]
+[jrc_tdaExecVwap, jrc_tdaExecAtr, jrc_tdaExecRvol] = request.security(syminfo.tickerid, jrc_tdaTfValid ? jrc_tdaTf5 : timeframe.period, jrc_tdaExecutionSnapshot(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+
+jrc_tdaBias(int prb_score) => na(prb_score) ? 0 : prb_score >= 4 ? 1 : prb_score <= 1 ? -1 : 0
+jrc_tdaBiasText(int prb_bias) => prb_bias == 1 ? "BULL" : prb_bias == -1 ? "BEAR" : "NEUTRAL"
+jrc_tdaBiasColor(int prb_bias) => prb_bias == 1 ? jrc_tdaBullColor : prb_bias == -1 ? jrc_tdaBearColor : jrc_tdaNeutralColor
+jrc_tdaRsiColor(float r) => na(r) ? jrc_tdaNeutralColor : r >= 55 ? jrc_tdaBullColor : r <= 45 ? jrc_tdaBearColor : jrc_tdaNeutralColor
+jrc_tdaPickAbove(float prb_price, float prb_best, float prb_level) => not na(prb_level) and prb_level > prb_price and (na(prb_best) or prb_level < prb_best) ? prb_level : prb_best
+jrc_tdaPickBelow(float prb_price, float prb_best, float prb_level) => not na(prb_level) and prb_level < prb_price and (na(prb_best) or prb_level > prb_best) ? prb_level : prb_best
+
+int jrc_tdaBias1 = jrc_tdaRowValid1 ? jrc_tdaBias(jrc_tdaScore1) : 0
+int jrc_tdaBias2 = jrc_tdaRowValid2 ? jrc_tdaBias(jrc_tdaScore2) : 0
+int jrc_tdaBias3 = jrc_tdaRowValid3 ? jrc_tdaBias(jrc_tdaScore3) : 0
+int jrc_tdaBias4 = jrc_tdaRowValid4 ? jrc_tdaBias(jrc_tdaScore4) : 0
+int jrc_tdaBias5 = jrc_tdaRowValid5 ? jrc_tdaBias(jrc_tdaScore5) : 0
+int jrc_tdaBullCount = (jrc_tdaBias1 == 1 ? 1 : 0) + (jrc_tdaBias2 == 1 ? 1 : 0) + (jrc_tdaBias3 == 1 ? 1 : 0) + (jrc_tdaBias4 == 1 ? 1 : 0) + (jrc_tdaBias5 == 1 ? 1 : 0)
+int jrc_tdaBearCount = (jrc_tdaBias1 == -1 ? 1 : 0) + (jrc_tdaBias2 == -1 ? 1 : 0) + (jrc_tdaBias3 == -1 ? 1 : 0) + (jrc_tdaBias4 == -1 ? 1 : 0) + (jrc_tdaBias5 == -1 ? 1 : 0)
+bool jrc_tdaLongAligned = jrc_tdaTfValid and jrc_tdaBullCount >= jrc_tdaAlignmentRequired and jrc_tdaBearCount == 0
+bool jrc_tdaShortAligned = jrc_tdaTfValid and jrc_tdaBearCount >= jrc_tdaAlignmentRequired and jrc_tdaBullCount == 0
+string jrc_tdaPlan = jrc_tdaLongAligned ? "LONG BIAS" : jrc_tdaShortAligned ? "SHORT BIAS" : "WAIT / MIXED"
+color jrc_tdaPlanColor = jrc_tdaLongAligned ? jrc_tdaBullColor : jrc_tdaShortAligned ? jrc_tdaBearColor : jrc_tdaNeutralColor
+
+float jrc_tdaNearestAbove = na
+float jrc_tdaNearestBelow = na
+jrc_tdaNearestAbove := jrc_tdaPickAbove(close, jrc_tdaNearestAbove, pdh)
+jrc_tdaNearestAbove := jrc_tdaPickAbove(close, jrc_tdaNearestAbove, pdl)
+jrc_tdaNearestAbove := jrc_tdaPickAbove(close, jrc_tdaNearestAbove, pmHigh)
+jrc_tdaNearestAbove := jrc_tdaPickAbove(close, jrc_tdaNearestAbove, pmLow)
+jrc_tdaNearestAbove := jrc_tdaPickAbove(close, jrc_tdaNearestAbove, orbHigh)
+jrc_tdaNearestAbove := jrc_tdaPickAbove(close, jrc_tdaNearestAbove, orbLow)
+jrc_tdaNearestBelow := jrc_tdaPickBelow(close, jrc_tdaNearestBelow, pdl)
+jrc_tdaNearestBelow := jrc_tdaPickBelow(close, jrc_tdaNearestBelow, pdh)
+jrc_tdaNearestBelow := jrc_tdaPickBelow(close, jrc_tdaNearestBelow, pmHigh)
+jrc_tdaNearestBelow := jrc_tdaPickBelow(close, jrc_tdaNearestBelow, pmLow)
+jrc_tdaNearestBelow := jrc_tdaPickBelow(close, jrc_tdaNearestBelow, orbHigh)
+jrc_tdaNearestBelow := jrc_tdaPickBelow(close, jrc_tdaNearestBelow, orbLow)
+
+[jrc_tdaPwh, jrc_tdaPwl] = request.security(syminfo.tickerid, "W", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+
+// Intraday levels alone are too close together to bound a multi-day hold.
+if jrc_tdaProfile == "Swing"
+    jrc_tdaNearestAbove := jrc_tdaPickAbove(close, jrc_tdaNearestAbove, jrc_tdaPwh)
+    jrc_tdaNearestAbove := jrc_tdaPickAbove(close, jrc_tdaNearestAbove, jrc_tdaPwl)
+    jrc_tdaNearestBelow := jrc_tdaPickBelow(close, jrc_tdaNearestBelow, jrc_tdaPwl)
+    jrc_tdaNearestBelow := jrc_tdaPickBelow(close, jrc_tdaNearestBelow, jrc_tdaPwh)
+
+// Room is measured in ATR of the timeframe the position is held on, not the
+// execution timeframe, so the filter keeps its meaning on the Swing profile.
+string jrc_tdaTfRoom = jrc_tdaProfile == "Swing" ? "240" : jrc_tdaTf5
+float jrc_tdaRoomAtr = request.security(syminfo.tickerid, jrc_tdaTfValid ? jrc_tdaTfRoom : timeframe.period, ta.atr(14)[1], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+
+float jrc_tdaLongRoomAtr = not na(jrc_tdaNearestAbove) and jrc_tdaRoomAtr > 0 ? (jrc_tdaNearestAbove - close) / jrc_tdaRoomAtr : na
+float jrc_tdaShortRoomAtr = not na(jrc_tdaNearestBelow) and jrc_tdaRoomAtr > 0 ? (close - jrc_tdaNearestBelow) / jrc_tdaRoomAtr : na
+bool jrc_tdaLevelsReady = not na(pdh) and not na(pdl) and orbReady and (not jrc_tdaRequirePM or pmReady)
+bool jrc_tdaLongRoomKnown = jrc_tdaTfValid and jrc_tdaLevelsReady and jrc_tdaRoomAtr > 0
+bool jrc_tdaLongRoomOpen = jrc_tdaLongRoomKnown and na(jrc_tdaNearestAbove)
+bool jrc_tdaLongRoomPass = jrc_tdaLongRoomKnown and (jrc_tdaLongRoomOpen or (not na(jrc_tdaLongRoomAtr) and jrc_tdaLongRoomAtr >= jrc_tdaMinRoomAtr))
+bool jrc_tdaShortRoomKnown = jrc_tdaLongRoomKnown
+bool jrc_tdaShortRoomOpen = jrc_tdaShortRoomKnown and na(jrc_tdaNearestBelow)
+bool jrc_tdaShortRoomPass = jrc_tdaShortRoomKnown and (jrc_tdaShortRoomOpen or (not na(jrc_tdaShortRoomAtr) and jrc_tdaShortRoomAtr >= jrc_tdaMinRoomAtr))
+bool jrc_tdaVolumePass = not jrc_tdaUseVolume or (not na(jrc_tdaExecRvol) and jrc_tdaExecRvol >= jrc_tdaMinRvol)
+bool jrc_tdaLongTrigger = jrc_tdaBias5 == 1 and jrc_tdaClose5 > jrc_tdaExecVwap and jrc_tdaRsi5 >= 52
+bool jrc_tdaShortTrigger = jrc_tdaBias5 == -1 and jrc_tdaClose5 < jrc_tdaExecVwap and jrc_tdaRsi5 <= 48
+bool jrc_tdaEntryLongReady = inRTH and jrc_tdaLongAligned and jrc_tdaLongTrigger and jrc_tdaVolumePass and jrc_tdaLongRoomPass
+bool jrc_tdaEntryShortReady = inRTH and jrc_tdaShortAligned and jrc_tdaShortTrigger and jrc_tdaVolumePass and jrc_tdaShortRoomPass
+string jrc_tdaEntryStatus = not jrc_tdaTfValid ? "WAIT: TF <= " + jrc_tdaTfLabel5 : not jrc_tdaLevelsReady ? "WAIT: DATA / OR" : jrc_tdaEntryLongReady ? "CONTEXT LONG" : jrc_tdaEntryShortReady ? "CONTEXT SHORT" : not inRTH ? "WAIT: RTH" : not (jrc_tdaLongAligned or jrc_tdaShortAligned) ? "WAIT: ALIGN" : not (jrc_tdaLongTrigger or jrc_tdaShortTrigger) ? "WAIT: TRIGGER" : not jrc_tdaVolumePass ? "WAIT: VOLUME" : "WAIT: ROOM"
+color jrc_tdaEntryColor = jrc_tdaEntryLongReady ? jrc_tdaBullColor : jrc_tdaEntryShortReady ? jrc_tdaBearColor : jrc_tdaNeutralColor
+bool jrc_tdaRoomAtrKnown = jrc_tdaLongRoomKnown
+string jrc_tdaRoomText = not jrc_tdaRoomAtrKnown ? "UNKNOWN" : jrc_tdaLongAligned ? (na(jrc_tdaNearestAbove) ? "OPEN" : str.tostring(jrc_tdaLongRoomAtr, "#.00") + " ATR") : jrc_tdaShortAligned ? (na(jrc_tdaNearestBelow) ? "OPEN" : str.tostring(jrc_tdaShortRoomAtr, "#.00") + " ATR") : "--"
+string jrc_tdaRvolText = not jrc_tdaTfValid or na(jrc_tdaExecRvol) ? "RVOL --" : "RVOL " + str.tostring(jrc_tdaExecRvol, "#.00")
+
+float jrc_tdaBoundary = jrc_tdaLongAligned ? jrc_tdaNearestAbove : jrc_tdaShortAligned ? jrc_tdaNearestBelow : na
+string jrc_tdaBoundaryText = na(jrc_tdaBoundary) ? "NONE" : str.tostring(jrc_tdaBoundary, format.mintick)
+string jrc_tdaVwapText = not jrc_tdaTfValid or na(jrc_tdaExecVwap) ? "N/A" : str.tostring(jrc_tdaExecVwap, format.mintick)
+
+// Reserve separate anchors so this optional panel cannot replace either JRC table.
+string jrc_tdaStatsAnchor = dashboardLayout == "Horizontal Bottom" ? position.top_center : position.bottom_center
+if jrc_tdaAnchor == mainPosition or jrc_tdaAnchor == jrc_tdaStatsAnchor
+    jrc_tdaAnchor := mainPosition != position.middle_right ? position.middle_right : position.middle_left
+var table jrc_tdaTable = table.new(jrc_tdaAnchor, jrc_tdaLayout == "Vertical" ? 4 : 9, jrc_tdaLayout == "Vertical" ? 9 : 4, border_width = 1, frame_color =   color.new(color.gray, 60))
+if barstate.islast
+    if showDashboards and jrc_tdaShow
+        jrc_tdaCell(jrc_tdaTable, 0, 0, jrc_tdaProfile + " | Fixed MAs", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaHeaderColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 1, 0, "BIAS", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaHeaderColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 2, 0, "RSI", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaHeaderColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 3, 0, "vs EMA20", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaHeaderColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 0, 1, jrc_tdaTfLabel1, text_color = jrc_tdaTextColor, bgcolor = jrc_tdaBiasColor(jrc_tdaBias1), text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 1, 1, jrc_tdaRowValid1 ? jrc_tdaBiasText(jrc_tdaBias1) : "N/A", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaBiasColor(jrc_tdaBias1), text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 2, 1, jrc_tdaRowValid1 and not na(jrc_tdaRsi1) ? str.tostring(jrc_tdaRsi1, "#.0") : "N/A", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaRowValid1 ? jrc_tdaRsiColor(jrc_tdaRsi1) : jrc_tdaNeutralColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 3, 1, not jrc_tdaRowValid1 or na(jrc_tdaEma201) ? "N/A" : jrc_tdaClose1 >= jrc_tdaEma201 ? "ABOVE" : "BELOW", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaBiasColor(jrc_tdaBias1), text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 0, 2, jrc_tdaTfLabel2, text_color = jrc_tdaTextColor, bgcolor = jrc_tdaBiasColor(jrc_tdaBias2), text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 1, 2, jrc_tdaRowValid2 ? jrc_tdaBiasText(jrc_tdaBias2) : "N/A", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaBiasColor(jrc_tdaBias2), text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 2, 2, jrc_tdaRowValid2 and not na(jrc_tdaRsi2) ? str.tostring(jrc_tdaRsi2, "#.0") : "N/A", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaRowValid2 ? jrc_tdaRsiColor(jrc_tdaRsi2) : jrc_tdaNeutralColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 3, 2, not jrc_tdaRowValid2 or na(jrc_tdaEma202) ? "N/A" : jrc_tdaClose2 >= jrc_tdaEma202 ? "ABOVE" : "BELOW", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaBiasColor(jrc_tdaBias2), text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 0, 3, jrc_tdaTfLabel3, text_color = jrc_tdaTextColor, bgcolor = jrc_tdaBiasColor(jrc_tdaBias3), text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 1, 3, jrc_tdaRowValid3 ? jrc_tdaBiasText(jrc_tdaBias3) : "N/A", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaBiasColor(jrc_tdaBias3), text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 2, 3, jrc_tdaRowValid3 and not na(jrc_tdaRsi3) ? str.tostring(jrc_tdaRsi3, "#.0") : "N/A", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaRowValid3 ? jrc_tdaRsiColor(jrc_tdaRsi3) : jrc_tdaNeutralColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 3, 3, not jrc_tdaRowValid3 or na(jrc_tdaEma203) ? "N/A" : jrc_tdaClose3 >= jrc_tdaEma203 ? "ABOVE" : "BELOW", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaBiasColor(jrc_tdaBias3), text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 0, 4, jrc_tdaTfLabel4, text_color = jrc_tdaTextColor, bgcolor = jrc_tdaBiasColor(jrc_tdaBias4), text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 1, 4, jrc_tdaRowValid4 ? jrc_tdaBiasText(jrc_tdaBias4) : "N/A", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaBiasColor(jrc_tdaBias4), text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 2, 4, jrc_tdaRowValid4 and not na(jrc_tdaRsi4) ? str.tostring(jrc_tdaRsi4, "#.0") : "N/A", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaRowValid4 ? jrc_tdaRsiColor(jrc_tdaRsi4) : jrc_tdaNeutralColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 3, 4, not jrc_tdaRowValid4 or na(jrc_tdaEma204) ? "N/A" : jrc_tdaClose4 >= jrc_tdaEma204 ? "ABOVE" : "BELOW", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaBiasColor(jrc_tdaBias4), text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 0, 5, jrc_tdaTfLabel5, text_color = jrc_tdaTextColor, bgcolor = jrc_tdaBiasColor(jrc_tdaBias5), text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 1, 5, jrc_tdaRowValid5 ? jrc_tdaBiasText(jrc_tdaBias5) : "N/A", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaBiasColor(jrc_tdaBias5), text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 2, 5, jrc_tdaRowValid5 and not na(jrc_tdaRsi5) ? str.tostring(jrc_tdaRsi5, "#.0") : "N/A", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaRowValid5 ? jrc_tdaRsiColor(jrc_tdaRsi5) : jrc_tdaNeutralColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 3, 5, not jrc_tdaRowValid5 or na(jrc_tdaEma205) ? "N/A" : jrc_tdaClose5 >= jrc_tdaEma205 ? "ABOVE" : "BELOW", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaBiasColor(jrc_tdaBias5), text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 0, 6, "PLAN", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaPlanColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 1, 6, jrc_tdaPlan, text_color = jrc_tdaTextColor, bgcolor = jrc_tdaPlanColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 2, 6, str.tostring(jrc_tdaBullCount) + "B", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaPlanColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 3, 6, str.tostring(jrc_tdaBearCount) + "S", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaPlanColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 0, 7, "CONTEXT", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaEntryColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 1, 7, jrc_tdaEntryStatus, text_color = jrc_tdaTextColor, bgcolor = jrc_tdaEntryColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 2, 7, jrc_tdaRvolText, text_color = jrc_tdaTextColor, bgcolor = jrc_tdaEntryColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 3, 7, jrc_tdaRoomText, text_color = jrc_tdaTextColor, bgcolor = jrc_tdaEntryColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 0, 8, "LEVEL", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaHeaderColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 1, 8, jrc_tdaBoundaryText, text_color = jrc_tdaTextColor, bgcolor = jrc_tdaHeaderColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 2, 8, "VWAP", text_color = jrc_tdaTextColor, bgcolor = jrc_tdaHeaderColor, text_size = size.tiny)
+        jrc_tdaCell(jrc_tdaTable, 3, 8, jrc_tdaVwapText, text_color = jrc_tdaTextColor, bgcolor = jrc_tdaHeaderColor, text_size = size.tiny)
+    else
+        table.clear(jrc_tdaTable, 0, 0, jrc_tdaLayout == "Vertical" ? 3 : 8, jrc_tdaLayout == "Vertical" ? 8 : 3)
+
